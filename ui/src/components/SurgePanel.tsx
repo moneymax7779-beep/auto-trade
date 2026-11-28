@@ -507,6 +507,34 @@ function clampView(a: number, b: number): View {
   return { a, b: a + span };
 }
 
+/*
+ * While the market runs (or a replay's clock moves) the latest price stays on the chart (user 28 Nov 2026: "sometimes I
+ * see spot movement won't fit into the chart window"). Before, a zoomed window stayed where it was set, so the new
+ * minutes ran off its right edge, and a hand-set price axis stayed put, so a move past it was cut off.
+ */
+
+/**
+ * A zoomed window that held the previous latest minute follows the new one: same span, the latest minute kept `pad`
+ * minutes from the right edge (as the 2h / 1h / 30m buttons place it). A window panned back into the day (the latest
+ * minute out of it) or the whole session stays as it is.
+ */
+export function followLive(v: View, prevLast: number, last: number): View {
+  const span = v.b - v.a;
+  if (last <= prevLast || span >= X1 - X0 - 0.5) return v;
+  if (prevLast < v.a || prevLast > v.b + 0.5) return v;
+  const pad = Math.min(5, span / 4);
+  if (last <= v.b - pad) return v;
+  return clampView(last + pad - span, last + pad);
+}
+
+/** A hand-set price range moved (its height kept) just enough that the latest price sits inside it, 5 % from an edge. */
+export function keepInRange(r: YRange, price: number): YRange {
+  const h = r.hi - r.lo, m = h * 0.05;
+  if (price > r.hi - m) return { lo: price + m - h, hi: price + m };
+  if (price < r.lo + m) return { lo: price - m, hi: price - m + h };
+  return r;
+}
+
 /** A round grid step giving at most about `n` lines over `range`. */
 function niceStep(range: number, n: number) {
   const raw = range / n, p = 10 ** Math.floor(Math.log10(raw));
@@ -624,6 +652,24 @@ function SurgeChart({ date, live, until, nav, data, shown, groups, selected, onS
     const m = minutes(selected);
     setView((v) => (m >= v.a && m <= v.b ? v : clampView(m - (v.b - v.a) / 2, m + (v.b - v.a) / 2)));
   }, [selected]);
+
+  // the latest minute stays in a zoomed window as it moves on (followLive); not while the chart is being dragged or
+  // pinched (the minute is taken up after the gesture)
+  const followedLast = useRef(lastMinute);
+  useEffect(() => {
+    if (!live && !until) { followedLast.current = lastMinute; return; }
+    if (drag.current || pinch.current) return;
+    const next = followLive(view, followedLast.current, lastMinute);
+    followedLast.current = lastMinute;
+    if (next.a !== view.a || next.b !== view.b) setView(next);
+  }, [lastMinute]);   // eslint-disable-line react-hooks/exhaustive-deps
+
+  // a hand-set price axis moves with the latest price while that minute is on the chart (keepInRange)
+  const lastShownInView = lastMinute >= view.a && lastMinute <= view.b;
+  useEffect(() => {
+    if ((!live && !until) || lastSpot == null || !lastShownInView || drag.current || pinch.current) return;
+    setManualY((r) => (r ? keepInRange(r, lastSpot) : r));
+  }, [lastSpot, lastShownInView]);   // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     if (!full) return;
