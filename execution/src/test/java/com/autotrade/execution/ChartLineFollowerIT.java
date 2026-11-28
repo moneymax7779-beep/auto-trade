@@ -77,7 +77,7 @@ class ChartLineFollowerIT {
         return new SignalDecision(group, 9102, DAY, ist(time), ChartLineStore.STRATEGY, 8, "NIFTY",
                 SignalDecision.Action.ENTER, "CE", null, "CHART", "chart #2 BREAKOUT 23100 LIVE", 7, "NSE_FO|7",
                 "NIFTY 23100 CE", 65, 100, budget, 500_000, 4, key, Map.of("strategy_lots", 4.0, "intended_lots", 4.0,
-                        "stop_pct", 30.0, "chart_line_id", 2.0, "line_live", 1.0));
+                        "stop_pct", 30.0, "chart_line_id", 2.0, "line_live", 1.0, "index_stop", 23_068.0));
     }
 
     /**
@@ -111,12 +111,16 @@ class ChartLineFollowerIT {
         assertThat(simulator.run(account, group, DAY).executed()).isEqualTo(1);
         assertThat(jdbc.queryForObject("select quantity_open from exec.position where broker_account_id = ? "
                 + "and strategy_id = 'chart-line'", Long.class, dry)).as("1 lot (live.max_lots)").isEqualTo(65L);
+        // V60: the line's index stop on this side (a CE's: sold at or below 23068)
+        String stopRow = "select s.direction || ' ' || s.spot_level::float8 || ' ' || s.chart_line_id from "
+                + "exec.position_spot_stop s join exec.position p on p.id = s.position_id where p.broker_account_id = ?";
+        assertThat(jdbc.queryForObject(stopRow, String.class, dry)).isEqualTo("DOWN 23068 2");
 
         // V59 RESTOP: the signal moved the line's stop; the follower's position takes the new stop_pct, sells nothing
         store.insert(new SignalDecision(group, 9102, DAY, ist("10:10:00"), ChartLineStore.STRATEGY, 8, "NIFTY",
                 SignalDecision.Action.RESTOP, "CE", null, null, "chart #2 stop 23085", 7, "NSE_FO|7", "NIFTY 23100 CE", 65,
                 104, Double.NaN, 500_000, 4, group + ":chart:2:3:RESTOP", Map.of("stop_pct", 18.5, "chart_line_id", 2.0,
-                        "line_live", 1.0)));
+                        "line_live", 1.0, "index_stop", 23_083.0)));
         assertThat(fanOut.fanOut(group, DAY)).isEqualTo(1);
         FollowerSimulator.DayResult restopped = simulator.run(account, group, DAY);
         assertThat(restopped.reasons()).containsEntry("EXECUTED", 1);
@@ -124,6 +128,7 @@ class ChartLineFollowerIT {
         assertThat(jdbc.queryForMap("select status, stop_pct, quantity_open from exec.position where broker_account_id = ? "
                 + "and strategy_id = 'chart-line'", dry)).containsEntry("status", "OPEN").containsEntry("quantity_open", 65L)
                 .extractingByKey("stop_pct").satisfies(v -> assertThat(((Number) v).doubleValue()).isEqualTo(18.5));
+        assertThat(jdbc.queryForObject(stopRow, String.class, dry)).as("the index stop moved too").isEqualTo("DOWN 23083 2");
 
         // the position closes at a Rs 10,400 loss: chart-line's own limit (Rs 10,000) stops its next entry
         jdbc.update("update exec.position set status = 'CLOSED', quantity_open = 0, closed_at = ?, realised_gross = -10400 "

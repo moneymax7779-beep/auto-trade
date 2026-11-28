@@ -114,10 +114,90 @@ public final class SpotTargets {
     private final KillSwitches audit;
     private Clock clock = Clock.systemUTC();
     private Executor sales = r -> Thread.ofVirtual().name("spot-sale").start(r);
+    /** TARGET: the trader's spot exit (V56). STOP: a chart line's index stop on the follower's side (V60). */
+    private final Kind kind;
+    private final String table;
+
+    /**
+     * What a watcher of this class watches: the trader's spot target (V56, exec.position_spot_target, sold when the
+     * index reaches the level in the position's favour) or a chart line's stop (V60, exec.position_spot_stop, sold when
+     * the index reaches the level against it). Same states, same per-position Exit path; their own exit reason and audit.
+     */
+    public enum Kind {
+        TARGET("exec.position_spot_target", EXIT_REASON, ACTOR, "SPOT_TARGET"),
+        STOP("exec.position_spot_stop", "SPOT_STOP", "spot-stop-watch", "SPOT_STOP");
+
+        final String table, exitReason, actor, audit;
+
+        Kind(String table, String exitReason, String actor, String audit) {
+            this.table = table;
+            this.exitReason = exitReason;
+            this.actor = actor;
+            this.audit = audit;
+        }
+
+        public String exitReason() {
+            return exitReason;
+        }
+
+        public String actor() {
+            return actor;
+        }
+    }
+
+    /** The exit reason of a sale by a chart line's index stop on the follower's side (V60). */
+    public static final String STOP_EXIT_REASON = "SPOT_STOP";
 
     public SpotTargets(DataSource dataSource) {
+        this(dataSource, Kind.TARGET);
+    }
+
+    private SpotTargets(DataSource dataSource, Kind kind) {
         this.jdbc = new JdbcTemplate(dataSource);
         this.audit = new KillSwitches(dataSource);
+        this.kind = kind;
+        this.table = kind.table;
+    }
+
+    /** The watcher (and writer) of the chart lines' index stops on the followers' side (V60). */
+    public static SpotTargets stops(DataSource dataSource) {
+        return new SpotTargets(dataSource, Kind.STOP);
+    }
+
+    public Kind kind() {
+        return kind;
+    }
+
+    /**
+     * V60: a chart line's index stop on {@code positionId} (a follower's chart-line position), set by the system when the
+     * entry fills and moved by a RESTOP: sold when the index reaches {@code level} against the position (a CE at or below
+     * it, a PE at or above). Not refused when the index is already there (it sells at the next look, as the line would).
+     * A stop already selling is left as it is. Returns true when written.
+     */
+    public boolean setStop(long accountId, long positionId, String underlying, String optionSide, double level,
+                           Long chartLineId, String actor) {
+        if (kind != Kind.STOP) {
+            throw new IllegalStateException("setStop is the STOP watcher's");
+        }
+        Double rounded = level(level);
+        Direction favour = directionOf(optionSide);
+        if (rounded == null || favour == null) {
+            return false;
+        }
+        Direction d = favour == Direction.UP ? Direction.DOWN : Direction.UP;
+        Spot latest = latest(underlying);
+        int changed = jdbc.update("insert into " + table + " (position_id, broker_account_id, underlying, direction, "
+                + "spot_level, status, set_by, set_at, spot_at_set, chart_line_id) values (?, ?, ?, ?, ?, 'WAITING', ?, now(), "
+                + "?, ?) on conflict (position_id) do update set direction = excluded.direction, spot_level = "
+                + "excluded.spot_level, generation = " + table + ".generation + 1, status = 'WAITING', set_by = "
+                + "excluded.set_by, set_at = now(), spot_at_set = excluded.spot_at_set, chart_line_id = excluded.chart_line_id, "
+                + "fired_at = null, fired_spot = null, last_try_at = null, next_try_at = null, tries = 0, last_result = null, "
+                + "updated_at = now() where " + table + ".status not in ('FIRING', 'SELLING')", positionId, accountId,
+                underlying, d.name(), rounded, actor, latest == null ? null : latest.price(), chartLineId);
+        if (changed == 1) {
+            lookedTo.remove(positionId);
+        }
+        return changed == 1;
     }
 
     /** Tests: the clock of the market-hours gate. */
@@ -234,14 +314,14 @@ public final class SpotTargets {
                 && LIVE.contains(now.get().status())) {
             return now.get();                                  // unchanged
         }
-        int changed = jdbc.update("insert into exec.position_spot_target (position_id, broker_account_id, underlying, "
+        int changed = jdbc.update("insert into " + table + " (position_id, broker_account_id, underlying, "
                 + "direction, spot_level, status, set_by, set_at, spot_at_set, by_admin, admin_reason) values (?, ?, ?, ?, ?, "
                 + "'WAITING', ?, now(), ?, ?, ?) on conflict (position_id) do update set underlying = excluded.underlying, "
                 + "direction = excluded.direction, spot_level = excluded.spot_level, generation = "
-                + "exec.position_spot_target.generation + 1, status = 'WAITING', set_by = excluded.set_by, set_at = now(), "
+                + "" + table + ".generation + 1, status = 'WAITING', set_by = excluded.set_by, set_at = now(), "
                 + "spot_at_set = excluded.spot_at_set, by_admin = excluded.by_admin, admin_reason = excluded.admin_reason, "
                 + "fired_at = null, fired_spot = null, last_try_at = null, next_try_at = null, tries = 0, last_result = null, "
-                + "updated_at = now() where exec.position_spot_target.status not in ('FIRING', 'SELLING')", positionId, account.id(),
+                + "updated_at = now() where " + table + ".status not in ('FIRING', 'SELLING')", positionId, account.id(),
                 underlying, d.name(), rounded, actor, spot, byAdmin, adminReason);
         if (changed == 0) {
             throw new IllegalArgumentException("the spot exit is selling this position now: wait for the sale");
@@ -274,7 +354,7 @@ public final class SpotTargets {
 
     public boolean clear(BrokerAccount account, long positionId, String actor, Map<String, ?> admin) {
         openPosition(account, positionId);
-        int changed = jdbc.update("update exec.position_spot_target set status = 'CLEARED', generation = generation + 1, "
+        int changed = jdbc.update("update " + table + " set status = 'CLEARED', generation = generation + 1, "
                 + "updated_at = now() where position_id = ? and broker_account_id = ? and status in ('WAITING', 'SELLING', "
                 + "'FAILED')", positionId, account.id());
         if (changed == 0) {
@@ -304,7 +384,7 @@ public final class SpotTargets {
     /** The account's spot exits on open positions (not removed), by position id. */
     public Map<Long, View> forAccount(long accountId) {
         Map<Long, View> out = new LinkedHashMap<>();
-        for (Map<String, Object> r : jdbc.queryForList(SELECT + "where t.broker_account_id = ? and t.status <> 'CLEARED' "
+        for (Map<String, Object> r : jdbc.queryForList(select() + "where t.broker_account_id = ? and t.status <> 'CLEARED' "
                 + "and p.status = 'OPEN'", accountId)) {
             View v = viewOf(r);
             out.put(v.positionId(), v);
@@ -313,12 +393,16 @@ public final class SpotTargets {
     }
 
     public Optional<View> view(long positionId) {
-        return jdbc.queryForList(SELECT + "where t.position_id = ?", positionId).stream().findFirst().map(SpotTargets::viewOf);
+        return jdbc.queryForList(select() + "where t.position_id = ?", positionId).stream().findFirst().map(SpotTargets::viewOf);
     }
 
-    private static final String SELECT = "select t.position_id, t.broker_account_id, t.underlying, t.direction, t.spot_level, "
+    private String select() {
+        return SELECT_COLUMNS + "from " + table + " t join exec.position p on p.id = t.position_id ";
+    }
+
+    private static final String SELECT_COLUMNS = "select t.position_id, t.broker_account_id, t.underlying, t.direction, t.spot_level, "
             + "t.status, t.set_by, t.set_at, t.spot_at_set, t.fired_at, t.fired_spot, t.tries, t.last_result, t.next_try_at, "
-            + "t.by_admin, t.admin_reason from exec.position_spot_target t join exec.position p on p.id = t.position_id ";
+            + "t.by_admin, t.admin_reason ";
 
     private static View viewOf(Map<String, Object> r) {
         return new View(((Number) r.get("position_id")).longValue(), ((Number) r.get("broker_account_id")).longValue(),
@@ -356,10 +440,10 @@ public final class SpotTargets {
      * whose next try is due; each claimed sale runs on its own. Returns one line per thing begun.
      */
     public List<String> watch(PositionTargets.Exiter exiter) {
-        jdbc.update("update exec.position_spot_target set status = 'SELLING', next_try_at = now(), last_result = 'the sale "
+        jdbc.update("update " + table + " set status = 'SELLING', next_try_at = now(), last_result = 'the sale "
                 + "was left unfinished (the worker stopped?): sold again', updated_at = now() where status = 'FIRING' and "
                 + "last_try_at < now() - make_interval(secs => ?)", (double) PositionTargets.STUCK_AFTER.toSeconds());
-        jdbc.update("update exec.position_spot_target t set status = 'ENDED', generation = generation + 1, last_result = "
+        jdbc.update("update " + table + " t set status = 'ENDED', generation = generation + 1, last_result = "
                 + "coalesce(t.last_result || ' · ', '') || 'the position was closed by ' || coalesce(p.exit_reason, 'another "
                 + "path'), updated_at = now() from exec.position p where p.id = t.position_id and t.status in ('WAITING', "
                 + "'SELLING') and (p.status <> 'OPEN' or p.quantity_open <= 0)");
@@ -371,7 +455,7 @@ public final class SpotTargets {
                 + "t.direction, t.spot_level, t.generation, t.status, t.set_at, t.tries, t.last_result, t.by_admin, "
                 + "t.admin_reason, t.fired_at, (t.next_try_at is null or t.next_try_at <= now()) due, now() db_now, p.symbol, "
                 + "p.tenant_id from "
-                + "exec.position_spot_target t join exec.position p on p.id = t.position_id where t.status in ('WAITING', "
+                + "" + table + " t join exec.position p on p.id = t.position_id where t.status in ('WAITING', "
                 + "'SELLING') and p.status = 'OPEN' and p.quantity_open > 0 order by t.position_id");
         java.util.Set<Long> live = new java.util.HashSet<>();
         for (Map<String, Object> r : rows) {
@@ -439,12 +523,12 @@ public final class SpotTargets {
             }
         } else if (r.get("fired_at") instanceof Timestamp fired && fired.toInstant().isBefore(open)) {
             // triggered on an earlier day: not sold at this open whatever the index (a gap may have turned it); the trader's Exit
-            int ended = jdbc.update("update exec.position_spot_target set status = 'FAILED', last_result = coalesce("
+            int ended = jdbc.update("update " + table + " set status = 'FAILED', last_result = coalesce("
                     + "last_result || ' · ', '') || 'triggered on an earlier day and not all sold before the close: not sold "
                     + "again at the open; use Exit', updated_at = now() where position_id = ? and status = 'SELLING' and "
                     + "generation = ?", positionId, generation);
             if (ended == 1) {
-                audit.audit(tenant, account, ACTOR, "SPOT_TARGET_SELL", Map.of("position", positionId, "symbol",
+                audit.audit(tenant, account, kind.actor, kind.audit + "_SELL", Map.of("position", positionId, "symbol",
                         r.get("symbol"), "level", level, "result", "triggered on an earlier day: not sold again", "status",
                         "FAILED"));
             }
@@ -452,14 +536,15 @@ public final class SpotTargets {
         } else if (!Boolean.TRUE.equals(r.get("due"))) {
             return null;                                       // SELLING: the next try is not due yet
         }
-        int claimed = jdbc.update("update exec.position_spot_target set status = 'FIRING', fired_at = coalesce(fired_at, "
+        int claimed = jdbc.update("update " + table + " set status = 'FIRING', fired_at = coalesce(fired_at, "
                 + "now()), fired_spot = coalesce(fired_spot, ?), last_try_at = now(), updated_at = now() where position_id = ? "
                 + "and status = ? and generation = ?", spot, positionId, status, generation);
         if (claimed != 1) {
             return null;                                       // set again, removed or claimed by another worker meanwhile
         }
-        String why = spot != null ? String.format(Locale.ROOT, "%s %.2f reached the spot exit %.2f", underlying, spot, level)
-                : String.format(Locale.ROOT, "the rest of the triggered spot exit %s %.2f", underlying, level);
+        String what = kind == Kind.STOP ? "chart line's index stop" : "spot exit";     // V56's wording kept for TARGET
+        String why = spot != null ? String.format(Locale.ROOT, "%s %.2f reached the %s %.2f", underlying, spot, what, level)
+                : String.format(Locale.ROOT, "the rest of the triggered %s %s %.2f", what, underlying, level);
         Map<String, Object> detail = new LinkedHashMap<>(Map.of("spot_level", level, "underlying", underlying, "spot",
                 spot == null ? "-" : spot, "why", why));
         if (Boolean.TRUE.equals(r.get("by_admin"))) {
@@ -510,13 +595,13 @@ public final class SpotTargets {
         int tries = s.tries();
         Duration wait = Duration.ZERO;
         if (closed) {
-            next = EXIT_REASON.equals(pos.get("exit_reason")) ? "DONE" : "ENDED";
+            next = kind.exitReason.equals(pos.get("exit_reason")) ? "DONE" : "ENDED";
             if ("ENDED".equals(next)) {
                 said = "the position was closed by " + pos.get("exit_reason") + " first";
             }
         } else if (failure != null && causedBy(failure, java.util.concurrent.TimeoutException.class)) {
             // the lane did not answer in time: the sale may still run there; left FIRING (repaired after STUCK_AFTER)
-            jdbc.update("update exec.position_spot_target set last_result = ?, updated_at = now() where position_id = ? and "
+            jdbc.update("update " + table + " set last_result = ?, updated_at = now() where position_id = ? and "
                     + "status = 'FIRING' and generation = ?", truncate("still selling on the account's lane: " + said),
                     s.positionId(), s.generation());
             return;
@@ -534,11 +619,11 @@ public final class SpotTargets {
             next = tries >= PositionTargets.MAX_TRIES ? "FAILED" : "SELLING";
             wait = PositionTargets.backOff(tries);
         }
-        int updated = jdbc.update("update exec.position_spot_target set status = ?, tries = ?, last_result = ?, next_try_at = "
+        int updated = jdbc.update("update " + table + " set status = ?, tries = ?, last_result = ?, next_try_at = "
                 + "now() + make_interval(secs => ?), updated_at = now() where position_id = ? and status = 'FIRING' and "
                 + "generation = ?", next, tries, truncate(said), (double) wait.toSeconds(), s.positionId(), s.generation());
         if (updated == 1 && (!"SELLING".equals(next) || !said.equals(s.lastResult()))) {
-            audit.audit(s.tenant(), s.account(), ACTOR, "SPOT_TARGET_SELL", Map.of("position", s.positionId(), "symbol",
+            audit.audit(s.tenant(), s.account(), kind.actor, kind.audit + "_SELL", Map.of("position", s.positionId(), "symbol",
                     s.symbol(), "level", s.level(), "spot", s.spot() == null ? "-" : s.spot(), "result", said, "status",
                     next));
         }

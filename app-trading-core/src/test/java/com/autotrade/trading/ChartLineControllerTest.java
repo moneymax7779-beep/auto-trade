@@ -82,7 +82,11 @@ class ChartLineControllerTest {
         assertThat(entry.key()).isEqualTo("chart:9:ENTER");
         assertThat(entry.context()).containsEntry("strategy_lots", 3.0).containsEntry("intended_lots", 3.0)
                 .containsEntry("liquidity_lots", 2.0).containsEntry("stop_pct", 31.5).containsEntry("chart_line_id", 9.0)
-                .containsEntry("line_live", 0.0);
+                .containsEntry("line_live", 0.0).containsEntry("index_stop", 23_068.0);      // V60: stop 23070 less 2 pts
+        ChartLineStore.Line put = new ChartLineStore.Line(11, DAY, "owner", "NIFTY", "PE", Kind.BREAKOUT, 23_100, 23_130,
+                23_040, 2, 8, 1, LocalTime.of(14, 45), "PAPER", "FIRED", null, null, 2);
+        assertThat(TradingSession.indexStop(put)).as("a put's stop sells 2 pts above its line").isEqualTo(23_132.0);
+        assertThat(TradingSession.lineRestop(put, 100).context()).containsEntry("index_stop", 23_132.0);
         assertThat(entry.context().keySet()).noneMatch(k -> k.startsWith("budget:"));
         assertThat(TradingSession.lineEntry(line, ce, 100, 31.5, Long.MAX_VALUE).context().get("liquidity_lots"))
                 .as("no book cap").isNaN();

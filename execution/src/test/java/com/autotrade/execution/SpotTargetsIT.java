@@ -49,12 +49,12 @@ class SpotTargetsIT {
     private static final LocalDate TODAY = LocalDate.now(IST);
     private static final Clock OPEN = Clock.fixed(TODAY.atTime(10, 0).atZone(IST).toInstant(), IST);
     private static final Clock PRE_OPEN = Clock.fixed(TODAY.atTime(9, 10).atZone(IST).toInstant(), IST);
-    private static final int N = 9;
+    private static final int N = 10;
     /** Position 5 is a CE; the others are PEs. */
     private static final int CE = 5;
     /** Each test's positions on an index of their own: one test's ticks never touch (or skew) another's levels. */
     private static final String[] U = {"NIFTY", "BANKNIFTY", "SENSEX", "FINNIFTY", "FINNIFTY", "MIDCPNIFTY", "BANKEX",
-            "NIFTYNXT50", "SENSEX50"};
+            "NIFTYNXT50", "SENSEX50", "CHARTSTOP"};
 
     private static PostgreSQLContainer postgres;
     private static HikariDataSource dataSource;
@@ -210,6 +210,39 @@ class SpotTargetsIT {
                 + "action = 'POSITION_EXIT'", String.class, accounts[0])).isEqualTo(SpotTargets.ACTOR);
         assertThat(s.forAccount(accounts[0])).as("not shown once the position is closed").isEmpty();
         assertThatThrownBy(() -> s.set(a0, ids[0], 25_900, "kc-sita")).hasMessageContaining("is not an open");
+    }
+
+    private static final PositionTargets.Exiter STOP_ENGINE = (account, position, audit) -> loop.exitAtSpotStop(account,
+            position, TODAY, audit);
+
+    /**
+     * V60 (chart-line plan 2026-11-28): a chart line's index stop on the follower's side sells the position when the
+     * index comes back through it (a PE's stop: the index at or above the level), in its own table beside the trader's
+     * spot target, exit reason SPOT_STOP; a RESTOP moves it.
+     */
+    @Test
+    void aChartLineStopSellsWhenTheIndexComesBackThroughIt() {
+        int i = 9;                                                // a PE on its own index
+        SpotTargets stops = SpotTargets.stops(dataSource).withClock(OPEN).withSales(Runnable::run)
+                .withSessionOpen(() -> Instant.now().minusSeconds(3600));
+        index(i, 26_000);
+        assertThat(stops.setStop(accounts[i], ids[i], U[i], "PE", 26_040, 7L, "chart-line")).isTrue();
+        assertThat(jdbc.queryForMap("select direction, spot_level, chart_line_id from exec.position_spot_stop where "
+                + "position_id = ?", ids[i])).containsEntry("direction", "UP").containsEntry("chart_line_id", 7L);
+        assertThat(jdbc.queryForObject("select count(*) from exec.position_spot_target where position_id = ?", Integer.class,
+                ids[i])).as("the trader's spot target untouched").isZero();
+        index(i, 26_030);
+        assertThat(stops.watch(STOP_ENGINE)).as("below a PE's stop: nothing").isEmpty();
+        assertThat(stops.setStop(accounts[i], ids[i], U[i], "PE", 26_020, 7L, "chart-line")).as("a RESTOP moves it").isTrue();
+        index(i, 26_025);
+        assertThat(stops.watch(STOP_ENGINE)).singleElement().asString().contains("the chart line's index stop 26020.00");
+        assertThat(positionStatus(i)).isEqualTo("CLOSED:SPOT_STOP");
+        assertThat(jdbc.queryForObject("select status from exec.position_spot_stop where position_id = ?", String.class,
+                ids[i])).isEqualTo("DONE");
+        assertThat(jdbc.queryForList("select action from exec.audit_log where broker_account_id = ? order by id",
+                String.class, accounts[i])).contains("SPOT_STOP_SELL");
+        assertThatThrownBy(() -> new SpotTargets(dataSource).setStop(1, 1, "NIFTY", "CE", 1, null, "x"))
+                .as("the trader's spot target writes no stops").isInstanceOf(IllegalStateException.class);
     }
 
     @Test

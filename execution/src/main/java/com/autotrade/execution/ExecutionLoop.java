@@ -514,7 +514,7 @@ public final class ExecutionLoop implements AutoCloseable {
      * keep the old fallback; every exit records where its price came from in the audit detail.
      */
     static final java.util.Set<String> PERSON_EXITS = java.util.Set.of("TRADER_EXIT", "ADMIN_EXIT", "FLATTEN",
-            PositionTargets.EXIT_REASON, SpotTargets.EXIT_REASON);
+            PositionTargets.EXIT_REASON, SpotTargets.EXIT_REASON, SpotTargets.STOP_EXIT_REASON);
 
     /**
      * The square-off of every broker whose time ({@link BrokerRules#squareOff}) has come at {@code now} (IST) and that was
@@ -711,6 +711,15 @@ public final class ExecutionLoop implements AutoCloseable {
      */
     public List<String> exitAtSpot(long accountId, long positionId, LocalDate day, Map<String, ?> audit) throws Exception {
         return exitAt(accountId, positionId, day, audit, SpotTargets.EXIT_REASON, SpotTargets.ACTOR);
+    }
+
+    /**
+     * A chart line's index stop on the follower's side sells one whole position (V60, {@link SpotTargets#stops}): the
+     * same per-position Exit path, exit reason {@link SpotTargets#STOP_EXIT_REASON}; no kill switch.
+     */
+    public List<String> exitAtSpotStop(long accountId, long positionId, LocalDate day, Map<String, ?> audit)
+            throws Exception {
+        return exitAt(accountId, positionId, day, audit, SpotTargets.STOP_EXIT_REASON, SpotTargets.Kind.STOP.actor());
     }
 
     private List<String> exitAt(long accountId, long positionId, LocalDate day, Map<String, ?> audit, String reason,

@@ -1297,6 +1297,14 @@ public final class TradingSession {
         return settings.account();
     }
 
+    /**
+     * V60: the index level at which the line's stop sells (ChartLines: the first tick at least the buffer beyond the stop
+     * line), the level a follower's own index stop watches.
+     */
+    static double indexStop(com.autotrade.execution.ChartLineStore.Line line) {
+        return line.stop() - line.lines().dir() * line.buffer();
+    }
+
     /** What SIGNAL-1 publishes when a held line's stop moves (V59 RESTOP). */
     record LineRestop(Map<String, Double> context, String reason, String key) {
     }
@@ -1311,6 +1319,7 @@ public final class TradingSession {
         context.put("stop_pct", stopPct);
         context.put("chart_line_id", (double) line.id());
         context.put("line_live", "LIVE".equals(line.mode()) ? 1.0 : 0.0);
+        context.put("index_stop", indexStop(line));            // V60: the follower's index stop moves too
         return new LineRestop(Map.copyOf(context), "chart #" + line.id() + " stop " + line.stop(),
                 "chart:" + line.id() + ":" + line.version() + ":RESTOP");
     }
@@ -1334,6 +1343,7 @@ public final class TradingSession {
         context.put("stop_pct", stopPct);
         context.put("chart_line_id", (double) line.id());
         context.put("line_live", "LIVE".equals(line.mode()) ? 1.0 : 0.0);   // D2: the followers' FanOut and check read it
+        context.put("index_stop", indexStop(line));            // V60: the follower's own index stop
         String reason = "chart #" + line.id() + " " + line.kind() + " " + line.entry() + " (" + line.side() + ")";
         return new LineEntry((int) Math.min(line.lots(), cap), line.lots() * (double) contract.lotSize() * ask,
                 Map.copyOf(context), reason, "chart:" + line.id() + ":ENTER");

@@ -69,7 +69,8 @@ public final class FollowerSimulator {
                            double budget, double referenceCapital, int lots, String legGroup, Instant at, String reason,
                            double sizeMultiplier, double strategyLots, double intendedLots, double liquidityLots,
                            double rvol, double callAsk, double putAsk, double bookQuantity, double stopPct,
-                           int fixedLots, Map<String, Double> setBudgets, boolean lineLive) {
+                           int fixedLots, Map<String, Double> setBudgets, boolean lineLive, double indexStop,
+                           double chartLineId) {
     }
 
     /** A broker exit is sent this many times at most, this far apart (code review 3 Nov 2026). */
@@ -133,7 +134,11 @@ public final class FollowerSimulator {
         this.kills = new KillSwitches(dataSource);
         this.tradingDay = new TradingDay(dataSource);
         this.liveStrategies = new LiveStrategies(dataSource);
+        this.spotStops = SpotTargets.stops(dataSource);
     }
+
+    /** V60: chart lines' index stops on this side (written when a chart-line entry fills, moved by RESTOP). */
+    private final SpotTargets spotStops;
 
     private String workerId;                     // set by an execution worker: claim intents before running them
     private Long leaseEpoch;                     // the worker's lease epoch, recorded on every order (fencing)
@@ -615,8 +620,27 @@ public final class FollowerSimulator {
         }
         long positionId = insertPosition(day, p, p.side(), fill, step == 0 ? Double.NaN : scale);
         protect(day, p, positionId);
+        lineStop(day, p, positionId);
         reconcileIfUnknown(day, p, fill);
         return done(p, fill.quantity());
+    }
+
+    /**
+     * V60: a chart-line position gets the line's index stop on this side (the decision's index_stop), so it is sold at the
+     * line even when the signal source stops without publishing an exit. A failure is logged: the broker stop protects
+     * the position meanwhile, and it never undoes the entry.
+     */
+    private void lineStop(Day day, Pending p, long positionId) {
+        if (!ChartLineStore.STRATEGY.equals(p.strategyId()) || !(p.indexStop() > 0)) {
+            return;
+        }
+        try {
+            spotStops.setStop(day.account.id(), positionId, p.underlying(), p.side(), p.indexStop(),
+                    Double.isNaN(p.chartLineId()) ? null : (long) p.chartLineId(), "chart-line");
+        } catch (RuntimeException e) {
+            log.warn("account {} ({}): the chart line's index stop of position {} not written: {}", day.account.id(),
+                    day.account.displayName(), positionId, e.toString());
+        }
     }
 
     /**
@@ -1889,6 +1913,7 @@ public final class FollowerSimulator {
         long positionId = ((Number) pos.get("id")).longValue();
         jdbc.update("update exec.position set stop_pct = ? where id = ?", p.stopPct(), positionId);
         protect(day, p, positionId);
+        lineStop(day, p, positionId);                                                  // V60: the index stop moves too
         log.info("account {} ({}): {} {} stop moved to {} % below entry (RESTOP)", day.account.id(),
                 day.account.displayName(), p.strategyId(), p.symbol(), p.stopPct());
         return done(p, ((Number) pos.get("quantity_open")).longValue());        // the quantity the moved stop covers
@@ -2016,6 +2041,7 @@ public final class FollowerSimulator {
             + "(d.context->>'call_ask')::float8 as call_ask, (d.context->>'put_ask')::float8 as put_ask, "
             + "(d.context->>'stop_pct')::float8 as stop_pct, (d.context->>'fixed_lots')::float8::int as fixed_lots, "
             + "d.context::text as context_json, coalesce((d.context->>'line_live')::float8, 0) = 1 as line_live, "
+            + "(d.context->>'index_stop')::float8 as index_stop, (d.context->>'chart_line_id')::float8 as chart_line_id, "
             // replay depth ceiling: what the signal account's own position got filled through the same book
             + "(select tp.quantity from trade.position tp where tp.session_id = d.signal_session_id "
             + "and tp.strategy_id = d.strategy_id and tp.underlying = d.underlying and tp.symbol = d.symbol "
@@ -2072,7 +2098,8 @@ public final class FollowerSimulator {
                 rs.getString("reason"), rs.getDouble("size_multiplier"), orNaN(rs, "strategy_lots"),
                 orNaN(rs, "intended_lots"), orNaN(rs, "liquidity_lots"), orNaN(rs, "rvol_tod"), orNaN(rs, "call_ask"),
                 orNaN(rs, "put_ask"), bookQuantity(rs), orNaN(rs, "stop_pct"), rs.getInt("fixed_lots"),
-                setBudgets(rs.getString("context_json")), rs.getBoolean("line_live"));
+                setBudgets(rs.getString("context_json")), rs.getBoolean("line_live"), orNaN(rs, "index_stop"),
+                orNaN(rs, "chart_line_id"));
     }
 
     /** v17: each strategy's premium budget on the signal's session ({@code budget:<strategy>} keys of the context). */

@@ -2,7 +2,7 @@
 
 Status: **decisions D1–D8 accepted 28 Nov 2026** ("Yes, accept all"). L0 committed (e92a1ac). L1 committed (2a8cf2e, review
 fixes 9a5bd54) on branch `feat/chart-line-l1`; L2 part one committed (46ea865, 12.3); L2 part two
-built there, not committed (12.4). Nothing deployed. No broker order runs against a live account from this plan until you ask for
+committed (c6f2d61, 12.4); V60 built there, not committed (12.5). Nothing deployed. No broker order runs against a live account from this plan until you ask for
 the LIVE pilot (phase L4).
 
 Your request, 28 Nov 2026: "I want the manually drawn line trades on the chart to be LIVE also, it should be selectable
@@ -555,6 +555,33 @@ Not covered:
     RESTOP), the account's loss limits and the square-off. A SIGNAL-1 that stops cleanly also publishes an EXIT
     (SESSION_STOPPED).
   - The broker-simulator test of RESTOP's modify and cancel-replace (IT 3).
+
+### 12.5 V60 index stops on the followers' side (28 Nov 2026, branch `feat/chart-line-l1`, not committed)
+
+- **`V60__position_spot_stop.sql`: its own table, `exec.position_spot_stop`**, shaped as V56's `position_spot_target`
+  plus `chart_line_id` (no foreign key, so it never blocks the stop). This differs from section 10's
+  "primary key (position_id, kind)" on V56: V56 is deployed and keyed by `position_id` in its watcher and API, so the
+  trader's spot target stays exactly as it is.
+- **`SpotTargets` takes a kind.** TARGET is V56 and unchanged. STOP is V60: table, exit reason `SPOT_STOP`, actor
+  `spot-stop-watch`, audit `SPOT_STOP_SELL`. `SpotTargets.stops(...)` gives the stop watcher. `setStop` writes the
+  row with the direction reversed (a CE sells at or below the level, a PE at or above). It is not refused when the
+  index is already there (it then sells at the next look), and it leaves a stop that is already selling alone.
+- **Who writes the rows.**
+  - SIGNAL-1's ENTER and RESTOP carry `index_stop` = the stop line plus its buffer beyond it (`TradingSession.indexStop`):
+    the level at which the session's own stop fires.
+  - A follower's filled chart-line entry writes its STOP row at that level, and a RESTOP moves it. A failure is logged;
+    the broker stop protects the position meanwhile.
+- **The execution service's `spotStopWatch`** runs every second beside `spotWatch`. It sells through
+  `ExecutionLoop.exitAtSpotStop`, the same per-position exit path. `SPOT_STOP` is a person exit: a paper sale needs a
+  fresh bid and is never made at the entry price.
+- **Not after 15:15.** This watcher reads `md.index_tick`, which freezes in the closing auction, so from 15:15 it does not
+  fire. Then SIGNAL-1 (on the synthetic K+C−P), the broker premium stop and the brokers' square-off (ZERODHA 15:20) cover
+  the position. A synthetic price in the worker would be a further step.
+- **Tests.**
+  - `SpotTargetsIT`: a PE's stop sells when the index comes back through it, a RESTOP moves it, the spot target is
+    untouched, and V56's wording is unchanged.
+  - `ChartLineFollowerIT`: an entry writes "DOWN 23068", and a RESTOP moves it to 23083.
+  - `ChartLineControllerTest`: `index_stop` on ENTER and RESTOP, for a call and a put.
 
 Each phase is its own branch and merge. Deploys to GCP after market hours, as always, and only when you ask. GCP is at
 flyway 56; V57 (member view) goes first.
