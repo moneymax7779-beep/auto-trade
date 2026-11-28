@@ -104,8 +104,22 @@ public record FollowerRisk(String version, CapitalLimits limits, int maxOpenPosi
     public record Combined(double maxOpenPremiumPct, long maxLotsPerContract, boolean shareLiquidity) {
     }
 
+    /**
+     * Keys a drafted risk file may carry before the code enforces them (follower-risk v22, chart-line plan
+     * docs/plans/2026-11-28-chart-line-live-plan.md: the per-strategy lot ceiling and loss sub-limit come in phase L2).
+     * This parser skips keys it does not know, so a file with one of these would load with that limit silently off: such
+     * a file is refused instead, until the limit is built.
+     */
+    static final java.util.List<String> NOT_ENFORCED_YET = java.util.List.of("live.max_lots", "capital.strategy_daily_loss");
+
     public static FollowerRisk load(Path file) {
         ThresholdConfig c = ThresholdConfig.load(file);
+        for (String key : NOT_ENFORCED_YET) {
+            if (c.has(key)) {
+                throw new IllegalArgumentException(file.getFileName() + ": " + key + " is not enforced yet (chart-line "
+                        + "plan phase L2); this risk file cannot be used until it is");
+            }
+        }
         return new FollowerRisk(c.version(), new CapitalLimits(c.getDouble("capital.daily_loss_pct"),
                 c.getDouble("capital.max_premium_per_trade_pct"), c.getDouble("capital.max_open_premium_pct"),
                 c.getDouble("capital.broker_funds_buffer_pct")),

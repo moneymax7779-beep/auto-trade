@@ -6,7 +6,8 @@
 #   bin/replay-desk 2026-11-13 30 10:30 on     # 30x, pauses at 10:30, the configured strategies trade alongside
 # Arguments: day, speed (market seconds per second), pause-at HH:MM, strategies on|off, port.
 # It keeps serving after the day ends so the trades can be looked at (Ctrl-C stops it). It never runs migrations: the
-# database is used as it is (the replay's trades are stored as a PAPER_REPLAY session, strategy "chart").
+# database is used as it is (the replay's trades are stored as a PAPER_REPLAY session, strategy "chart-line";
+# sessions stored before 28 Nov 2026 used "chart").
 set -euo pipefail
 DAY=${1:?usage: bin/replay-desk YYYY-MM-DD [speed=60] [pause-at=09:20] [strategies=off] [port=8098]}
 SPEED=${2:-60}
