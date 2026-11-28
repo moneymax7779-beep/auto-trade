@@ -145,6 +145,10 @@ class ChartLineController {
             if ("LIVE".equals(mode) && !"LIVE".equals(a.confirm())) {
                 throw new IllegalArgumentException("a LIVE line needs confirm: LIVE (typed)");
             }
+            if ("LIVE".equals(mode) && (a.confirmedRisk() == null || !(a.confirmedRisk() > 0))) {
+                throw new IllegalArgumentException("a LIVE line needs the rupee risk the ticket showed (confirmedRisk): "
+                        + "wait for the quote");
+            }
             if ("LIVE".equals(mode) && preview.resolve("LIVE").stream().noneMatch(t -> "LIVE".equals(t.outcome()))) {
                 // plan 4.3: refused when no account would take it LIVE (it would only be a PAPER line called LIVE)
                 throw new IllegalArgumentException("no account would take this line LIVE (none has chart-line in its LIVE "
@@ -203,7 +207,7 @@ class ChartLineController {
 
     @PostMapping({"/{id}/cancel", "/chart-orders/{id}/cancel"})
     ResponseEntity<?> cancel(@PathVariable long id, Principal principal) {
-        return call(s -> {
+        return callAnyway(s -> {
             Line line = store.cancel(id, null, actor(principal), "cancelled by the owner",
                     store.find(id).map(l -> s.indexPrice(l.underlying())).orElse(Double.NaN));
             poke();
@@ -220,14 +224,20 @@ class ChartLineController {
         if (x == null || !"EXIT".equals(x.confirm())) {
             return ResponseEntity.badRequest().body(Map.of("error", "confirm: EXIT"));
         }
-        return call(s -> {
+        return callAnyway(s -> {
             Line line = store.find(id).orElseThrow(() -> new IllegalArgumentException("no chart line #" + id));
             double spot = s.indexPrice(line.underlying());
-            Line after = "ARMED".equals(line.status())
+            boolean waiting = "ARMED".equals(line.status());
+            Line after = waiting
                     ? store.cancel(id, line.version(), actor(principal), "Exit now before the entry", spot)
                     : store.requestExit(id, actor(principal), spot);
             poke();
-            return view(after, s);
+            Map<String, Object> v = view(after, s);
+            // review 28 Nov 2026: say what Exit now did (the panel shows the result line under the order)
+            v.put("result", waiting ? List.of("cancelled before the entry")
+                    : List.of("exit asked: each live session sells its position at once; the followers' EXIT follows the "
+                            + "signal source's sale (LIVE accounts: real orders)"));
+            return v;
         });
     }
 
@@ -240,8 +250,22 @@ class ChartLineController {
     // ----
 
     private ResponseEntity<?> call(Function<TradingSession, Object> action) {
+        return call(action, true);
+    }
+
+    /**
+     * Cancel and Exit now (review 28 Nov 2026): plain writes every session picks up at its next read, so never refused
+     * because a session is slow or restarting (a stale SIGNAL-1 must not keep the owner from cancelling a line PAPER-1
+     * would trade alone, nor a stale PAPER-1 from exiting what SIGNAL-1 holds); only a live session must exist.
+     */
+    private ResponseEntity<?> callAnyway(Function<TradingSession, Object> action) {
+        return call(action, false);
+    }
+
+    private ResponseEntity<?> call(Function<TradingSession, Object> action, boolean watched) {
         TradingSession session = runner.current();
-        String why = unavailable(session, runner.sessions());
+        String why = watched ? unavailable(session, runner.sessions())
+                : session == null || !session.chartLinesOn() ? unavailable(session) : null;
         if (why != null) {
             return ResponseEntity.status(409).body(Map.of("error", why));
         }
@@ -334,7 +358,7 @@ class ChartLineController {
             return latest;
         }
         try {
-            return LocalTime.parse(text.length() == 5 ? text + ":00" : text);
+            return LocalTime.parse(text.trim(), java.time.format.DateTimeFormatter.ofPattern("H:mm[:ss]"));
         } catch (DateTimeParseException e) {
             throw new IllegalArgumentException("valid until: HH:MM");
         }
@@ -349,15 +373,49 @@ class ChartLineController {
         List<ChartLineStore.Leg> legs = store.legs(day);
         List<ChartLineStore.Event> events = store.events(day);
         Map<Long, ManagedPosition> held = session.chartLinePositions();
+        List<ChartLineStore.Follower> followers = followers(day);
         for (Line line : store.day(day)) {
-            out.add(view(line, session.accountLabel(), legs, events, held));
+            Map<String, Object> v = view(line, session.accountLabel(), legs, events, held);
+            v.put("followers", followerViews(line.id(), followers));
+            out.add(v);
         }
         return out;
     }
 
     private Map<String, Object> view(Line line, TradingSession session) {
         LocalDate day = line.day();
-        return view(line, session.accountLabel(), store.legs(day), store.events(day), session.chartLinePositions());
+        Map<String, Object> v = view(line, session.accountLabel(), store.legs(day), store.events(day),
+                session.chartLinePositions());
+        v.put("followers", followerViews(line.id(), followers(day)));
+        return v;
+    }
+
+    private List<ChartLineStore.Follower> followers(LocalDate day) {
+        try {
+            return store.followers(day);
+        } catch (RuntimeException e) {
+            return List.of();                 // the lines still show; the follower list is a read beside them
+        }
+    }
+
+    static List<Map<String, Object>> followerViews(long lineId, List<ChartLineStore.Follower> followers) {
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (ChartLineStore.Follower f : followers) {
+            if (f.lineId() != lineId) {
+                continue;
+            }
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("account", f.account());
+            m.put("mode", f.mode());
+            m.put("state", f.state());
+            m.put("refusal", f.refusal());
+            m.put("position", f.position());
+            m.put("open", f.quantityOpen());
+            m.put("exitReason", f.exitReason());
+            m.put("net", f.net());
+            out.add(m);
+        }
+        return out;
     }
 
     /**

@@ -620,7 +620,6 @@ public final class FollowerSimulator {
         }
         long positionId = insertPosition(day, p, p.side(), fill, step == 0 ? Double.NaN : scale);
         protect(day, p, positionId);
-        lineStop(day, p, positionId);
         reconcileIfUnknown(day, p, fill);
         return done(p, fill.quantity());
     }
@@ -630,12 +629,12 @@ public final class FollowerSimulator {
      * line even when the signal source stops without publishing an exit. A failure is logged: the broker stop protects
      * the position meanwhile, and it never undoes the entry.
      */
-    private void lineStop(Day day, Pending p, long positionId) {
+    private void lineStop(Day day, Pending p, long positionId, String positionSide) {
         if (!ChartLineStore.STRATEGY.equals(p.strategyId()) || !(p.indexStop() > 0)) {
             return;
         }
         try {
-            spotStops.setStop(day.account.id(), positionId, p.underlying(), p.side(), p.indexStop(),
+            spotStops.setStop(day.account.id(), positionId, p.underlying(), positionSide, p.indexStop(),
                     Double.isNaN(p.chartLineId()) ? null : (long) p.chartLineId(), "chart-line");
         } catch (RuntimeException e) {
             log.warn("account {} ({}): the chart line's index stop of position {} not written: {}", day.account.id(),
@@ -724,6 +723,15 @@ public final class FollowerSimulator {
         }
         long lots = Math.max(1, (long) Math.floor(p.strategyLots() * scale));
         long held = ((Number) position.get("quantity_open")).longValue();
+        Integer strategyCap = strategyLotCap(p);                           // v22: the cap is on what is held, adds too
+        if (strategyCap != null) {
+            long heldLots = held / p.lotSize();
+            if (heldLots >= strategyCap) {
+                return skip(p, "STRATEGY_MAX_LOTS", p.strategyId() + " holds " + heldLots + " lot(s), its ceiling is "
+                        + strategyCap + " (" + risk.version() + ")");
+            }
+            lots = Math.min(lots, strategyCap - heldLots);
+        }
         if (risk.combined() != null && risk.combined().shareLiquidity() && venue.broker() && p.liquidityLots() > 0) {
             lots = Math.min(lots, (long) Math.floor(p.liquidityLots() * liquidityShare(day, p)));   // v4: the add's book share
             if (lots < 1) {
@@ -1274,13 +1282,15 @@ public final class FollowerSimulator {
 
     /** The new position (its stop_pct: the signal's, else none); returns its id. */
     private long insertPosition(Day day, Pending p, String side, FollowerVenue.Fill fill, double scale) {
-        return jdbc.queryForObject("insert into exec.position (tenant_id, broker_account_id, entry_trade_intent_id, "
+        long id = jdbc.queryForObject("insert into exec.position (tenant_id, broker_account_id, entry_trade_intent_id, "
                         + "strategy_id, underlying, option_side, instrument_token, instrument_key, symbol, quantity_open, "
                         + "average_entry, opened_at, charges, status, sizing_scale, stop_pct) values (?, ?, ?, ?, ?, ?, ?, ?, ?, "
                         + "?, ?, ?, ?, 'OPEN', ?, ?) returning id", Long.class, day.account.tenantId(), day.account.id(),
                 p.intentId(), p.strategyId(), p.underlying(), side, p.token(), p.instrumentKey(), p.symbol(), fill.quantity(),
                 fill.price(), Timestamp.from(fill.at()), buyCharges(day, p, fill), Double.isNaN(scale) ? null : scale,
                 Double.isNaN(p.stopPct()) ? null : p.stopPct());
+        lineStop(day, p, id, side);                // V60: every chart-line position gets its line's index stop (review)
+        return id;
     }
 
     private void addToPosition(Day day, Pending p, long positionId, long held, double average, FollowerVenue.Fill fill) {
@@ -1910,13 +1920,72 @@ public final class FollowerSimulator {
         if (!(p.stopPct() > 0 && p.stopPct() < 100)) {
             return reject(p, "BAD_STOP", "RESTOP needs a stop_pct between 0 and 100, not " + p.stopPct());
         }
+        long token = ((Number) pos.get("instrument_token")).longValue();
+        if (token != p.token()) {
+            // review 28 Nov 2026: never re-price another contract's stop (a position left from an earlier line)
+            return skip(p, "CONTRACT_MISMATCH", "the open " + p.strategyId() + " position is " + pos.get("symbol")
+                    + ", the RESTOP is for " + p.symbol());
+        }
         long positionId = ((Number) pos.get("id")).longValue();
+        lineStop(day, p, positionId, (String) pos.get("option_side"));                // V60: the index stop moves first
+        double average = ((Number) pos.get("average_entry")).doubleValue();
+        double trigger = average * (1 - p.stopPct() / 100);
+        double bid;
+        try {
+            bid = mark(day.account, pos);
+        } catch (RuntimeException e) {
+            bid = Double.NaN;
+        }
+        if (bid > 0 && trigger >= bid) {
+            // review 28 Nov 2026: a stop at or above the bid is refused by the broker (or sells at once); the old stop is
+            // kept, and the line's own exits (the signal's EXIT, the index stop) sell the position
+            return skip(p, "STOP_ABOVE_BID", String.format(java.util.Locale.ROOT, "the moved stop %.2f is at or above "
+                    + "the bid %.2f: the old stop is kept", trigger, bid));
+        }
+        Object oldPct = pos.get("stop_pct");
         jdbc.update("update exec.position set stop_pct = ? where id = ?", p.stopPct(), positionId);
-        protect(day, p, positionId);
-        lineStop(day, p, positionId);                                                  // V60: the index stop moves too
-        log.info("account {} ({}): {} {} stop moved to {} % below entry (RESTOP)", day.account.id(),
-                day.account.displayName(), p.strategyId(), p.symbol(), p.stopPct());
-        return done(p, ((Number) pos.get("quantity_open")).longValue());        // the quantity the moved stop covers
+        String outcome = restopProtect(day, p, positionId, oldPct);
+        log.info("account {} ({}): {} {} stop moved to {} % below entry (RESTOP): {}", day.account.id(),
+                day.account.displayName(), p.strategyId(), p.symbol(), p.stopPct(), outcome);
+        if (outcome != null) {
+            return reject(p, "RESTOP_FAILED", outcome);
+        }
+        long open = jdbc.queryForObject("select quantity_open from exec.position where id = ?", Long.class, positionId);
+        return open > 0 ? done(p, open) : skip(p, "SOLD", "the position was sold while its stop moved");
+    }
+
+    /**
+     * Moves the broker stop for a RESTOP. Unlike an entry's protection, a refusal never sells the position nor stops the
+     * account (review 28 Nov 2026): the position had a working stop, so the old stop_pct is put back and the stop placed
+     * again at it. Only when even that fails is it an unprotected position, handled as any (protectRest). Returns null
+     * when the moved stop rests, else why not.
+     */
+    private String restopProtect(Day day, Pending p, long positionId, Object oldPct) {
+        FollowerVenue.Protection r;
+        try {
+            r = venue.protect(day.account, positionId, leaseEpoch);
+        } catch (BrokerException e) {
+            if (e.kind() == BrokerException.Kind.SESSION) {
+                throw e;
+            }
+            r = FollowerVenue.Protection.later(e.getMessage());
+        }
+        if (r.soldQuantity() > 0) {
+            book(day, positionId, r.sold(), r.at(), "BROKER_STOP");
+            return null;
+        }
+        if (r.isLater()) {
+            unarmed(day, positionId, p.symbol(), r);                // re-armed next turn, as any unconfirmed stop
+            return null;
+        }
+        if (r.failure() == null) {
+            armed(positionId);
+            return null;
+        }
+        jdbc.update("update exec.position set stop_pct = ? where id = ?", oldPct, positionId);
+        RestStop back = protectRest(day, positionId, p.symbol());
+        return "the broker refused the moved stop (" + r.failure() + "); the old stop is "
+                + (back == RestStop.ARMED ? "back" : "being restored: " + back);
     }
 
     private String done(Pending p, long quantity) {
@@ -1958,7 +2027,8 @@ public final class FollowerSimulator {
     /** The open position of a strategy on an underlying; {@code side} narrows to one straddle leg. */
     private Map<String, Object> openPosition(long accountId, String strategyId, String underlying, String side) {
         List<Map<String, Object>> rows = jdbc.queryForList("select id, entry_trade_intent_id, quantity_open, average_entry, "
-                + "sizing_scale, instrument_token, instrument_key from exec.position where broker_account_id = ? and strategy_id = ? "
+                + "sizing_scale, instrument_token, instrument_key, option_side, stop_pct, symbol from exec.position "
+                + "where broker_account_id = ? and strategy_id = ? "
                 + "and underlying = ? "
                 + "and status = 'OPEN' and (?::text is null or option_side = ?) order by id limit 1", accountId, strategyId,
                 underlying, side, side);

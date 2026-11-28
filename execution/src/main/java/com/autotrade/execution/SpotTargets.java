@@ -159,6 +159,13 @@ public final class SpotTargets {
         this.table = kind.table;
     }
 
+    /** The trader's set and clear are the TARGET kind's only (a STOP is the system's: {@link #setStop}). */
+    private void requireTarget() {
+        if (kind != Kind.TARGET) {
+            throw new IllegalStateException("the trader's spot exit is the TARGET watcher's");
+        }
+    }
+
     /** The watcher (and writer) of the chart lines' index stops on the followers' side (V60). */
     public static SpotTargets stops(DataSource dataSource) {
         return new SpotTargets(dataSource, Kind.STOP);
@@ -279,6 +286,7 @@ public final class SpotTargets {
      * detail (by_admin, admin_reason, ...; null: the workspace's own people). IllegalArgumentException when refused.
      */
     public View set(BrokerAccount account, long positionId, double level, String actor, Map<String, ?> admin) {
+        requireTarget();
         boolean byAdmin = admin != null && Boolean.TRUE.equals(admin.get("by_admin"));
         String adminReason = byAdmin && admin.get("admin_reason") != null ? String.valueOf(admin.get("admin_reason")) : null;
         if (account.role() == AccountRole.SIGNAL_SOURCE) {
@@ -353,6 +361,7 @@ public final class SpotTargets {
     }
 
     public boolean clear(BrokerAccount account, long positionId, String actor, Map<String, ?> admin) {
+        requireTarget();
         openPosition(account, positionId);
         int changed = jdbc.update("update " + table + " set status = 'CLEARED', generation = generation + 1, "
                 + "updated_at = now() where position_id = ? and broker_account_id = ? and status in ('WAITING', 'SELLING', "

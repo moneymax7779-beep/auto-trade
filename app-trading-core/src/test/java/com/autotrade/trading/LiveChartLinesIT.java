@@ -368,6 +368,74 @@ class LiveChartLinesIT {
         assertThat(store.fire(line.id(), "SIGNAL-1", 23_110)).isFalse();
     }
 
+    /** Review 28 Nov 2026: a claim writes the session's leg with the line, so a line is never DONE while one buys. */
+    @Test
+    void aLineIsNeverDoneWhileASessionHoldsItsClaim() {
+        index("10:00:00", 23_080);
+        Line line = arm(23_100, 23_070, 23_160, "14:45");
+        assertThat(store.claim(line.id(), 501, "PAPER-1", 23_102)).isEqualTo("ARMED");
+        assertThat(store.claim(line.id(), 501, "PAPER-1", 23_102)).as("never a second claim of one session").isNull();
+        assertThat(store.claim(line.id(), 502, "SIGNAL-1", 23_102)).as("the other session joins").isEqualTo("FIRED");
+        store.leg(new ChartLineStore.Leg(line.id(), 501, "PAPER-1", "REFUSED", "capital", null, null, null, null, null,
+                null, null));
+        assertThat(status(line.id())).as("SIGNAL-1's claim still works it").isEqualTo("FIRED");
+        store.leg(new ChartLineStore.Leg(line.id(), 502, "SIGNAL-1", "REFUSED", "capital", null, null, null, null, null,
+                null, null));
+        assertThat(status(line.id())).isEqualTo("DONE");
+        assertThat(store.claim(line.id(), 501, "PAPER-1", 23_102)).as("a refused session never buys it again").isNull();
+    }
+
+    /** Review 28 Nov 2026: a read older than one already applied never reverts a dragged stop nor publishes it. */
+    @Test
+    void aStaleReadNeverRevertsAMovedStop() {
+        index("10:00:00", 23_080);
+        quote("10:00:00", 99.5, 100, 100);
+        Line line = arm(23_100, 23_070, 23_160, "14:45");
+        index("10:02:00", 23_102);
+        quote("10:02:01", 99.5, 100, 100);
+        index("10:02:01", 23_110);
+        List<Line> stale = signal.lines.load();             // read before the drag, applied after it
+        Line moved = store.move(line.id(), store.find(line.id()).orElseThrow().version(), 23_100, 23_085, 23_160,
+                line.kind(), "owner", 23_110);
+        signal.reload();
+        signal.lines.apply(stale);
+        assertThat(jdbc.queryForObject("select count(*) from exec.signal_decision where action = 'RESTOP'", Integer.class))
+                .as("one RESTOP, the new stop's").isEqualTo(1);
+        index("10:03:00", 23_080);                          // past the new stop (23085 - 2): sold
+        assertThat(legStatuses(line.id(), "SIGNAL-1")).containsExactly("EXITING");
+        assertThat(moved.stop()).isEqualTo(23_085);
+    }
+
+    /** Review 28 Nov 2026: a stop dragged before the buy filled is published once it fills, not lost. */
+    @Test
+    void aStopMovedBeforeTheFillIsPublishedAfterIt() {
+        index("10:00:00", 23_080);
+        quote("10:00:00", 99.5, 100, 100);
+        Line line = arm(23_100, 23_070, 23_160, "14:45");
+        index("10:02:00", 23_102);                          // bought, not yet filled (no quote since)
+        assertThat(legStatuses(line.id(), "SIGNAL-1")).containsExactly("TRIGGERED");
+        store.move(line.id(), store.find(line.id()).orElseThrow().version(), 23_100, 23_080, 23_160, line.kind(), "owner",
+                23_102);
+        signal.reload();
+        assertThat(jdbc.queryForObject("select count(*) from exec.signal_decision where action = 'RESTOP'", Integer.class))
+                .isZero();
+        quote("10:02:01", 99.5, 100, 100);
+        index("10:02:01", 23_105);                          // filled: the moved stop goes out now
+        assertThat(jdbc.queryForObject("select count(*) from exec.signal_decision where action = 'RESTOP'", Integer.class))
+                .isEqualTo(1);
+    }
+
+    /** Review 28 Nov 2026: Exit now on a fired line nobody holds ends it (it no longer blocks the index all day). */
+    @Test
+    void exitNowEndsAFiredLineNobodyHolds() {
+        index("10:00:00", 23_080);
+        Line line = arm(23_100, 23_070, 23_160, "14:45");
+        store.fire(line.id(), "test", 23_102);               // fired, no session's leg (a crashed buy)
+        store.requestExit(line.id(), "owner", 23_102);
+        assertThat(status(line.id())).isEqualTo("DONE");
+        assertThat(arm(23_150, 23_120, 23_200, "14:45").status()).as("the index is free again").isEqualTo("ARMED");
+    }
+
     @Test
     void aRestartedSessionNeverTakesALineFiredBeforeItStarted() {
         index("10:00:00", 23_080);

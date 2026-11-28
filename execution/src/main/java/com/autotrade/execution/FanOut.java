@@ -84,9 +84,13 @@ public final class FanOut {
                 + "' "
                 + "and a.tenant_id = b.tenant_id "
                 + "and (coalesce(s.mode_override, a.trade_mode) <> 'LIVE' or a.live_trading_enabled) "
-                // chart-line (plan 2026-11-28, D2): a PAPER line reaches PAPER books only (a real account's own paper twin
-                // takes it where it subscribes); a LIVE line every subscriber, the LIVE list deciding at the follower
-                + "and (d.strategy_id <> '" + ChartLineStore.STRATEGY + "' or coalesce(s.mode_override, a.trade_mode) = 'PAPER' "
+                // chart-line (plan 2026-11-28, D2): a PAPER line's entry reaches PAPER books only (a real account's own
+                // paper twin takes it where it subscribes); a LIVE line's every subscriber, the LIVE list deciding at the
+                // follower. An EXIT reaches every subscriber whatever the line (review 28 Nov 2026: the signal's EXIT
+                // carries no line_live, so a LIVE line's target, Exit now and square-off never reached the LIVE
+                // accounts holding it); an account holding nothing skips it (NOT_HELD)
+                + "and (d.strategy_id <> '" + ChartLineStore.STRATEGY + "' or d.action = 'EXIT' "
+                + "or coalesce(s.mode_override, a.trade_mode) = 'PAPER' "
                 + "or coalesce((d.context->>'line_live')::float8, 0) = 1) "
                 // an exit, or a held position's stop moved (RESTOP, V59), reaches a follower whatever its subscription time
                 + "and (d.action in ('EXIT', 'RESTOP') or s.enabled_at <= d.decided_at "

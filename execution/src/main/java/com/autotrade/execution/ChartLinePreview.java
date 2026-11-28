@@ -43,18 +43,24 @@ public final class ChartLinePreview {
 
     private final JdbcTemplate jdbc;
     private final LiveStrategies liveStrategies;
+    private final KillSwitches kills;
+    private final com.autotrade.account.AccountStore accounts;
 
     public ChartLinePreview(DataSource dataSource) {
         this.jdbc = new JdbcTemplate(dataSource);
         this.liveStrategies = new LiveStrategies(dataSource);
+        this.kills = new KillSwitches(dataSource);
+        this.accounts = new com.autotrade.account.AccountStore(dataSource);
     }
 
     /** Every enabled chart-line subscriber and what a line of {@code mode} (PAPER or LIVE) would do there. */
     public List<Target> resolve(String mode) {
         boolean live = "LIVE".equals(mode);
         List<Target> out = new ArrayList<>();
+        boolean off = liveStrategies.off().contains(ChartLineStore.STRATEGY);
         for (Map<String, Object> a : jdbc.queryForList("select a.id, a.display_name, a.broker_type, a.risk_file, "
-                + "a.live_trading_enabled, coalesce(s.mode_override, a.trade_mode) as mode from acct.strategy_subscription s "
+                + "a.live_trading_enabled, a.trade_mode as account_mode, coalesce(s.mode_override, a.trade_mode) as mode "
+                + "from acct.strategy_subscription s "
                 + "join acct.broker_account a on a.id = s.broker_account_id where s.strategy_id = ? and s.enabled "
                 + "and a.enabled and a.account_role = 'FOLLOWER_TRADE' and a.mirror_of is null order by a.id",
                 ChartLineStore.STRATEGY)) {
@@ -62,6 +68,22 @@ public final class ChartLinePreview {
             String name = (String) a.get("display_name");
             String broker = (String) a.get("broker_type");
             String accountMode = (String) a.get("mode");
+            // review 28 Nov 2026: what the follower's check refuses is shown as nothing (V35 OFF, a kill switch, a real
+            // account whose subscription is overridden to PAPER: check() takes a PAPER line on a PAPER account only)
+            if (off) {
+                out.add(new Target(id, name, broker, accountMode, "NONE", null, "chart-line is turned OFF (Strategies)"));
+                continue;
+            }
+            String killed = accounts.byId(id).map(acc -> kills.engaged(acc, ChartLineStore.STRATEGY, null)).orElse(null);
+            if (killed != null) {
+                out.add(new Target(id, name, broker, accountMode, "NONE", null, "a kill switch is engaged: " + killed));
+                continue;
+            }
+            if ("PAPER".equals(accountMode) && !"PAPER".equals(a.get("account_mode"))) {
+                out.add(new Target(id, name, broker, accountMode, "NONE", null, "a real account with a PAPER override "
+                        + "takes no chart line (its paper twin does, if it subscribes)"));
+                continue;
+            }
             if ("PAPER".equals(accountMode)) {
                 out.add(new Target(id, name, broker, accountMode, "PAPER", null, "a paper book"));
             } else if (!live) {

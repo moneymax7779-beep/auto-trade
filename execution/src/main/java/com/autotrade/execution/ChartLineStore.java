@@ -58,14 +58,50 @@ public final class ChartLineStore {
     public record Event(long id, long lineId, Instant at, String kind, String actor, Double index, String detail) {
     }
 
+    /**
+     * One follower account's outcome of a line's published entry (review 28 Nov 2026: the panel showed only the two
+     * sessions, never which real accounts bought, were refused or still hold): its mode, the intent's state and refusal,
+     * and its position.
+     */
+    public record Follower(long lineId, String account, String mode, String state, String refusal, String position,
+                           Long quantityOpen, String exitReason, Double net) {
+    }
+
+    /** The day's follower outcomes of chart-line entries, by line (from the ENTER decisions' chart_line_id). */
+    public List<Follower> followers(LocalDate day) {
+        return jdbc.query("select (d.context->>'chart_line_id')::float8::bigint as line_id, a.display_name, "
+                + "i.execution_mode, i.state, coalesce(i.reject_code || ': ' || i.reject_reason, i.reject_code) as refusal, "
+                + "p.status as position, p.quantity_open, p.exit_reason, "
+                + "case when p.status = 'CLOSED' then p.realised_gross - p.charges end as net "
+                + "from exec.signal_decision d join exec.trade_batch b on b.signal_decision_id = d.id "
+                + "join exec.trade_intent i on i.trade_batch_id = b.id join acct.broker_account a on a.id = i.broker_account_id "
+                + "left join exec.position p on p.entry_trade_intent_id = i.id "
+                + "where d.session_date = ? and d.strategy_id = ? and d.action = 'ENTER' and d.context->>'chart_line_id' is not null "
+                + "order by i.id", (rs, n) -> new Follower(rs.getLong("line_id"), rs.getString("display_name"),
+                rs.getString("execution_mode"), rs.getString("state"), rs.getString("refusal"), rs.getString("position"),
+                (Long) rs.getObject("quantity_open"), rs.getString("exit_reason"), doubleOrNull(rs, "net")),
+                Date.valueOf(day), STRATEGY);
+    }
+
     private static final String COLUMNS = "id, session_date, created_by, underlying, option_side, entry_kind, entry_price, "
             + "stop_price, target_price, buffer_points, no_chase_points, lots, valid_until, line_mode, status, status_reason, "
             + "exit_requested_at, version";
 
     private final JdbcTemplate jdbc;
+    private final org.springframework.transaction.support.TransactionTemplate tx;
+
+    /**
+     * Review 28 Nov 2026: the sessions call this under their trading lock; a slow database must cost a refused write,
+     * never a frozen trading loop, so every statement times out after {@link #QUERY_TIMEOUT_SEC} s.
+     */
+    static final int QUERY_TIMEOUT_SEC = 2;
 
     public ChartLineStore(DataSource dataSource) {
         this.jdbc = new JdbcTemplate(dataSource);
+        this.jdbc.setQueryTimeout(QUERY_TIMEOUT_SEC);
+        this.tx = new org.springframework.transaction.support.TransactionTemplate(
+                new org.springframework.jdbc.datasource.DataSourceTransactionManager(dataSource));
+        this.tx.setTimeout(QUERY_TIMEOUT_SEC * 2);
     }
 
     // ---- the owner's writes (the API) ----
@@ -146,26 +182,49 @@ public final class ChartLineStore {
             throw changed(id);
         }
         event(id, "EXIT_REQUESTED", by, index, "Exit now");
+        doneIfFlat(id);                       // review 28 Nov 2026: a fired line nobody holds ends here, not never
         return find(id).orElseThrow();
     }
 
     // ---- the sessions' writes ----
 
     /**
-     * ARMED -> FIRED; also DONE -> FIRED for a line no Exit now was asked for: a session whose buy was refused leaves
-     * the line DONE at once (no leg working), and the other session, crossing the same tick a moment later, must still
-     * take its own leg (review 28 Nov 2026). Only a session that saw the line ARMED calls this. False when another
-     * session fired it first, or the owner ended it (cancelled, Exit now) or it voided or expired.
+     * A session's claim of a line it saw cross its entry (review 28 Nov 2026): in ONE statement the line becomes FIRED
+     * and this session's leg is written TRIGGERED, so no moment exists in which the line is FIRED with no working leg
+     * of this session (the other session's refused leg could otherwise mark it DONE while this one is still buying).
+     * Accepted from ARMED, from FIRED (the other session fired it on the same tick: this one takes its own leg) and
+     * from DONE without an Exit now (the other session's buy was refused and ended it first). Refused when this session
+     * already has a leg of the line (never a second buy), when Exit now was asked, or when the owner ended it (cancelled,
+     * void, expired). Returns the line's status before the claim, null when refused.
      */
-    public boolean fire(long id, String actor, double index) {
-        String before = jdbc.query("update exec.chart_line l set status = 'FIRED', status_reason = null, "
+    public String claim(long id, long sessionId, String label, double index) {
+        String before = jdbc.query("with f as (update exec.chart_line l set status = 'FIRED', status_reason = null, "
                 + "version = l.version + 1, updated_at = now() from exec.chart_line o where l.id = ? and o.id = l.id "
-                + "and (l.status = 'ARMED' or (l.status = 'DONE' and l.exit_requested_at is null)) returning o.status",
-                rs -> rs.next() ? rs.getString(1) : null, id);
+                + "and l.status in ('ARMED', 'FIRED', 'DONE') and l.exit_requested_at is null "
+                + "and not exists (select 1 from exec.chart_line_leg g where g.chart_line_id = l.id and g.session_id = ?) "
+                + "returning l.id, o.status as before), "
+                + "g as (insert into exec.chart_line_leg (chart_line_id, session_id, session_label, status) "
+                + "select id, ?, ?, 'TRIGGERED' from f returning chart_line_id) "
+                + "select f.before from f join g on g.chart_line_id = f.id",
+                rs -> rs.next() ? rs.getString(1) : null, id, sessionId, sessionId, label);
         if (before != null) {
-            event(id, "DONE".equals(before) ? "REOPENED" : "FIRED", actor, index, "");
+            event(id, switch (before) {
+                case "ARMED" -> "FIRED";
+                case "DONE" -> "REOPENED";
+                default -> "JOINED";
+            }, label, index, "");
         }
-        return before != null;
+        return before;
+    }
+
+    /** Tests: as {@link #claim} for an actor with no session (the line only: no leg). */
+    public boolean fire(long id, String actor, double index) {
+        boolean fired = jdbc.update("update exec.chart_line set status = 'FIRED', status_reason = null, "
+                + "version = version + 1, updated_at = now() where id = ? and status = 'ARMED'", id) == 1;
+        if (fired) {
+            event(id, "FIRED", actor, index, "");
+        }
+        return fired;
     }
 
     /** ARMED -> {@code status} (VOID, EXPIRED, CANCELLED); false when it was no longer waiting. */
@@ -197,11 +256,27 @@ public final class ChartLineStore {
         }
     }
 
-    /** FIRED -> DONE once no session's leg of the line is still working. */
+    /**
+     * FIRED -> DONE once no session's leg of the line is still working. The line's row is locked first and the legs read
+     * in a statement after it (review 28 Nov 2026): a claim that commits meanwhile holds that lock, so its TRIGGERED leg
+     * is always seen and a line is never DONE while a session is buying it.
+     */
     public void doneIfFlat(long id) {
-        if (jdbc.update("update exec.chart_line l set status = 'DONE', version = version + 1, updated_at = now() "
-                + "where l.id = ? and l.status = 'FIRED' and not exists (select 1 from exec.chart_line_leg g "
-                + "where g.chart_line_id = l.id and g.status in ('TRIGGERED', 'OPEN', 'EXITING'))", id) == 1) {
+        Boolean done = tx.execute(status -> {
+            String now = jdbc.queryForList("select status from exec.chart_line where id = ? for update", String.class, id)
+                    .stream().findFirst().orElse(null);
+            if (!"FIRED".equals(now)) {
+                return false;
+            }
+            Integer working = jdbc.queryForObject("select count(*) from exec.chart_line_leg where chart_line_id = ? "
+                    + "and status in ('TRIGGERED', 'OPEN', 'EXITING')", Integer.class, id);
+            if (working != null && working > 0) {
+                return false;
+            }
+            return jdbc.update("update exec.chart_line set status = 'DONE', version = version + 1, updated_at = now() "
+                    + "where id = ?", id) == 1;
+        });
+        if (Boolean.TRUE.equals(done)) {
             event(id, "DONE", "system", Double.NaN, "no session holds a position from this line");
         }
     }

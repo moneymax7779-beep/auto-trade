@@ -169,7 +169,8 @@ class BrokerVenueIT {
             1000.0, "stop_pct", 25.0);
 
     private static List<Map<String, Object>> workingStops(BrokerAccount a) {
-        return orders(a).stream().filter(r -> r.get("role").equals("STOP") && !r.get("status").equals("CANCELLED")).toList();
+        return orders(a).stream().filter(r -> r.get("role").equals("STOP")
+                && !List.of("CANCELLED", "REJECTED").contains(r.get("status"))).toList();
     }
 
     /** A follower simulator for the broker account through a fresh Kite simulator (fast order rules). */
@@ -312,6 +313,30 @@ class BrokerVenueIT {
                 .satisfies(r -> assertThat((Double) r.get("trigger_price")).isEqualTo(85.0));
         assertThat(orders(s.broker())).filteredOn(r -> r.get("role").equals("STOP") && r.get("status").equals("CANCELLED"))
                 .singleElement().satisfies(r -> assertThat((Double) r.get("trigger_price")).isEqualTo(75.0));
+        assertThat(sim.netQuantities()).containsEntry("NIFTY26O2023100PE", 975L);
+    }
+
+    /**
+     * Review 28 Nov 2026: the broker refuses the moved stop outright (the modify, then its re-place): the position keeps a
+     * stop at the OLD level; no emergency sell, no kill switch (a RESTOP is never an entry's protection failure).
+     */
+    @Test
+    void aRefusedRestopKeepsTheOldStopAndNeverSells() throws Exception {
+        Setup s = setup(false);
+        decide(s, "09:25:00", SignalDecision.Action.ENTER, 100, 100_000, ENTRY);
+        FollowerSimulator kite = brokerFollower();
+        kite.run(s.broker(), s.group(), DAY);
+        sim.failNext("modify", Fault.INPUT_ERROR);
+        sim.failNext("place", Fault.INPUT_ERROR);
+        decide(s, "09:40:00", SignalDecision.Action.RESTOP, 104, Double.NaN, Map.of("stop_pct", 15.0));
+        kite.run(s.broker(), s.group(), DAY);
+        assertThat(intentState(s.broker(), "RESTOP")).isEqualTo("REJECTED_RESTOP_FAILED");
+        assertThat(workingStops(s.broker())).singleElement()
+                .satisfies(r -> assertThat((Double) r.get("trigger_price")).isEqualTo(75.0));
+        assertThat(orders(s.broker())).noneMatch(r -> "EMERGENCY_EXIT".equals(r.get("role")));
+        assertThat(jdbc.queryForObject("select count(*) from exec.kill_switch where broker_account_id = ? and released_at "
+                + "is null", Integer.class, s.broker().id())).as("the account keeps trading").isZero();
+        assertThat(position(s.broker())).containsEntry("status", "OPEN").containsEntry("quantity_open", 975L);
         assertThat(sim.netQuantities()).containsEntry("NIFTY26O2023100PE", 975L);
     }
 

@@ -590,6 +590,92 @@ Not covered:
 - Nothing held: the intent is skipped (NOT_HELD) and the broker sees no request.
 - In every case the broker stays long the whole position.
 
+### 12.6 L3 scripted replays (28 Nov 2026, own-capture tick days 20, 23, 25, 26, 27 Nov)
+
+How:
+- `bin/replay-desk` (strategies off, paced at 300x, paused at 09:30) on each day. A driver drew three NIFTY lines a day
+  through the replay's chart-order API:
+  - L1: a CE breakout 12 pts above the index (stop 30 below the entry, target 60 above);
+  - L2: a PE breakout 12 pts below (its stop dragged 10 pts nearer once open);
+  - L3: a CE pullback 15 pts below the index.
+- The replay trades them on its own paper account as `chart-line`.
+- The driver is `scratchpad/l3/replay_lines.py` (not in the repo).
+
+Results:
+- **15 lines, 13 trades, 2 voids, no errors.**
+  - The two voids are both L2 PE breakouts (25 and 26 Nov), voided correctly: the index reached the stop line
+    (25,755.05 and 25,801.05) before the entry.
+  - Of the 13 trades, 7 hit their target and 6 their stop. Gross +₹3,900 on 1 lot each. These are mechanical test
+    lines, not trading decisions: no edge is claimed.
+- **Every trigger at the right index level.**
+  - Breakouts at the buffer past the entry and within no-chase (e.g. 25,828.55 for 25,826; 25,871.9 for 25,874).
+  - Pullbacks at their line (25,792.0 for 25,792).
+  - Stops at the buffer past the stop line, the dragged stops included (23 Nov 25,642 → 25,632, stopped at 25,635.2;
+    20 Nov 25,536 → 25,526, stopped at 25,528.2).
+  - Targets at their line.
+- **Every fill equals the captured book.** All 13 entries equal `md.option_tick`'s ask within 2 s after the trigger.
+  All 13 exits equal its bid from 1 s before to 5 s after the stop or target event.
+- **Not covered by these replays.** The replay desk runs the line rules and the paper fills (`ReplayChartOrders`), not
+  the live host: DB lines, both live sessions, SIGNAL-1's ENTER and RESTOP, the followers, V60. `LiveChartLinesIT`,
+  `ChartLineFollowerIT`, `BrokerVenueIT` and `SpotTargetsIT` cover that host, and so will the PAPER drill.
+
+Still to do in L3, both needing the branch deployed to GCP (V57–V60) after market hours on the user's go-ahead:
+- the 5 PAPER sessions with the owner drawing;
+- 2 DRY_RUN sessions on ZERODHA-1.
+
+### 12.7 Principal review, 28 Nov 2026 (three independent reviews: session host, follower path, UI/UX)
+
+**Fixed.**
+- **Critical: a LIVE line's EXIT never reached LIVE or DRY_RUN followers.** FanOut's line-mode filter needs `line_live`,
+  which the signal's EXIT does not carry. So target, Exit now, square-off and session stop would have left real positions
+  to the backstop stops. An EXIT now reaches every subscriber, and one holding nothing skips it.
+- **The session race.**
+  - A line could go DONE while the other session was buying it. Now `ChartLineStore.claim` fires the line and writes the
+    session's TRIGGERED leg in one statement. `doneIfFlat` locks the line row before reading the legs.
+  - A session never claims a line twice, so a refused session never buys later.
+- **Stale reloads.** A read older than one already applied (by version), or of a line the session has dropped, is
+  ignored. It could revert a dragged stop and publish a wrong RESTOP.
+- **Stuck FIRED.** A buy that throws becomes a REFUSED leg. Exit now ends a fired line nobody holds, which no longer
+  blocks the index for the day.
+- **Cancel and Exit now** are no longer refused because a session is slow or restarting. Arm and move still are.
+- **Timeouts.** Chart-line statements time out after 2 s (`ChartLineStore`). They run under the session lock.
+- **A stop dragged before the buy filled** is published (RESTOP) once it fills, not lost.
+- **RESTOP on the follower.**
+  - It checks the contract. It never moves a stop to or above the bid: the old stop stays and the line's exits sell.
+  - A broker refusal puts the old stop back. It never takes the entry path's emergency sell and account kill.
+  - The V60 index stop moves first, with the held position's side.
+- **V60 coverage.** The index stop is written wherever a chart-line position is created (`insertPosition`: entry,
+  fixed, straddle, resumed, adopted late fill).
+- **`max_lots`** now also caps adds (latent today: chart-line has no adds).
+- **Preview.** It shows nothing for accounts the follower's check refuses: V35 OFF, a kill switch, a real account with a
+  PAPER override. A LIVE arm needs the rupee risk the ticket showed. Valid-until accepts H:mm.
+- **UI.**
+  - "PAPER or LIVE per line" in the header and dropdown.
+  - "LIVE" in the lines' labels on the chart.
+  - Each follower account's outcome on the line (mode, state or refusal, position, net).
+  - LOST and REFUSED in red, with a warning to check the Accounts page.
+  - The real-money risk summed over the LIVE accounts, shown and sent as the confirmed risk.
+  - Dragging a LIVE line's entry or stop further apart asks again in points; a cancel sends nothing.
+  - A typed LIVE is cleared when the account, lines or lots change. LIVE is accepted in any case (phones). Why Arm
+    waits is shown.
+  - The Live set is the default only while it can take lines, and the pick is remembered.
+  - Live-set wording for the "not reading" state. FIRED is a working status. Exit now says it sells on every account.
+- **Tests.**
+  - `LiveChartLinesIT` (16): the claim, a stale read, the delayed RESTOP, Exit now ending an unheld line.
+  - `ChartLineFollowerIT`: the LIVE EXIT reaching the DRY_RUN account, and RESTOP above the bid.
+  - `BrokerVenueIT` (51): a RESTOP refused twice keeps the old stop, with no emergency sell and no kill.
+
+**Left open, on purpose.**
+- The session-end refresh can record LOST instead of CLOSED: paper fills land after the feed ends.
+- Lots 0 can be published when the book allows less than a lot. This is the same as every strategy; followers size from
+  the budget.
+- `move` and `reconfirm` are two statements.
+- The preview lists every tenant's subscribers (the operator only).
+- `max_lots` does not cap straddles (latent).
+- V60 stops are not shown in the live book.
+- The V60 watcher is blind after 15:15.
+- The drag re-confirmation shows points, not rupees: the lot size is not in the drag's context.
+
 Each phase is its own branch and merge. Deploys to GCP after market hours, as always, and only when you ask. GCP is at
 flyway 56; V57 (member view) goes first.
 

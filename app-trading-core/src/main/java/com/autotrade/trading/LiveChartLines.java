@@ -74,6 +74,8 @@ final class LiveChartLines {
         ManagedPosition position;
         String legStatus;            // null while waiting
         boolean selling;
+        /** The stop line moved before this session's buy filled: published (RESTOP) once it fills. */
+        boolean restopPending;
 
         Watch(Line line) {
             this.line = line;
@@ -85,6 +87,11 @@ final class LiveChartLines {
     private final String label;
     private final LocalDate day;
     private final Map<Long, Watch> watches = new LinkedHashMap<>();
+    /**
+     * Lines this session is done with (review 28 Nov 2026): a read that started before the drop and is applied after it
+     * must not bring the line back (a refused session would otherwise watch, and buy, it again).
+     */
+    private final java.util.Set<Long> dropped = new java.util.HashSet<>();
     private volatile long sessionId;
     private volatile Instant lastLoad;
     /** The owner's tenant, whose chart-line STRATEGY kill (V46) stops the lines; null: none known. */
@@ -165,7 +172,13 @@ final class LiveChartLines {
         LocalTime time = clock();
         String off = stopped();
         for (Line row : rows) {
+            if (dropped.contains(row.id())) {
+                continue;
+            }
             Watch w = watches.get(row.id());
+            if (w != null && row.version() < w.line.version()) {
+                continue;                 // review 28 Nov 2026: a read older than one already applied (a stale reload)
+            }
             if (w == null) {
                 if ("ARMED".equals(row.status())) {
                     watches.put(row.id(), w = new Watch(row));
@@ -176,25 +189,39 @@ final class LiveChartLines {
             boolean stopMoved = w.position != null && !w.selling && row.stop() != w.line.stop();
             w.line = row;
             if (stopMoved && row.exitRequestedAt() == null) {
-                String key = desk.restop(row, w.position);
-                store.event(row.id(), "RESTOP", label, desk.spot(row.underlying()), "stop " + row.stop()
-                        + (key == null ? "" : " (published " + key + ")"));
+                if (w.position.boughtQuantity() == 0) {
+                    w.restopPending = true;      // review 28 Nov 2026: published once the buy fills, not lost
+                } else {
+                    restop(w);
+                }
             }
             if (w.position == null) {
                 if (!row.working()) {
-                    watches.remove(row.id());                  // cancelled, void, expired, or done by the other session
+                    drop(row.id());                  // cancelled, void, expired, or done by the other session
                 } else if ("ARMED".equals(row.status()) && off != null) {
                     store.end(row.id(), "CANCELLED", off, label, Double.NaN);
-                    watches.remove(row.id());
+                    drop(row.id());
                 } else if ("ARMED".equals(row.status()) && time.isAfter(row.validUntil())) {
                     store.end(row.id(), "EXPIRED", "not triggered by " + row.validUntil(), label, Double.NaN);
-                    watches.remove(row.id());
+                    drop(row.id());
                 }
             } else if (row.exitRequestedAt() != null && !w.selling) {
                 sell(w, "CHART_EXIT", desk.spot(row.underlying()), "");
             }
         }
         refresh();
+    }
+
+    private void restop(Watch w) {
+        w.restopPending = false;
+        String key = desk.restop(w.line, w.position);
+        store.event(w.line.id(), "RESTOP", label, desk.spot(w.line.underlying()), "stop " + w.line.stop()
+                + (key == null ? "" : " (published " + key + ")"));
+    }
+
+    private void drop(long id) {
+        watches.remove(id);
+        dropped.add(id);
     }
 
     /** Every watched line on {@code underlying} against this index print (until {@link #syntheticFrom}). */
@@ -261,24 +288,24 @@ final class LiveChartLines {
     private void waiting(Watch w, double price) {
         Line line = w.line;
         if (!line.working() || line.exitRequestedAt() != null) {
-            watches.remove(line.id());
+            drop(line.id());
             return;
         }
         if (clock().isAfter(line.validUntil())) {
             store.end(line.id(), "EXPIRED", "not triggered by " + line.validUntil(), label, price);
-            watches.remove(line.id());
+            drop(line.id());
             return;
         }
         Event event = ChartLines.onArmed(line.lines(), line.kind(), price);
         switch (event) {
             case VOID_STOP_FIRST -> {
                 store.end(line.id(), "VOID", "the index reached the stop line before the entry", label, price);
-                watches.remove(line.id());
+                drop(line.id());
             }
             case VOID_CHASE -> {
                 store.end(line.id(), "VOID", "the first tick past the entry was more than " + line.noChase()
                         + " pts beyond it, or at the target (not chased)", label, price);
-                watches.remove(line.id());
+                drop(line.id());
             }
             case ENTER -> enter(w, price);
             default -> { }
@@ -290,26 +317,26 @@ final class LiveChartLines {
         String off = stopped();
         if (off != null) {
             store.end(line.id(), "CANCELLED", off, label, price);
-            watches.remove(line.id());
+            drop(line.id());
             return;
         }
-        if (!store.fire(line.id(), label, price)) {
-            // the other session fired it first (fine: this one takes its own leg; a line the other session's refused buy
-            // left DONE on this same tick is opened again by fire), or it ended since the last read (the owner cancelled
-            // it, it expired): then nothing is bought
-            Line now = store.find(line.id()).orElse(null);
-            if (now == null || !"FIRED".equals(now.status()) || now.exitRequestedAt() != null) {
-                watches.remove(line.id());
-                return;
-            }
-            w.line = now;
+        // review 28 Nov 2026: the line is FIRED and this session's leg TRIGGERED in one statement, before anything is
+        // bought; refused when the owner ended it since the last read, Exit now was asked, or this session has a leg
+        if (store.claim(line.id(), sessionId, label, price) == null) {
+            drop(line.id());
+            return;
         }
-        Bought bought = desk.buy(w.line);
+        Bought bought;
+        try {
+            bought = desk.buy(w.line);
+        } catch (RuntimeException e) {             // never a TRIGGERED leg with nothing behind it (the line stuck FIRED)
+            bought = new Bought(null, "the buy failed: " + e.getMessage(), null);
+        }
         if (bought.position() == null) {
             store.leg(new Leg(line.id(), sessionId, label, "REFUSED", bought.refused(), null, null, null, null, null,
                     bought.decisionKey(), null));
             store.event(line.id(), "REFUSED", label, price, bought.refused());
-            watches.remove(line.id());
+            drop(line.id());
             return;
         }
         w.position = bought.position();
@@ -332,7 +359,7 @@ final class LiveChartLines {
             store.event(w.line.id(), filled ? "CLOSED" : "NOT_FILLED", label, desk.spot(w.line.underlying()),
                     (p.exitReason() == null ? "" : p.exitReason()) + (filled ? String.format(java.util.Locale.ROOT,
                             " net %.0f", p.net()) : ""));
-            watches.remove(w.line.id());
+            drop(w.line.id());
             return true;
         }
         if ("TRIGGERED".equals(w.legStatus) && p.quantity() > 0 && p.state() == ManagedPosition.State.OPEN) {
@@ -341,6 +368,9 @@ final class LiveChartLines {
                     null));
             store.event(w.line.id(), "FILLED", label, desk.spot(w.line.underlying()), p.quantity() + " @ "
                     + String.format(java.util.Locale.ROOT, "%.2f", p.averageCost()));
+        }
+        if (w.restopPending && p.boughtQuantity() > 0 && !w.selling) {
+            restop(w);
         }
         return false;
     }
