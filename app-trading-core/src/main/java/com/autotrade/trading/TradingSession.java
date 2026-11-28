@@ -235,7 +235,11 @@ public final class TradingSession {
                     chart.refresh(true);
                 }
                 if (liveLines != null) {
-                    liveLines.refresh();                       // the legs sold at the session's end are CLOSED
+                    try {
+                        liveLines.refresh();                   // the legs sold at the session's end are CLOSED
+                    } catch (RuntimeException e) {
+                        log.warn("chart lines not refreshed at the end: {}", e.toString());
+                    }
                 }
             }
             status = abandoned != null ? "STOPPED" : "DONE";
@@ -485,7 +489,11 @@ public final class TradingSession {
             }
             LiveChartLines lines = liveLines;
             if (lines != null && event instanceof com.autotrade.core.event.IndexTick index) {
-                lines.onIndexTick(index.underlying(), index.price());
+                try {
+                    lines.onIndexTick(index.underlying(), index.price());
+                } catch (RuntimeException e) {                 // a chart-line write never stops the session
+                    log.warn("chart lines on {} tick: {}", index.underlying(), e.toString());
+                }
             }
             reconcileIfDue();
         }
@@ -502,7 +510,11 @@ public final class TradingSession {
             Instant now = clock.get();
             oms.onTimer(now);
             if (lines != null) {
-                lines.apply(lineRows);
+                try {
+                    lines.apply(lineRows);
+                } catch (RuntimeException e) {                 // never in the way of the square-off below
+                    log.warn("chart lines not applied: {}", e.toString());
+                }
             }
             LocalTime time = now.atZone(MarketTime.IST).toLocalTime();
             if (risk.squareOffDue(time) && !squaredOff && !oms.livePositions().isEmpty()) {
@@ -1127,7 +1139,7 @@ public final class TradingSession {
             }
             FeatureSnapshot snapshot = lastSnapshots.get(underlying);
             if (snapshot == null || oms == null) {
-                throw new IllegalArgumentException("no " + underlying + " option chain in the replay yet");
+                throw new IllegalArgumentException("no " + underlying + " option chain yet");
             }
             OptionSide optionSide = OptionSide.valueOf(side);
             Contract contract = contracts.find(underlying, snapshot.options().atmStrike(), optionSide)
@@ -1213,7 +1225,11 @@ public final class TradingSession {
         }
         List<com.autotrade.execution.ChartLineStore.Line> rows = lines.load();
         synchronized (lock) {
-            lines.apply(rows);
+            try {
+                lines.apply(rows);
+            } catch (RuntimeException e) {                     // the 1 s heartbeat tries again
+                log.warn("chart lines not applied: {}", e.toString());
+            }
         }
     }
 
@@ -1262,6 +1278,30 @@ public final class TradingSession {
         return settings.account();
     }
 
+    /** What SIGNAL-1 publishes for a chart line's entry (plan 2026-11-28, 4.4). */
+    record LineEntry(int lots, double budget, Map<String, Double> context, String reason, String key) {
+    }
+
+    /**
+     * A chart line's published entry: the lots the order book allows (risk v12 participation, {@code capQuantity}), the
+     * model's own spend as the budget (lots x lot size x ask: a follower takes the same share of its equity), the
+     * sizing context (no {@code budget:<strategy>} set budgets: plan 4.4) and the line's own once-only key.
+     */
+    static LineEntry lineEntry(com.autotrade.execution.ChartLineStore.Line line, Contract contract, double ask,
+                               double stopPct, long capQuantity) {
+        long cap = capQuantity / contract.lotSize();
+        Map<String, Double> context = new HashMap<>();
+        context.put("strategy_lots", (double) line.lots());
+        context.put("intended_lots", (double) line.lots());
+        context.put("liquidity_lots", cap >= Long.MAX_VALUE / contract.lotSize() ? Double.NaN : cap);
+        context.put("stop_pct", stopPct);
+        context.put("chart_line_id", (double) line.id());
+        context.put("line_live", 0.0);                        // phase L1: every line is PAPER
+        String reason = "chart #" + line.id() + " " + line.kind() + " " + line.entry() + " (" + line.side() + ")";
+        return new LineEntry((int) Math.min(line.lots(), cap), line.lots() * (double) contract.lotSize() * ask,
+                Map.copyOf(context), reason, "chart:" + line.id() + ":ENTER");
+    }
+
     /** The session's clock, prices, paper account and switch, lent to its chart lines (called under {@link #lock}). */
     private final class LineDesk implements LiveChartLines.Desk {
 
@@ -1286,19 +1326,11 @@ public final class TradingSession {
             // session can never publish the same line's entry twice. The model's own spend is the budget: a follower
             // takes the same share of its equity. No budget:<strategy> set budgets (plan 4.4).
             Contract contract = bought.contract();
-            long cap = oms.participationCapQuantity(contract) / contract.lotSize();
-            int lots = (int) Math.min(line.lots(), cap);
-            Map<String, Double> context = new HashMap<>();
-            context.put("strategy_lots", (double) line.lots());
-            context.put("intended_lots", (double) line.lots());
-            context.put("liquidity_lots", cap >= Long.MAX_VALUE / contract.lotSize() ? Double.NaN : cap);
-            context.put("stop_pct", bought.stopPct());
-            context.put("chart_line_id", (double) line.id());
-            context.put("line_live", 0.0);                    // phase L1: every line is PAPER
-            String reason = "chart #" + line.id() + " " + line.kind() + " " + line.entry() + " (" + line.side() + ")";
+            LineEntry entry = lineEntry(line, contract, bought.ask(), bought.stopPct(),
+                    oms.participationCapQuantity(contract));
             String key = signals.enteredOnce(clock.get(), strategy, line.underlying(), OptionSide.valueOf(line.side()),
-                    contract, bought.ask(), line.lots() * (double) contract.lotSize() * bought.ask(), lots, "CHART",
-                    reason, context, "chart:" + line.id() + ":ENTER");
+                    contract, bought.ask(), entry.budget(), entry.lots(), "CHART", entry.reason(), entry.context(),
+                    entry.key());
             return new LiveChartLines.Bought(bought.position(), null, key);
         }
 

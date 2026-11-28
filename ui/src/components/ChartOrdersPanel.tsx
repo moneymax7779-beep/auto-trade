@@ -186,7 +186,8 @@ export type ChartDesk = ReturnType<typeof useChartDesk>;
  */
 export function ChartOrdersPanel({ desk, embedded = false }: { desk: ChartDesk; embedded?: boolean }) {
   const { underlying, paper, accountId, tool, draft, orders, move } = desk;
-  if (desk.accounts.error) return <ErrorNote error={desk.accounts.error} />;
+  // review 28 Nov 2026: the Live set runs on trading-core; the execution app's accounts failing hides only its own accounts
+  if (desk.accounts.error && !desk.liveSet && !desk.replay) return <ErrorNote error={desk.accounts.error} />;
   // nothing to trade on (a member's chart-only view, or no PAPER account): no panel
   if (!desk.replay && paper.length === 0) return null;
   return (

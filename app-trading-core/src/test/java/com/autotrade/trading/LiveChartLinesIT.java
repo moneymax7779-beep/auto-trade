@@ -104,6 +104,8 @@ class LiveChartLinesIT {
         final OrderManager oms;
         final LiveChartLines lines;
         final SignalRecorder recorder;
+        /** True: this session's buys are refused (its capital full, its kill switch engaged). */
+        boolean refuse;
 
         Book(String label, long sessionId, SignalRecorder recorder) {
             this.recorder = recorder;
@@ -124,6 +126,9 @@ class LiveChartLinesIT {
 
                 @Override
                 public LiveChartLines.Bought buy(Line line) {
+                    if (refuse) {
+                        return new LiveChartLines.Bought(null, "capital: no room", null);
+                    }
                     LocalTime time = clock.get().atZone(MarketTime.IST).toLocalTime();
                     double ask = oms.ask(CE);
                     double stopPct = ChartLines.safetyStopPct(line.lines(), ask);
@@ -265,6 +270,32 @@ class LiveChartLinesIT {
         assertThat(store.legs(DAY)).allSatisfy(g -> assertThat(g.exitReason()).isEqualTo("CHART_STOP"));
         assertThat(store.events(DAY)).extracting(ChartLineStore.Event::kind)
                 .contains("ARMED", "FIRED", "BUY_SENT", "FILLED", "CHART_STOP", "CLOSED", "DONE");
+    }
+
+    /** Review 28 Nov 2026: PAPER-1's refused buy left the line DONE, and SIGNAL-1 on the same tick then bought nothing. */
+    @Test
+    void theModelsRefusedBuyDoesNotStopTheSignalSourcesOwn() {
+        index("10:00:00", 23_080);
+        quote("10:00:00", 99.5, 100, 100);
+        Line line = arm(23_100, 23_070, 23_160, "14:45");
+        paper.refuse = true;
+        index("10:02:00", 23_102);                         // PAPER-1 handles the tick first, then SIGNAL-1
+        assertThat(legStatuses(line.id(), "PAPER-1")).containsExactly("REFUSED");
+        assertThat(legStatuses(line.id(), "SIGNAL-1")).containsExactly("TRIGGERED");
+        assertThat(status(line.id())).isEqualTo("FIRED");
+        assertThat(signal.oms.livePositions()).hasSize(1);
+        assertThat(jdbc.queryForObject("select count(*) from exec.signal_decision where strategy_id = 'chart-line'",
+                Integer.class)).isEqualTo(1);
+        assertThat(store.events(DAY)).extracting(ChartLineStore.Event::kind).contains("REOPENED");
+
+        // ... but a line the owner asked to exit is never opened again
+        store.requestExit(line.id(), "owner", 23_102);
+        signal.reload();
+        quote("10:03:00", 103, 104, 103);
+        quote("10:03:01", 103, 104, 103);
+        signal.lines.refresh();
+        assertThat(status(line.id())).isEqualTo("DONE");
+        assertThat(store.fire(line.id(), "SIGNAL-1", 23_110)).isFalse();
     }
 
     @Test

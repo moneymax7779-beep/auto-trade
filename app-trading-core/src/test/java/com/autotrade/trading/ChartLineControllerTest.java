@@ -41,6 +41,36 @@ class ChartLineControllerTest {
         assertThat(ChartLineController.unavailable(session)).contains("not reading the lines (last");
         when(session.chartLinesLastLoad()).thenReturn(Instant.now());
         assertThat(ChartLineController.unavailable(session)).isNull();
+
+        // review 28 Nov 2026: the signal source must read them too, or a line reaches the model only
+        TradingSession signal = mock(TradingSession.class);
+        when(signal.chartLinesOn()).thenReturn(true);
+        when(signal.accountLabel()).thenReturn("SIGNAL-1");
+        when(signal.runState()).thenReturn("FAILED");
+        assertThat(ChartLineController.unavailable(session, List.of(session, signal))).startsWith("SIGNAL-1")
+                .contains("reach the model only");
+        when(signal.runState()).thenReturn("RUNNING");
+        when(signal.chartLinesLastLoad()).thenReturn(Instant.now());
+        assertThat(ChartLineController.unavailable(session, List.of(session, signal))).isNull();
+    }
+
+    /** What SIGNAL-1 publishes for a line's entry: the model's spend, the book's lot cap, no set budgets, its own key. */
+    @Test
+    void aLinesPublishedEntry() {
+        ChartLineStore.Line line = new ChartLineStore.Line(9, DAY, "owner", "NIFTY", "CE", Kind.BREAKOUT, 23_100, 23_070,
+                23_160, 2, 8, 3, LocalTime.of(14, 45), "PAPER", "FIRED", null, null, 2);
+        com.autotrade.oms.Contract ce = new com.autotrade.oms.Contract(7, "NSE_FO|7", "NIFTY 23100 CE", "NSE", 65, 0.05,
+                27);
+        TradingSession.LineEntry entry = TradingSession.lineEntry(line, ce, 100, 31.5, 2 * 65);
+        assertThat(entry.lots()).as("the book allows 2 of the 3 lots").isEqualTo(2);
+        assertThat(entry.budget()).isEqualTo(3 * 65 * 100.0);
+        assertThat(entry.key()).isEqualTo("chart:9:ENTER");
+        assertThat(entry.context()).containsEntry("strategy_lots", 3.0).containsEntry("intended_lots", 3.0)
+                .containsEntry("liquidity_lots", 2.0).containsEntry("stop_pct", 31.5).containsEntry("chart_line_id", 9.0)
+                .containsEntry("line_live", 0.0);
+        assertThat(entry.context().keySet()).noneMatch(k -> k.startsWith("budget:"));
+        assertThat(TradingSession.lineEntry(line, ce, 100, 31.5, Long.MAX_VALUE).context().get("liquidity_lots"))
+                .as("no book cap").isNaN();
     }
 
     @Test
@@ -58,6 +88,15 @@ class ChartLineControllerTest {
         assertThat((List<?>) view.get("legs")).hasSize(2);
         assertThat(view.get("position")).asInstanceOf(org.assertj.core.api.InstanceOfAssertFactories.MAP)
                 .containsEntry("entry", 100.0);
+
+        // review 28 Nov 2026: the model's leg ended while SIGNAL-1 still holds the line: it stays working on the panel
+        List<ChartLineStore.Leg> signalHolds = List.of(
+                new ChartLineStore.Leg(5, 11, "PAPER-1", "CLOSED", null, "NIFTY 23100 CE", 1, 100.0, "SL", -900.0, null,
+                        Instant.now()),
+                new ChartLineStore.Leg(5, 12, "SIGNAL-1", "OPEN", null, "NIFTY 23100 CE", 1, 101.0, null, null, null,
+                        Instant.now()));
+        assertThat(ChartLineController.view(line, "PAPER-1", signalHolds, List.of(), Map.of()))
+                .containsEntry("status", "OPEN").containsEntry("reason", "SIGNAL-1 still holds it");
 
         ChartLineStore.Line armed = new ChartLineStore.Line(6, DAY, "owner", "NIFTY", "PE", Kind.PULLBACK, 23_100,
                 23_130, 23_040, 2, 8, 1, LocalTime.of(14, 45), "PAPER", "ARMED", null, null, 1);

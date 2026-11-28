@@ -126,14 +126,21 @@ public final class ChartLineStore {
 
     // ---- the sessions' writes ----
 
-    /** ARMED -> FIRED; false when another session fired it first, or it ended meanwhile. */
+    /**
+     * ARMED -> FIRED; also DONE -> FIRED for a line no Exit now was asked for: a session whose buy was refused leaves
+     * the line DONE at once (no leg working), and the other session, crossing the same tick a moment later, must still
+     * take its own leg (review 28 Nov 2026). Only a session that saw the line ARMED calls this. False when another
+     * session fired it first, or the owner ended it (cancelled, Exit now) or it voided or expired.
+     */
     public boolean fire(long id, String actor, double index) {
-        boolean fired = jdbc.update("update exec.chart_line set status = 'FIRED', status_reason = null, "
-                + "version = version + 1, updated_at = now() where id = ? and status = 'ARMED'", id) == 1;
-        if (fired) {
-            event(id, "FIRED", actor, index, "");
+        String before = jdbc.query("update exec.chart_line l set status = 'FIRED', status_reason = null, "
+                + "version = l.version + 1, updated_at = now() from exec.chart_line o where l.id = ? and o.id = l.id "
+                + "and (l.status = 'ARMED' or (l.status = 'DONE' and l.exit_requested_at is null)) returning o.status",
+                rs -> rs.next() ? rs.getString(1) : null, id);
+        if (before != null) {
+            event(id, "DONE".equals(before) ? "REOPENED" : "FIRED", actor, index, "");
         }
-        return fired;
+        return before != null;
     }
 
     /** ARMED -> {@code status} (VOID, EXPIRED, CANCELLED); false when it was no longer waiting. */

@@ -79,7 +79,7 @@ final class LiveChartLines {
     private final String label;
     private final LocalDate day;
     private final Map<Long, Watch> watches = new LinkedHashMap<>();
-    private long sessionId;
+    private volatile long sessionId;
     private volatile Instant lastLoad;
 
     LiveChartLines(Desk desk, ChartLineStore store, String label, LocalDate day) {
@@ -237,8 +237,9 @@ final class LiveChartLines {
             return;
         }
         if (!store.fire(line.id(), label, price)) {
-            // the other session fired it first (fine: this one takes its own leg), or it ended since the last read (the
-            // owner cancelled it, it expired): then nothing is bought
+            // the other session fired it first (fine: this one takes its own leg; a line the other session's refused buy
+            // left DONE on this same tick is opened again by fire), or it ended since the last read (the owner cancelled
+            // it, it expired): then nothing is bought
             Line now = store.find(line.id()).orElse(null);
             if (now == null || !"FIRED".equals(now.status()) || now.exitRequestedAt() != null) {
                 watches.remove(line.id());

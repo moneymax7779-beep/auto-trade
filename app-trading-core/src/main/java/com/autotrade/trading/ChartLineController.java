@@ -65,7 +65,7 @@ class ChartLineController {
         Map<String, Object> view = new LinkedHashMap<>();
         view.put("account", "Live set (chart-line)");
         view.put("mode", "PAPER_LIVE");
-        String why = unavailable(session);
+        String why = unavailable(session, runner.sessions());
         view.put("canArm", why == null);
         view.put("canExit", why == null);
         view.put("unavailable", why);
@@ -197,7 +197,7 @@ class ChartLineController {
 
     private ResponseEntity<?> call(Function<TradingSession, Object> action) {
         TradingSession session = runner.current();
-        String why = unavailable(session);
+        String why = unavailable(session, runner.sessions());
         if (why != null) {
             return ResponseEntity.status(409).body(Map.of("error", why));
         }
@@ -222,6 +222,30 @@ class ChartLineController {
         Instant seen = session.chartLinesLastLoad();
         if (seen == null || Duration.between(seen, Instant.now()).compareTo(WATCHING) > 0) {
             return "the live session is not reading the lines" + (seen == null ? " yet" : " (last " + seen + ")");
+        }
+        return null;
+    }
+
+    /**
+     * As {@link #unavailable(TradingSession)}, and the other sessions that trade the lines (SIGNAL-1) must be reading
+     * them too (review 28 Nov 2026): a line armed while the signal source is down would reach PAPER-1 only, never the
+     * followers.
+     */
+    static String unavailable(TradingSession session, List<TradingSession> running) {
+        String why = unavailable(session);
+        if (why != null) {
+            return why;
+        }
+        for (TradingSession other : running) {
+            if (other == session || !other.chartLinesOn()) {
+                continue;
+            }
+            Instant seen = other.chartLinesLastLoad();
+            if (!"RUNNING".equals(other.runState()) || seen == null
+                    || Duration.between(seen, Instant.now()).compareTo(WATCHING) > 0) {
+                return other.accountLabel() + " (the followers' signal source) is " + other.runState()
+                        + " and not reading the lines: a line now would reach the model only";
+            }
         }
         return null;
     }
@@ -297,16 +321,23 @@ class ChartLineController {
         m.put("noChase", line.noChase());
         m.put("lots", line.lots());
         m.put("validUntil", line.validUntil().toString());
+        // review 28 Nov 2026: a session still holding the line (SIGNAL-1, so the followers) keeps it working on the
+        // panel (Exit now, stop and target draggable) after the model's own leg ended
+        ChartLineStore.Leg working = mine.stream().filter(g -> ChartLineStore.LEG_WORKING.contains(g.status()))
+                .reduce((a, b) -> b).orElse(null);
+        ChartLineStore.Leg shown = modelLeg != null && ChartLineStore.LEG_WORKING.contains(modelLeg.status()) ? modelLeg
+                : working != null ? working : modelLeg;
         String status = switch (line.status()) {
-            case "FIRED", "DONE" -> modelLeg != null ? modelLeg.status() : line.status();
+            case "FIRED", "DONE" -> shown != null ? shown.status() : line.status();
             default -> line.status();
         };
         m.put("status", status);
         m.put("lineStatus", line.status());
         m.put("mode", line.mode());
-        m.put("reason", modelLeg != null && modelLeg.reason() != null ? modelLeg.reason() : line.reason());
+        m.put("reason", shown != null && shown != modelLeg ? shown.label() + " still holds it"
+                : modelLeg != null && modelLeg.reason() != null ? modelLeg.reason() : line.reason());
         m.put("version", line.version());
-        m.put("symbol", modelLeg == null ? null : modelLeg.symbol());
+        m.put("symbol", shown == null ? null : shown.symbol());
         m.put("strategy", ChartLineStore.STRATEGY);
         List<Map<String, Object>> legViews = new ArrayList<>();
         for (ChartLineStore.Leg g : mine) {
