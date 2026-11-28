@@ -91,10 +91,12 @@ interface Opts {
    * and a ↓ only 54 % (it falls at 40 %).
    */
   dir: boolean;
+  /** The written explanation under the ladder; hidden by default (user, 28 Nov 2026: "No need to show the text, hide it"). */
+  legend: boolean;
 }
 // the default view (user, 7 Nov 2026): puts left and calls right, units, who traded by IV, the 1 min–open changes, walls
 // and gamma
-const DEFAULTS: Opts = { layout: "mirror", size: "units", who: "iv", walls: true, sigma: false, gamma: true, read: false, panel: false, multi: true, heads: true, dir: true };
+const DEFAULTS: Opts = { layout: "mirror", size: "units", who: "iv", walls: true, sigma: false, gamma: true, read: false, panel: false, multi: true, heads: true, dir: true, legend: false };
 const KEY = "oi-strikes-view-v2";   // v2 (7 Nov 2026): the new default view replaces choices saved under v1
 
 /** The display options, remembered in this browser (a private window or blocked storage just starts from the defaults). */
@@ -235,7 +237,7 @@ export function Strikes({ underlying, date, at, pinned, live }: { underlying: st
               ? <Mirror d={d} rows={rows} W={W} opts={opts} whoOf={whoOf} underlying={underlying} huge={huge} pulse={pulse} heavy={heavy} meterMax={meterMax} dirOn={opts.dir && building} />
               : <Stacked d={d} rows={rows} W={W} opts={opts} whoOf={whoOf} underlying={underlying} huge={huge} pulse={pulse} heavy={heavy} meterMax={meterMax} dirOn={opts.dir && building} />)}
           </div>
-          <Legend d={d} at={at} opts={opts} openIv={typeof back !== "number" || back > 1800} />
+          {opts.legend && <Legend d={d} at={at} opts={opts} openIv={typeof back !== "number" || back > 1800} />}
         </>
       )}
     </div>
@@ -276,6 +278,7 @@ function OptionsBar({ opts, setOpts }: { opts: Opts; setOpts: (o: Partial<Opts>)
         <Check label="±1σ to close" on={opts.sigma} set={(v) => setOpts({ sigma: v })} title="One standard deviation of the index to 15:30, from the ATM IV" />
         <Check label="gamma" on={opts.gamma} set={(v) => setOpts({ gamma: v })} title="Gamma × OI per strike: where the option writers' short gamma sits" />
         <Check label="next-print heads-up" on={opts.heads} set={(v) => setOpts({ heads: v })} title="Build-up meters (volume since each contract's last OI update), the update clock, the strikes where a big OI change is likely at the next update (its size, not its direction) and how those calls did" />
+        <Check label="notes" on={opts.legend} set={(v) => setOpts({ legend: v })} title="The written explanation of the bars, flags, meters, who traded, walls and gamma under the ladder" />
         {opts.heads && <Check label="direction hint" on={opts.dir} set={(v) => setOpts({ dir: v })} title={`↑ / ↓ on the flagged strikes: the direction of each one's last OI update, repeated as the likely next one; ${PERSIST_TEXT}`} />}
       </span>
       <button type="button" onClick={() => setOpts({ ...DEFAULTS, panel: true })} className="ml-auto text-muted underline hover:text-text">reset</button>
