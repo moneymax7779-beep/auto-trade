@@ -554,7 +554,7 @@ Not covered:
   - Until then, a follower's open chart-line position is protected by its broker premium stop (`stop_pct`, moved by
     RESTOP), the account's loss limits and the square-off. A SIGNAL-1 that stops cleanly also publishes an EXIT
     (SESSION_STOPPED).
-  - The broker-simulator test of RESTOP's modify and cancel-replace (IT 3).
+  - The broker-simulator test of RESTOP's modify and cancel-replace (IT 3): done 28 Nov, see 12.5.
 
 ### 12.5 V60 index stops on the followers' side (28 Nov 2026, branch `feat/chart-line-l1`, not committed)
 
@@ -582,6 +582,13 @@ Not covered:
     untouched, and V56's wording is unchanged.
   - `ChartLineFollowerIT`: an entry writes "DOWN 23068", and a RESTOP moves it to 23083.
   - `ChartLineControllerTest`: `index_stop` on ENTER and RESTOP, for a call and a put.
+
+**IT 3, RESTOP at the broker (28 Nov 2026, `BrokerVenueIT`, Kite simulator, DRY_RUN follower).**
+- One stop slice: the broker's modify moves the trigger 75 → 85 in place. Nothing is placed and nothing sold.
+- Two stop slices (over the freeze quantity): both are cancelled and placed again at 85, for the whole 2,600.
+- A modify the broker refuses (`INPUT_ERROR`, as for a partly filled stop): cancelled and placed again.
+- Nothing held: the intent is skipped (NOT_HELD) and the broker sees no request.
+- In every case the broker stays long the whole position.
 
 Each phase is its own branch and merge. Deploys to GCP after market hours, as always, and only when you ask. GCP is at
 flyway 56; V57 (member view) goes first.
