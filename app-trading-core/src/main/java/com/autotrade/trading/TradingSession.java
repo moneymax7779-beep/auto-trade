@@ -538,6 +538,14 @@ public final class TradingSession {
         LocalTime time = snapshot.time().atZone(MarketTime.IST).toLocalTime();
         lastSpot.put(underlying, snapshot.spot());
         lastSnapshots.put(underlying, snapshot);
+        LiveChartLines lines = liveLines;
+        if (lines != null) {
+            try {                                            // D7: after 15:15 the lines follow the synthetic index
+                lines.onSynthetic(underlying, snapshot.options().syntheticSpot());
+            } catch (RuntimeException e) {
+                log.warn("chart lines on {} synthetic: {}", underlying, e.toString());
+            }
+        }
         if (snapshotWriter != null) {
             try {
                 snapshotWriter.add(snapshot.session(), underlying, snapshot.time(), snapshot.phase(), snapshot.spot(),
@@ -1204,12 +1212,18 @@ public final class TradingSession {
 
     // ---- the live set's chart lines (plan docs/plans/2026-11-28-chart-line-live-plan.md, phase L1) ----
 
-    /** Attaches the live set's chart lines to this live session (before {@link #run}). */
-    void chartLines(com.autotrade.execution.ChartLineStore store) {
+    /**
+     * Attaches the live set's chart lines to this live session (before {@link #run}); {@code ownerTenant}: the tenant
+     * whose chart-line kill switch stops them (null: none known).
+     */
+    void chartLines(com.autotrade.execution.ChartLineStore store, Long ownerTenant) {
         if (settings.mode() != Mode.PAPER_LIVE) {
             throw new IllegalStateException("the live set's chart lines run in a live session only");
         }
-        this.liveLines = new LiveChartLines(new LineDesk(), store, settings.account(), settings.session());
+        LocalTime syntheticFrom = chartLineConfig().map(com.autotrade.strategy.egb.ChartLineConfig::syntheticFrom)
+                .orElse(LocalTime.of(15, 15));
+        this.liveLines = new LiveChartLines(new LineDesk(), store, settings.account(), settings.session(), ownerTenant,
+                syntheticFrom);
     }
 
     /** True when this live session trades the live set's chart lines. */
@@ -1266,6 +1280,11 @@ public final class TradingSession {
     public java.util.Optional<com.autotrade.strategy.egb.ChartLineConfig> chartLineConfig() {
         return settings.strategies().stream().filter(f -> f instanceof com.autotrade.strategy.egb.ChartLineFactory)
                 .map(f -> ((com.autotrade.strategy.egb.ChartLineFactory) f).config()).findFirst();
+    }
+
+    /** The session's last new entry (its risk file's no_new_entries_after; CAS entries aside). */
+    public LocalTime lastEntry() {
+        return settings.risk().noNewEntriesAfter();
     }
 
     /** The trading underlyings of this session. */

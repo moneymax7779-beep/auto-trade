@@ -52,10 +52,25 @@ class ChartLineController {
 
     private final SessionRunner runner;
     private final ChartLineStore store;
+    private final com.autotrade.execution.ChartLinePreview preview;
 
     ChartLineController(SessionRunner runner, DataSource target) {
         this.runner = runner;
         this.store = new ChartLineStore(target);
+        this.preview = new com.autotrade.execution.ChartLinePreview(target);
+    }
+
+    /**
+     * The dry fan-out (plan 4.3): every chart-line subscriber and what a line of {@code mode} would do there (PAPER,
+     * DRY_RUN, LIVE at its lot ceiling, or nothing and why). Read-only; the ticket shows it before LIVE is typed.
+     */
+    @GetMapping("/preview")
+    ResponseEntity<?> preview(@RequestParam(defaultValue = "PAPER") String mode) {
+        if (!"PAPER".equals(mode) && !"LIVE".equals(mode)) {
+            return ResponseEntity.badRequest().body(Map.of("error", "mode: PAPER or LIVE"));
+        }
+        return ResponseEntity.ok(Map.of("mode", mode, "targets",
+                preview.resolve(mode).stream().map(com.autotrade.execution.ChartLinePreview.Target::toMap).toList()));
     }
 
     /** The panel's view: the live set as the one "account", whether lines can be drawn, the day's lines. */
@@ -108,10 +123,12 @@ class ChartLineController {
                 throw new IllegalStateException("chart-line is turned OFF by the owner (Strategies)");
             }
             LocalTime now = LocalTime.now(MarketTime.IST);
-            LocalTime until = time(a.validUntil(), config.validUntilLatest());
-            if (until.isAfter(config.validUntilLatest())) {
-                throw new IllegalArgumentException("valid until " + until + " is after " + config.validUntilLatest()
-                        + " (" + config.version() + ": entries end before the broker's last entry)");
+            LocalTime latest = latestValidUntil(config.validUntilLatest(), runner.sessions());
+            LocalTime until = time(a.validUntil(), latest);
+            if (until.isAfter(latest)) {
+                throw new IllegalArgumentException("valid until " + until + " is after " + latest + " (the live sessions "
+                        + "take no new entry later: " + config.version() + " " + config.validUntilLatest()
+                        + ", their risk files' last entry)");
             }
             if (!until.isAfter(now)) {
                 throw new IllegalArgumentException("valid until " + until + " has passed (now " + now.withNano(0) + ")");
@@ -127,6 +144,11 @@ class ChartLineController {
             }
             if ("LIVE".equals(mode) && !"LIVE".equals(a.confirm())) {
                 throw new IllegalArgumentException("a LIVE line needs confirm: LIVE (typed)");
+            }
+            if ("LIVE".equals(mode) && preview.resolve("LIVE").stream().noneMatch(t -> "LIVE".equals(t.outcome()))) {
+                // plan 4.3: refused when no account would take it LIVE (it would only be a PAPER line called LIVE)
+                throw new IllegalArgumentException("no account would take this line LIVE (none has chart-line in its LIVE "
+                        + "list with LIVE trading on): arm it PAPER");
             }
             Line line = store.arm(LocalDate.now(MarketTime.IST), actor(principal), a.underlying(), kind, lines, a.lots(),
                     until, spot, mode, a.confirmedRisk());
@@ -270,6 +292,22 @@ class ChartLineController {
             }
         }
         return null;
+    }
+
+    /**
+     * The latest a line may wait: the strategy file's, and no later than any session trading the lines takes a new entry
+     * (review 28 Nov 2026: PAPER-1's paper-risk v69 and SIGNAL-1's signal-source v3 take none after 14:45, so a line
+     * crossed at 14:50 was refused in both and never reached the followers).
+     */
+    static LocalTime latestValidUntil(LocalTime fileLatest, List<TradingSession> sessions) {
+        LocalTime latest = fileLatest;
+        for (TradingSession s : sessions) {
+            LocalTime last = s.chartLinesOn() ? s.lastEntry() : null;
+            if (last != null && last.isBefore(latest)) {
+                latest = last;
+            }
+        }
+        return latest;
     }
 
     /** Every running session that trades the lines reads them now (both are in this process). */

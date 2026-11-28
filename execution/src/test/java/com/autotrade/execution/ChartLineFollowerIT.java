@@ -153,6 +153,16 @@ class ChartLineFollowerIT {
         for (long account : List.of(paper, dry)) {
             fanOut.subscribe(group, account, List.of(ChartLineStore.STRATEGY, "ma-cross"), 1.0);
         }
+        // the ticket's dry fan-out (plan 4.3): what a PAPER and a LIVE line would do on each subscriber
+        ChartLinePreview preview = new ChartLinePreview(dataSource);
+        java.util.function.BiFunction<String, Long, String> outcome = (mode, id) -> preview.resolve(mode).stream()
+                .filter(t -> t.accountId() == id).findFirst().orElseThrow().outcome();
+        assertThat(outcome.apply("PAPER", paper)).isEqualTo("PAPER");
+        assertThat(outcome.apply("PAPER", dry)).isEqualTo("NONE");
+        assertThat(outcome.apply("LIVE", paper)).isEqualTo("PAPER");
+        assertThat(outcome.apply("LIVE", dry)).isEqualTo("DRY_RUN");
+        assertThat(preview.resolve("LIVE")).noneMatch(t -> t.accountId() == dry && "LIVE".equals(t.outcome()));
+
         SignalDecisionStore store = new SignalDecisionStore(dataSource);
         store.insert(enter(group, ChartLineStore.STRATEGY, group + ":chart:1:ENTER"));
         store.insert(enter(group, "ma-cross", group + ":9101:1"));

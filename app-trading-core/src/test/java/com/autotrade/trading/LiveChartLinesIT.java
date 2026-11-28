@@ -108,6 +108,10 @@ class LiveChartLinesIT {
         boolean refuse;
 
         Book(String label, long sessionId, SignalRecorder recorder) {
+            this(label, sessionId, recorder, null);
+        }
+
+        Book(String label, long sessionId, SignalRecorder recorder, Long tenant) {
             this.recorder = recorder;
             oms = new OrderManager(label, label + "-S" + sessionId, "ecr", DAY, broker,
                     new RiskEngine(LIMITS, new KillSwitch((s, e) -> {
@@ -164,7 +168,7 @@ class LiveChartLinesIT {
                 public boolean switchedOff() {
                     return off.get();
                 }
-            }, store, label, DAY);
+            }, store, label, DAY, tenant);
             lines.start(sessionId);
         }
 
@@ -174,6 +178,7 @@ class LiveChartLinesIT {
     }
 
     private long group;
+    private long tenant;
     private long paperFollower;
     private long dryFollower;
     private static long sessions = 100;
@@ -188,7 +193,8 @@ class LiveChartLinesIT {
         jdbc.update("delete from exec.signal_decision");
         store = new ChartLineStore(dataSource);
         AccountStore accounts = new AccountStore(dataSource);
-        long tenant = accounts.ensureTenant("owner");
+        tenant = accounts.ensureTenant("owner");
+        jdbc.update("delete from exec.kill_switch where scope = 'STRATEGY'");
         long owner = accounts.ensureUser("kc-owner", "owner");
         accounts.ensureMembership(tenant, owner, "OWNER");
         long signalAccount = accounts.ensureSignalSourceAccount(tenant, owner, "SIGNAL-1", 500_000, DAY,
@@ -416,6 +422,44 @@ class LiveChartLinesIT {
         assertThat(status(second.id())).isEqualTo("EXPIRED");
         index("10:32:00", 23_103);
         assertThat(paper.oms.livePositions()).isEmpty();
+    }
+
+    /** L2 (plan section 7): the owner's chart-line kill switch (Telegram /kill, V46) cancels waiting lines. */
+    @Test
+    void theStrategysKillSwitchCancelsWaitingLines() {
+        Book watched = new Book("PAPER-1", ++sessions, null, tenant);
+        index("10:00:00", 23_080);
+        Line line = arm(23_100, 23_070, 23_160, "14:45");
+        jdbc.update("insert into exec.kill_switch (tenant_id, scope, strategy_id, reason, engaged_by) values "
+                + "(?, 'STRATEGY', 'chart-line', 'telegram /kill chart-line', 'owner')", tenant);
+        watched.reload();
+        assertThat(status(line.id())).isEqualTo("CANCELLED");
+        assertThat(store.find(line.id()).orElseThrow().reason()).contains("kill switch").contains("telegram /kill");
+        assertThat(store.strategyKill(tenant + 1, "chart-line")).as("another tenant's kill: not the owner's").isNull();
+    }
+
+    /** D7: from 15:15 the frozen index no longer counts; the synthetic K + C - P does. */
+    @Test
+    void afterQuarterPastThreeTheStopFollowsTheSyntheticIndex() {
+        index("14:30:00", 23_080);
+        quote("14:30:00", 99.5, 100, 100);
+        Line line = arm(23_100, 23_070, 23_160, "14:45");
+        index("14:32:00", 23_102);
+        quote("14:32:01", 99.5, 100, 100);
+        index("14:32:01", 23_105);
+        assertThat(legStatuses(line.id(), "PAPER-1")).containsExactly("OPEN");
+        index("15:16:00", 23_050);                          // the closing auction's index: past the stop, not counted
+        assertThat(legStatuses(line.id(), "PAPER-1")).containsExactly("OPEN");
+        clock.set(at("15:16:30"));
+        paper.lines.onSynthetic("NIFTY", 23_090);           // inside the lines: nothing
+        assertThat(legStatuses(line.id(), "PAPER-1")).containsExactly("OPEN");
+        paper.lines.onSynthetic("NIFTY", 23_066);           // the buffer past the stop on the synthetic: sold
+        assertThat(legStatuses(line.id(), "PAPER-1")).containsExactly("EXITING");
+        assertThat(store.events(DAY)).filteredOn(e -> e.kind().equals("CHART_STOP"))
+                .singleElement().extracting(ChartLineStore.Event::detail).isEqualTo("synthetic K+C-P");
+        clock.set(at("14:00:00"));
+        signal.lines.onSynthetic("NIFTY", 23_000);          // before 15:15 the synthetic is ignored
+        assertThat(legStatuses(line.id(), "SIGNAL-1")).containsExactly("OPEN");
     }
 
     @Test

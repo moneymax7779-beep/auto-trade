@@ -54,6 +54,21 @@ class ChartLineControllerTest {
         assertThat(ChartLineController.unavailable(session, List.of(session, signal))).isNull();
     }
 
+    /** Review 28 Nov 2026: a line waits no later than the sessions take a new entry (14:45 on the live risk files). */
+    @Test
+    void aLineWaitsNoLaterThanTheSessionsLastEntry() {
+        TradingSession paper = mock(TradingSession.class), signal = mock(TradingSession.class);
+        when(paper.chartLinesOn()).thenReturn(true);
+        when(paper.lastEntry()).thenReturn(LocalTime.of(14, 45));
+        when(signal.chartLinesOn()).thenReturn(true);
+        when(signal.lastEntry()).thenReturn(LocalTime.of(14, 50));
+        assertThat(ChartLineController.latestValidUntil(LocalTime.of(15, 5), List.of(paper, signal)))
+                .isEqualTo(LocalTime.of(14, 45));
+        assertThat(ChartLineController.latestValidUntil(LocalTime.of(14, 30), List.of(paper, signal)))
+                .isEqualTo(LocalTime.of(14, 30));
+        assertThat(ChartLineController.latestValidUntil(LocalTime.of(15, 5), List.of())).isEqualTo(LocalTime.of(15, 5));
+    }
+
     /** What SIGNAL-1 publishes for a line's entry: the model's spend, the book's lot cap, no set budgets, its own key. */
     @Test
     void aLinesPublishedEntry() {

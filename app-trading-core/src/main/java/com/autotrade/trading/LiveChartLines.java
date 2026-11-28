@@ -87,12 +87,38 @@ final class LiveChartLines {
     private final Map<Long, Watch> watches = new LinkedHashMap<>();
     private volatile long sessionId;
     private volatile Instant lastLoad;
+    /** The owner's tenant, whose chart-line STRATEGY kill (V46) stops the lines; null: none known. */
+    private final Long ownerTenant;
+    /** The engaged kill's reason as last read with the lines (outside the session lock), null when none. */
+    private volatile String killed;
+
+    /** D7: from this time the lines are checked on the synthetic K + C - P, not the index (frozen in the closing auction). */
+    private final LocalTime syntheticFrom;
 
     LiveChartLines(Desk desk, ChartLineStore store, String label, LocalDate day) {
+        this(desk, store, label, day, null, LocalTime.of(15, 15));
+    }
+
+    LiveChartLines(Desk desk, ChartLineStore store, String label, LocalDate day, Long ownerTenant) {
+        this(desk, store, label, day, ownerTenant, LocalTime.of(15, 15));
+    }
+
+    LiveChartLines(Desk desk, ChartLineStore store, String label, LocalDate day, Long ownerTenant, LocalTime syntheticFrom) {
         this.desk = desk;
         this.store = store;
         this.label = label;
         this.day = day;
+        this.ownerTenant = ownerTenant;
+        this.syntheticFrom = syntheticFrom;
+    }
+
+    /** Why no line may enter now (V35 OFF, or the strategy's kill switch), null when they may. */
+    private String stopped() {
+        if (desk.switchedOff()) {
+            return "chart-line is turned OFF by the owner";
+        }
+        String kill = killed;
+        return kill == null ? null : "chart-line's kill switch is engaged: " + kill;
     }
 
     /** The session has its id: its earlier sessions' working legs are LOST, earlier days' lines closed. */
@@ -117,6 +143,7 @@ final class LiveChartLines {
         }
         try {
             List<Line> lines = store.day(day);
+            killed = store.strategyKill(ownerTenant, ChartLineStore.STRATEGY);
             lastLoad = Instant.now();
             return lines;
         } catch (RuntimeException e) {
@@ -136,7 +163,7 @@ final class LiveChartLines {
             return;
         }
         LocalTime time = clock();
-        boolean off = desk.switchedOff();
+        String off = stopped();
         for (Line row : rows) {
             Watch w = watches.get(row.id());
             if (w == null) {
@@ -156,25 +183,42 @@ final class LiveChartLines {
             if (w.position == null) {
                 if (!row.working()) {
                     watches.remove(row.id());                  // cancelled, void, expired, or done by the other session
-                } else if ("ARMED".equals(row.status()) && off) {
-                    store.end(row.id(), "CANCELLED", "chart-line is turned OFF by the owner", label, Double.NaN);
+                } else if ("ARMED".equals(row.status()) && off != null) {
+                    store.end(row.id(), "CANCELLED", off, label, Double.NaN);
                     watches.remove(row.id());
                 } else if ("ARMED".equals(row.status()) && time.isAfter(row.validUntil())) {
                     store.end(row.id(), "EXPIRED", "not triggered by " + row.validUntil(), label, Double.NaN);
                     watches.remove(row.id());
                 }
             } else if (row.exitRequestedAt() != null && !w.selling) {
-                sell(w, "CHART_EXIT", desk.spot(row.underlying()));
+                sell(w, "CHART_EXIT", desk.spot(row.underlying()), "");
             }
         }
         refresh();
     }
 
-    /** Every watched line on {@code underlying} against this index print. */
+    /** Every watched line on {@code underlying} against this index print (until {@link #syntheticFrom}). */
     void onIndexTick(String underlying, double price) {
-        if (!(price > 0) || !ChartLines.checked(clock())) {
-            return;                                           // the pre-open auction's index (ChartLines#FIRST_CHECK)
+        LocalTime time = clock();
+        if (!(price > 0) || !ChartLines.checked(time) || !time.isBefore(syntheticFrom)) {
+            return;                // the pre-open auction's index (ChartLines#FIRST_CHECK); after 15:15 the frozen index
         }
+        check(underlying, price, "");
+    }
+
+    /**
+     * D7: from {@link #syntheticFrom} the lines are checked on the synthetic index K + C - P of the session's options (the
+     * features' syntheticSpot: the index stops moving in the closing auction, the options do not). Entries cannot fire
+     * then (valid until 15:05 at the latest): only the held positions' stop and target lines count.
+     */
+    void onSynthetic(String underlying, double synthetic) {
+        if (!(synthetic > 0) || clock().isBefore(syntheticFrom)) {
+            return;
+        }
+        check(underlying, synthetic, "synthetic K+C-P");
+    }
+
+    private void check(String underlying, double price, String reference) {
         for (Watch w : List.copyOf(watches.values())) {
             if (!w.line.underlying().equals(underlying)) {
                 continue;
@@ -184,7 +228,7 @@ final class LiveChartLines {
             } else if (!follow(w) && !w.selling) {
                 Event event = ChartLines.onOpen(w.line.lines(), price);
                 if (event == Event.STOP || event == Event.TARGET) {
-                    sell(w, "CHART_" + event.name(), price);
+                    sell(w, "CHART_" + event.name(), price, reference);
                 }
             }
         }
@@ -243,8 +287,9 @@ final class LiveChartLines {
 
     private void enter(Watch w, double price) {
         Line line = w.line;
-        if (desk.switchedOff()) {
-            store.end(line.id(), "CANCELLED", "chart-line is turned OFF by the owner", label, price);
+        String off = stopped();
+        if (off != null) {
+            store.end(line.id(), "CANCELLED", off, label, price);
             watches.remove(line.id());
             return;
         }
@@ -300,12 +345,12 @@ final class LiveChartLines {
         return false;
     }
 
-    private void sell(Watch w, String reason, double price) {
+    private void sell(Watch w, String reason, double price, String reference) {
         desk.exit(w.line.underlying(), reason);
         w.selling = true;
         w.legStatus = "EXITING";
         store.leg(new Leg(w.line.id(), sessionId, label, "EXITING", reason, null, null, null, null, null, null, null));
-        store.event(w.line.id(), reason, label, price, "");
+        store.event(w.line.id(), reason, label, price, reference);
         follow(w);                                            // a buy cancelled before any fill ends here at once
     }
 

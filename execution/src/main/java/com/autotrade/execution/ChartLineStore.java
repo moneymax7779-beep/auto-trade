@@ -231,6 +231,19 @@ public final class ChartLineStore {
         return expired + done;
     }
 
+    /**
+     * The reason of an engaged STRATEGY kill switch of {@code strategy} in the owner's tenant (Telegram /kill, V46), null
+     * when none: the live set's lines then arm nothing and waiting lines are cancelled. Null tenant: none known, null.
+     */
+    public String strategyKill(Long tenantId, String strategy) {
+        if (tenantId == null) {
+            return null;
+        }
+        return jdbc.queryForList("select reason from exec.kill_switch where released_at is null and scope = 'STRATEGY' "
+                + "and tenant_id = ? and strategy_id = ? order by id limit 1", String.class, tenantId, strategy)
+                .stream().findFirst().orElse(null);
+    }
+
     public void event(long id, String kind, String actor, double index, String detail) {
         jdbc.update("insert into exec.chart_line_event (chart_line_id, kind, actor, index_price, detail) values (?, ?, ?, ?, ?)",
                 id, kind, actor, Double.isFinite(index) ? index : null, detail == null ? "" : detail);

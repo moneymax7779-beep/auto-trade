@@ -47,6 +47,9 @@ interface ChartOrdersView { account: string; mode: string; canArm: boolean; canE
 
 interface Quote { symbol: string; lotSize: number; ask: number; bid: number; spot: number }
 
+/** The dry fan-out of a live-set line (plan 2026-11-28 section 4.3): what each chart-line subscriber would do. */
+interface PreviewTarget { accountId: number; account: string; broker: string; mode: string; outcome: "PAPER" | "DRY_RUN" | "LIVE" | "NONE"; maxLots: number | null; why: string }
+
 interface Draft { side: "CE" | "PE"; entry: number; stop: number; target: number; lots: number; validUntil: string;
   /** live set only (plan 2026-11-28, D2): PAPER by default; LIVE needs "LIVE" typed */
   mode?: "PAPER" | "LIVE"; confirm?: string }
@@ -273,7 +276,10 @@ function Ticket({ desk, draft }: { desk: ChartDesk; draft: Draft }) {
   const field = "w-28 rounded border border-line bg-bg px-2 py-1 text-right num";
   const check = preview(draft, underlying, q?.spot);
   const live = desk.liveSet && draft.mode === "LIVE";
-  const liveConfirmed = !live || draft.confirm === "LIVE";
+  const targets = useQuery({ queryKey: ["chart-line-preview", draft.mode ?? "PAPER"], enabled: desk.liveSet, retry: false,
+    queryFn: () => get<{ targets: PreviewTarget[] }>(`/api/chart-lines/preview?mode=${draft.mode ?? "PAPER"}`), refetchInterval: 15_000 });
+  const liveTargets = (targets.data?.targets ?? []).filter((t) => t.outcome === "LIVE");
+  const liveConfirmed = !live || (draft.confirm === "LIVE" && liveTargets.length > 0);
   const side = draft.side === "CE" ? "rises" : "falls";
   return (
     <div className="rounded border border-accent/40 bg-accent/5 p-3">
@@ -323,8 +329,20 @@ function Ticket({ desk, draft }: { desk: ChartDesk; draft: Draft }) {
               <input className="w-20 rounded border border-down bg-bg px-2 py-1" value={draft.confirm ?? ""}
                 onChange={(e) => desk.setDraft({ ...draft, confirm: e.target.value })} /></label>
           )}
-          {live && <span className="text-muted">real orders only on accounts whose LIVE list holds chart-line (risk v22, the owner's and the account's tick); every other subscriber trades it on paper</span>}
         </div>
+      )}
+      {desk.liveSet && targets.data && (
+        <ul className="num mt-1 space-y-0.5 text-xs">
+          {targets.data.targets.length === 0 && <li className="text-muted">no account subscribes to chart-line: only the model (PAPER-1) trades it</li>}
+          {targets.data.targets.map((t) => (
+            <li key={t.accountId} className={t.outcome === "LIVE" ? "font-semibold text-down" : t.outcome === "NONE" ? "text-muted" : ""}>
+              {t.outcome === "NONE" ? "—" : t.outcome} {t.account} · {t.broker}
+              {t.outcome !== "NONE" && t.maxLots != null ? ` · at most ${t.maxLots} lot${t.maxLots > 1 ? "s" : ""}` : ""}
+              {t.outcome === "LIVE" && riskRs != null && t.maxLots != null ? ` · risk ≈ ${rupees(riskRs / draft.lots * t.maxLots)}` : ""} · {t.why}
+            </li>
+          ))}
+          {live && liveTargets.length === 0 && <li className="font-semibold text-down">no account would take it LIVE: arm it PAPER</li>}
+        </ul>
       )}
       <div className="mt-2 flex gap-2">
         <button type="button" disabled={arm.isPending || !!check.problem || !check.kind || !!desk.engineDown || !liveConfirmed}

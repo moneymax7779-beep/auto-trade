@@ -1,7 +1,8 @@
 # Chart-line trades LIVE, as a strategy like any other (28 Nov 2026)
 
 Status: **decisions D1–D8 accepted 28 Nov 2026** ("Yes, accept all"). L0 committed (e92a1ac). L1 committed (2a8cf2e, review
-fixes 9a5bd54) on branch `feat/chart-line-l1`; L2 part one built there, not committed (12.3). Nothing deployed. No broker order runs against a live account from this plan until you ask for
+fixes 9a5bd54) on branch `feat/chart-line-l1`; L2 part one committed (46ea865, 12.3); L2 part two
+built there, not committed (12.4). Nothing deployed. No broker order runs against a live account from this plan until you ask for
 the LIVE pilot (phase L4).
 
 Your request, 28 Nov 2026: "I want the manually drawn line trades on the chart to be LIVE also, it should be selectable
@@ -522,6 +523,38 @@ Not covered:
     entries.
   - A broker-simulator test of RESTOP's modify and cancel-replace (IT 3). `BrokerVenue.protect` has that logic
     already, but no chart-line test drives it.
+
+### 12.4 L2 part two as built (28 Nov 2026, branch `feat/chart-line-l1`, not committed)
+
+- **Strategy kill cancels lines.** An engaged STRATEGY kill switch of `chart-line` in the owner's tenant (Telegram
+  `/kill`, V46) is read with the lines each second, outside the session lock. Waiting lines are cancelled with the
+  kill's reason, and no entry fires, as with V35 OFF.
+- **Dry fan-out preview (4.3).**
+  - `GET /api/chart-lines/preview?mode=` (operator) lists every enabled chart-line subscriber and what a PAPER or LIVE
+    line would do there (`ChartLinePreview`, read-only): PAPER, DRY_RUN, LIVE at its lot ceiling, or nothing with the
+    reason (not subscribed as PAPER, LIVE trading off, chart-line not in its LIVE list, risk file unreadable).
+  - The ticket shows that list, with the rupee risk at each LIVE account's lot ceiling.
+  - A LIVE arm is refused when no account would take the line LIVE.
+- **Synthetic reference after 15:15 (D7).** From the strategy file's `reference.synthetic_from` (15:15) the lines ignore
+  the frozen index ticks. Held positions are checked on the feature snapshot's `syntheticSpot` (strike + call mid −
+  put mid, both sides quoted within 60 s). The stop event says "synthetic K+C-P".
+- **Found: the live sessions take no new entry after 14:45** (paper-risk v69 and signal-source v3,
+  `no_new_entries_after`). So a line crossed between 14:45 and the strategy file's 15:05 would have been refused in both
+  sessions and never reached the followers. A line's valid-until is now capped at the earlier of the file's latest and
+  every line session's last entry (14:45 today). `chart-line.v1.yaml` keeps 15:05 as its own ceiling.
+- **Tests.**
+  - `LiveChartLinesIT` (12 cases): the kill switch, and the 15:15 switch to the synthetic price.
+  - `ChartLineFollowerIT`: the preview.
+  - `ChartLineControllerTest`: the valid-until cap.
+- **Still not built.**
+  - **V60 index stop rows.** These would put the line's stop on the followers' side (V56's watcher), so a follower
+    sells at the stop line even if SIGNAL-1 dies without publishing an exit. Left for its own step: it changes the
+    primary key of a table already deployed (V56). The watcher is keyed by `position_id` in its SQL and its look-back
+    map, and it reads `md.index_tick`, which would also need the synthetic price after 15:15.
+  - Until then, a follower's open chart-line position is protected by its broker premium stop (`stop_pct`, moved by
+    RESTOP), the account's loss limits and the square-off. A SIGNAL-1 that stops cleanly also publishes an EXIT
+    (SESSION_STOPPED).
+  - The broker-simulator test of RESTOP's modify and cancel-replace (IT 3).
 
 Each phase is its own branch and merge. Deploys to GCP after market hours, as always, and only when you ask. GCP is at
 flyway 56; V57 (member view) goes first.

@@ -771,7 +771,7 @@ class SessionRunner implements ApplicationRunner {
         // files, PAPER-1 (and SIGNAL-1 below) trade the owner's lines; autotrade.chart-lines.enabled=false turns them off
         boolean chartLines = !replay && chartLinesWanted(strategies);
         if (chartLines) {
-            trading.chartLines(new com.autotrade.execution.ChartLineStore(target));
+            trading.chartLines(new com.autotrade.execution.ChartLineStore(target), ownerTenant(signal));
             log.info("chart lines: {} trades the live set's chart lines as {}", account,
                     com.autotrade.execution.ChartLineStore.STRATEGY);
         }
@@ -920,6 +920,19 @@ class SessionRunner implements ApplicationRunner {
         }
     }
 
+    /** The owner's tenant of the signal source (its chart-line kill stops the lines), null when there is none. */
+    private Long ownerTenant(TradingProperties.SignalSource signal) {
+        if (signal == null || !signal.on()) {
+            return null;
+        }
+        try {
+            return new com.autotrade.account.AccountStore(target).ensureTenant(signal.tenantName());
+        } catch (RuntimeException e) {
+            log.warn("chart lines: the owner's tenant not read ({}); its kill switch is not watched", e.getMessage());
+            return null;
+        }
+    }
+
     /** True when chart-line is in the strategy files and autotrade.chart-lines.enabled is not false. */
     private boolean chartLinesWanted(List<StrategyFactory> strategies) {
         return context.getEnvironment().getProperty("autotrade.chart-lines.enabled", Boolean.class, true)
@@ -950,7 +963,7 @@ class SessionRunner implements ApplicationRunner {
         if (!replay) {
             signalSession.strategySwitch(com.autotrade.execution.LiveStrategies.offReader(target, OFF_READ_EVERY));   // V35
             if (chartLinesWanted(strategies)) {                       // plan 2026-11-28, phase L1: publishes line entries
-                signalSession.chartLines(new com.autotrade.execution.ChartLineStore(target));
+                signalSession.chartLines(new com.autotrade.execution.ChartLineStore(target), ownerTenant(signal));
             }
         }
         com.autotrade.account.AccountStore accounts = new com.autotrade.account.AccountStore(target);
