@@ -120,7 +120,9 @@ class SecurityConfig {
     static final String[] FULL_VIEW_GETS = {"/api/day-context", "/api/levels", "/api/close-auction", "/api/oi-tape",
             "/api/oi-tape/strikes", "/api/oi-tape/max-pain", "/api/pcr", "/api/premium", "/api/structure",
             "/api/sessions/*/last-decisions", "/api/sessions/*/trade-context", "/api/sessions/*/at",
-            "/api/sessions/*/structure", "/api/sessions/*/premium"};
+            "/api/sessions/*/structure", "/api/sessions/*/premium",
+            // the live set's chart lines, read-only (plan 2026-11-28 section 8); arm, move, cancel and exit stay operator-only
+            "/api/chart-lines", "/api/chart-lines/chart-orders"};
 
     @Bean
     SecurityFilterChain securityChain(HttpSecurity http, AuthProperties auth,

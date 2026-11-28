@@ -149,6 +149,8 @@ public final class TradingSession {
     private final ReplayChartOrders chart;
     /** A replay with the strategies' entries off (replay-strategies: off): only the trader's chart orders trade. */
     private volatile boolean strategiesOff;
+    /** The live set's chart lines (plan 2026-11-28, phase L1): null in a replay and when chart-line is not in the set. */
+    private volatile LiveChartLines liveLines;
 
     public TradingSession(Settings settings, LiveFeed feed, TradeStore store) {
         this.settings = settings;
@@ -215,6 +217,9 @@ public final class TradingSession {
         if (signals != null) {
             signals.start(sessionId, settings.session());
         }
+        if (liveLines != null) {
+            liveLines.start(sessionId);
+        }
         log.info("trading session {} ({} {}, {}) started on {}", sessionId, settings.mode(), settings.session(),
                 settings.account(), feed.name());
         String error = null;
@@ -228,6 +233,13 @@ public final class TradingSession {
                 }
                 if (chart != null) {
                     chart.refresh(true);
+                }
+                if (liveLines != null) {
+                    try {
+                        liveLines.refresh();                   // the legs sold at the session's end are CLOSED
+                    } catch (RuntimeException e) {
+                        log.warn("chart lines not refreshed at the end: {}", e.toString());
+                    }
                 }
             }
             status = abandoned != null ? "STOPPED" : "DONE";
@@ -475,6 +487,14 @@ public final class TradingSession {
             if (chart != null && event instanceof com.autotrade.core.event.IndexTick index) {
                 chart.onIndexTick(index.underlying(), index.price());
             }
+            LiveChartLines lines = liveLines;
+            if (lines != null && event instanceof com.autotrade.core.event.IndexTick index) {
+                try {
+                    lines.onIndexTick(index.underlying(), index.price());
+                } catch (RuntimeException e) {                 // a chart-line write never stops the session
+                    log.warn("chart lines on {} tick: {}", index.underlying(), e.toString());
+                }
+            }
             reconcileIfDue();
         }
     }
@@ -484,9 +504,18 @@ public final class TradingSession {
         if (settings.mode() != Mode.PAPER_LIVE || oms == null) {
             return;
         }
+        LiveChartLines lines = liveLines;
+        List<com.autotrade.execution.ChartLineStore.Line> lineRows = lines == null ? null : lines.load();   // off the lock
         synchronized (lock) {
             Instant now = clock.get();
             oms.onTimer(now);
+            if (lines != null) {
+                try {
+                    lines.apply(lineRows);
+                } catch (RuntimeException e) {                 // never in the way of the square-off below
+                    log.warn("chart lines not applied: {}", e.toString());
+                }
+            }
             LocalTime time = now.atZone(MarketTime.IST).toLocalTime();
             if (risk.squareOffDue(time) && !squaredOff && !oms.livePositions().isEmpty()) {
                 squareOff("SQUARE_OFF");
@@ -509,6 +538,14 @@ public final class TradingSession {
         LocalTime time = snapshot.time().atZone(MarketTime.IST).toLocalTime();
         lastSpot.put(underlying, snapshot.spot());
         lastSnapshots.put(underlying, snapshot);
+        LiveChartLines lines = liveLines;
+        if (lines != null) {
+            try {                                            // D7: after 15:15 the lines follow the synthetic index
+                lines.onSynthetic(underlying, snapshot.options().syntheticSpot());
+            } catch (RuntimeException e) {
+                log.warn("chart lines on {} synthetic: {}", underlying, e.toString());
+            }
+        }
         if (snapshotWriter != null) {
             try {
                 snapshotWriter.add(snapshot.session(), underlying, snapshot.time(), snapshot.phase(), snapshot.spot(),
@@ -1105,10 +1142,12 @@ public final class TradingSession {
     /** The ATM option a chart order on {@code underlying} would buy now, for the ticket's risk estimate. */
     public Map<String, Object> chartQuote(String underlying, String side) {
         synchronized (lock) {
-            chartBook();
+            if (liveLines == null) {
+                chartBook();
+            }
             FeatureSnapshot snapshot = lastSnapshots.get(underlying);
             if (snapshot == null || oms == null) {
-                throw new IllegalArgumentException("no " + underlying + " option chain in the replay yet");
+                throw new IllegalArgumentException("no " + underlying + " option chain yet");
             }
             OptionSide optionSide = OptionSide.valueOf(side);
             Contract contract = contracts.find(underlying, snapshot.options().atmStrike(), optionSide)
@@ -1135,6 +1174,235 @@ public final class TradingSession {
         return chart;
     }
 
+    /** A chart line's or chart order's buy: the position (null when refused) and what it was bought at. */
+    private record ChartBuy(ManagedPosition position, Contract contract, double ask, double stopPct, String refused) {
+    }
+
+    /**
+     * Buys the ATM {@code side} of {@code underlying} for a chart trade of {@code strategy} on this session's paper
+     * account, with the premium stop resting under the index stop (plan 2026-11-14 section 2.3). Called under
+     * {@link #lock}.
+     */
+    private ChartBuy chartBuy(String strategy, String underlying, String side, int lots,
+                              com.autotrade.execution.ChartLines.Lines lines) {
+        FeatureSnapshot snapshot = lastSnapshots.get(underlying);
+        if (snapshot == null || !(snapshot.options().atmStrike() > 0)) {
+            return new ChartBuy(null, null, Double.NaN, Double.NaN, "no " + underlying + " option chain yet");
+        }
+        OptionSide optionSide = OptionSide.valueOf(side);
+        var contract = contracts.find(underlying, snapshot.options().atmStrike(), optionSide);
+        if (contract.isEmpty()) {
+            return new ChartBuy(null, null, Double.NaN, Double.NaN, "no quotes for the ATM " + side + " yet");
+        }
+        double ask = oms.ask(contract.get());
+        double stopPct = com.autotrade.execution.ChartLines.safetyStopPct(lines, ask);
+        LocalTime time = clock.get().atZone(MarketTime.IST).toLocalTime();
+        RiskDecision result = oms.enter(strategy, underlying, optionSide, contract.get(), lots, "CHART",
+                new MarketContext(time, snapshot.secondsSinceSpot(), snapshot.secondsSinceOption()), stopPct);
+        log.info("{} {} {} BUY {} {} lot(s) {} (safety stop {} %)", time.withNano(0), underlying, strategy,
+                contract.get().symbol(), lots, result.approved() ? "APPROVED" : "REJECTED: " + result.reason(), stopPct);
+        if (!result.approved()) {
+            return new ChartBuy(null, contract.get(), ask, stopPct, result.reason());
+        }
+        ManagedPosition position = oms.livePositions().stream()
+                .filter(p -> strategy.equals(p.strategy()) && underlying.equals(p.underlying()))
+                .findFirst().orElse(null);
+        return new ChartBuy(position, contract.get(), ask, stopPct, position == null ? "the buy was not placed" : null);
+    }
+
+    // ---- the live set's chart lines (plan docs/plans/2026-11-28-chart-line-live-plan.md, phase L1) ----
+
+    /**
+     * Attaches the live set's chart lines to this live session (before {@link #run}); {@code ownerTenant}: the tenant
+     * whose chart-line kill switch stops them (null: none known).
+     */
+    void chartLines(com.autotrade.execution.ChartLineStore store, Long ownerTenant) {
+        if (settings.mode() != Mode.PAPER_LIVE) {
+            throw new IllegalStateException("the live set's chart lines run in a live session only");
+        }
+        LocalTime syntheticFrom = chartLineConfig().map(com.autotrade.strategy.egb.ChartLineConfig::syntheticFrom)
+                .orElse(LocalTime.of(15, 15));
+        this.liveLines = new LiveChartLines(new LineDesk(), store, settings.account(), settings.session(), ownerTenant,
+                syntheticFrom);
+    }
+
+    /** True when this live session trades the live set's chart lines. */
+    public boolean chartLinesOn() {
+        return liveLines != null;
+    }
+
+    /** Reads the day's lines now and applies them (the API pokes after every write). */
+    public void chartLinesReload() {
+        LiveChartLines lines = liveLines;
+        if (lines == null || oms == null) {
+            return;
+        }
+        List<com.autotrade.execution.ChartLineStore.Line> rows = lines.load();
+        synchronized (lock) {
+            try {
+                lines.apply(rows);
+            } catch (RuntimeException e) {                     // the 1 s heartbeat tries again
+                log.warn("chart lines not applied: {}", e.toString());
+            }
+        }
+    }
+
+    /** When this session last read the lines (null: not yet, or no lines here). */
+    public Instant chartLinesLastLoad() {
+        LiveChartLines lines = liveLines;
+        return lines == null ? null : lines.lastLoad();
+    }
+
+    /** The chart-line positions this session holds now, by line id. */
+    public Map<Long, ManagedPosition> chartLinePositions() {
+        LiveChartLines lines = liveLines;
+        if (lines == null) {
+            return Map.of();
+        }
+        synchronized (lock) {
+            return lines.positions();
+        }
+    }
+
+    /** The session's latest index print, NaN before the first. */
+    public double indexPrice(String underlying) {
+        synchronized (lock) {
+            return lastIndexPrice.getOrDefault(underlying, Double.NaN);
+        }
+    }
+
+    /** True when the owner turned {@code strategyId} OFF (V35). */
+    public boolean strategyOff(String strategyId) {
+        return switchedOff.get().contains(strategyId);
+    }
+
+    /** The chart-line strategy file this session runs (its slot's), empty when chart-line is not in its set. */
+    public java.util.Optional<com.autotrade.strategy.egb.ChartLineConfig> chartLineConfig() {
+        return settings.strategies().stream().filter(f -> f instanceof com.autotrade.strategy.egb.ChartLineFactory)
+                .map(f -> ((com.autotrade.strategy.egb.ChartLineFactory) f).config()).findFirst();
+    }
+
+    /** The session's last new entry (its risk file's no_new_entries_after; CAS entries aside). */
+    public LocalTime lastEntry() {
+        return settings.risk().noNewEntriesAfter();
+    }
+
+    /** The trading underlyings of this session. */
+    public List<String> tradeUnderlyings() {
+        return settings.tradeUnderlyings();
+    }
+
+    /** This session's account label (PAPER-1, SIGNAL-1). */
+    public String accountLabel() {
+        return settings.account();
+    }
+
+    /**
+     * V60: the index level at which the line's stop sells (ChartLines: the first tick at least the buffer beyond the stop
+     * line), the level a follower's own index stop watches.
+     */
+    static double indexStop(com.autotrade.execution.ChartLineStore.Line line) {
+        return line.stop() - line.lines().dir() * line.buffer();
+    }
+
+    /** What SIGNAL-1 publishes when a held line's stop moves (V59 RESTOP). */
+    record LineRestop(Map<String, Double> context, String reason, String key) {
+    }
+
+    /**
+     * A moved stop line as a follower's premium stop: {@link com.autotrade.execution.ChartLines#safetyStopPct} of the new
+     * lines at the signal's own entry premium (each follower applies the % to its own entry), once per line version.
+     */
+    static LineRestop lineRestop(com.autotrade.execution.ChartLineStore.Line line, double entryPremium) {
+        double stopPct = com.autotrade.execution.ChartLines.safetyStopPct(line.lines(), entryPremium);
+        Map<String, Double> context = new HashMap<>();
+        context.put("stop_pct", stopPct);
+        context.put("chart_line_id", (double) line.id());
+        context.put("line_live", "LIVE".equals(line.mode()) ? 1.0 : 0.0);
+        context.put("index_stop", indexStop(line));            // V60: the follower's index stop moves too
+        return new LineRestop(Map.copyOf(context), "chart #" + line.id() + " stop " + line.stop(),
+                "chart:" + line.id() + ":" + line.version() + ":RESTOP");
+    }
+
+    /** What SIGNAL-1 publishes for a chart line's entry (plan 2026-11-28, 4.4). */
+    record LineEntry(int lots, double budget, Map<String, Double> context, String reason, String key) {
+    }
+
+    /**
+     * A chart line's published entry: the lots the order book allows (risk v12 participation, {@code capQuantity}), the
+     * model's own spend as the budget (lots x lot size x ask: a follower takes the same share of its equity), the
+     * sizing context (no {@code budget:<strategy>} set budgets: plan 4.4) and the line's own once-only key.
+     */
+    static LineEntry lineEntry(com.autotrade.execution.ChartLineStore.Line line, Contract contract, double ask,
+                               double stopPct, long capQuantity) {
+        long cap = capQuantity / contract.lotSize();
+        Map<String, Double> context = new HashMap<>();
+        context.put("strategy_lots", (double) line.lots());
+        context.put("intended_lots", (double) line.lots());
+        context.put("liquidity_lots", cap >= Long.MAX_VALUE / contract.lotSize() ? Double.NaN : cap);
+        context.put("stop_pct", stopPct);
+        context.put("chart_line_id", (double) line.id());
+        context.put("line_live", "LIVE".equals(line.mode()) ? 1.0 : 0.0);   // D2: the followers' FanOut and check read it
+        context.put("index_stop", indexStop(line));            // V60: the follower's own index stop
+        String reason = "chart #" + line.id() + " " + line.kind() + " " + line.entry() + " (" + line.side() + ")";
+        return new LineEntry((int) Math.min(line.lots(), cap), line.lots() * (double) contract.lotSize() * ask,
+                Map.copyOf(context), reason, "chart:" + line.id() + ":ENTER");
+    }
+
+    /** The session's clock, prices, paper account and switch, lent to its chart lines (called under {@link #lock}). */
+    private final class LineDesk implements LiveChartLines.Desk {
+
+        @Override
+        public Instant now() {
+            return clock.get();
+        }
+
+        @Override
+        public double spot(String underlying) {
+            return lastIndexPrice.getOrDefault(underlying, Double.NaN);
+        }
+
+        @Override
+        public LiveChartLines.Bought buy(com.autotrade.execution.ChartLineStore.Line line) {
+            String strategy = com.autotrade.execution.ChartLineStore.STRATEGY;
+            ChartBuy bought = chartBuy(strategy, line.underlying(), line.side(), line.lots(), line.lines());
+            if (bought.position() == null || signals == null) {
+                return new LiveChartLines.Bought(bought.position(), bought.refused(), null);
+            }
+            // SIGNAL-1: the entry reaches the followers like any strategy's; its key is the line's, so a restarted
+            // session can never publish the same line's entry twice. The model's own spend is the budget: a follower
+            // takes the same share of its equity. No budget:<strategy> set budgets (plan 4.4).
+            Contract contract = bought.contract();
+            LineEntry entry = lineEntry(line, contract, bought.ask(), bought.stopPct(),
+                    oms.participationCapQuantity(contract));
+            String key = signals.enteredOnce(clock.get(), strategy, line.underlying(), OptionSide.valueOf(line.side()),
+                    contract, bought.ask(), entry.budget(), entry.lots(), "CHART", entry.reason(), entry.context(),
+                    entry.key());
+            return new LiveChartLines.Bought(bought.position(), null, key);
+        }
+
+        @Override
+        public void exit(String underlying, String reason) {
+            oms.exit(com.autotrade.execution.ChartLineStore.STRATEGY, underlying, reason);
+        }
+
+        @Override
+        public String restop(com.autotrade.execution.ChartLineStore.Line line, ManagedPosition position) {
+            if (signals == null || position.boughtQuantity() == 0) {
+                return null;                                  // PAPER-1: its own index stop line already moved
+            }
+            LineRestop r = lineRestop(line, position.averageCost());
+            return signals.restopped(clock.get(), com.autotrade.execution.ChartLineStore.STRATEGY, line.underlying(),
+                    position.side(), position.contract(), position.lastBid(), position.lots(), r.reason(), r.context(),
+                    r.key());
+        }
+
+        @Override
+        public boolean switchedOff() {
+            return switchedOff.get().contains(com.autotrade.execution.ChartLineStore.STRATEGY);
+        }
+    }
+
     /** The replay's clock, prices and paper account, lent to its chart orders (called under {@link #lock}). */
     private final class ChartDesk implements ReplayChartOrders.Desk {
 
@@ -1151,30 +1419,8 @@ public final class TradingSession {
         @Override
         public ReplayChartOrders.Bought buy(String underlying, String side, int lots,
                                             com.autotrade.execution.ChartLines.Lines lines) {
-            FeatureSnapshot snapshot = lastSnapshots.get(underlying);
-            if (snapshot == null || !(snapshot.options().atmStrike() > 0)) {
-                return new ReplayChartOrders.Bought(null, "no " + underlying + " option chain in the replay yet");
-            }
-            OptionSide optionSide = OptionSide.valueOf(side);
-            var contract = contracts.find(underlying, snapshot.options().atmStrike(), optionSide);
-            if (contract.isEmpty()) {
-                return new ReplayChartOrders.Bought(null, "no quotes for the ATM " + side + " yet");
-            }
-            double ask = oms.ask(contract.get());
-            // the premium stop resting under the index stop (plan 2.3), as live
-            double stopPct = com.autotrade.execution.ChartLines.safetyStopPct(lines, ask);
-            LocalTime time = clock.get().atZone(MarketTime.IST).toLocalTime();
-            RiskDecision result = oms.enter(ReplayChartOrders.STRATEGY, underlying, optionSide, contract.get(), lots,
-                    "CHART", new MarketContext(time, snapshot.secondsSinceSpot(), snapshot.secondsSinceOption()), stopPct);
-            log.info("{} {} chart BUY {} {} lot(s) {} (safety stop {} %)", time.withNano(0), underlying,
-                    contract.get().symbol(), lots, result.approved() ? "APPROVED" : "REJECTED: " + result.reason(), stopPct);
-            if (!result.approved()) {
-                return new ReplayChartOrders.Bought(null, result.reason());
-            }
-            ManagedPosition position = oms.livePositions().stream()
-                    .filter(p -> ReplayChartOrders.STRATEGY.equals(p.strategy()) && underlying.equals(p.underlying()))
-                    .findFirst().orElse(null);
-            return new ReplayChartOrders.Bought(position, position == null ? "the buy was not placed" : null);
+            ChartBuy bought = chartBuy(ReplayChartOrders.STRATEGY, underlying, side, lots, lines);
+            return new ReplayChartOrders.Bought(bought.position(), bought.refused());
         }
 
         @Override

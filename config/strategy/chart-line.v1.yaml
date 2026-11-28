@@ -1,0 +1,49 @@
+# chart-line v1 (user 28 Nov 2026: "I want the manually drawn line trades on the chart to be LIVE also, it should be
+# selectable PAPER/LIVE and the manual line drawing trades should appear in like any other strategy trade after entering
+# the trade"; plan docs/plans/2026-11-28-chart-line-live-plan.md, decisions D1-D8 accepted 28 Nov 2026: "Yes, accept all").
+#
+# The owner's hand-drawn entry / stop / target lines on the index chart, traded as a strategy of the live set. The lines
+# (side, entry, stop, target, lots or rupee risk, PAPER/LIVE) come from the chart ticket each time; this file holds only
+# what is not on the ticket. The trades are decided on the index tick that crosses a line (rules in
+# execution/ChartLines.java), not on a feature snapshot, so the strategy's decide() places no orders: it only reports.
+#
+# Phase L0 (28 Nov 2026): the file and the factory exist so every place keyed on strategy ids can see chart-line; the
+# replay desk trades as chart-line. No live session lists it yet (L1), no follower takes it LIVE (L2-L4: only on the
+# user's explicit request). Values are the P0 chart-order defaults (ChartLines, ChartOrders), not tuned.
+version: chart-line-v1
+strategy: chart-line
+status: UNCALIBRATED
+source: "plan 2026-11-28-chart-line-live-plan.md; values = P0 chart-order defaults (14-16 Nov 2026), not tuned"
+
+scope:
+  underlyings: [NIFTY, SENSEX]         # the indexes the chart ticket arms lines on
+  priority: last                       # D4: last in the live set's priority, never takes capital before a proven strategy
+
+lines:
+  buffer:                              # index points beyond the entry (breakout) / stop line before it counts
+    NIFTY: 2                           # ChartLines.defaultBuffer: a few ticks of the index's one-second noise
+    SENSEX: 6
+  no_chase:                            # a first tick further than this past the entry voids the line (never late)
+    NIFTY: 8                           # ChartLines.defaultNoChase
+    SENSEX: 25
+  valid_until_latest: "15:05"          # no line may stay armed past this (entries end before the 15:10 broker cut-off)
+
+reference:                             # D7: the index stops moving 15:15-15:28 (closing auction); after 15:15 the stop
+  synthetic_from: "15:15"              # and target lines are checked on the synthetic K + C - P of the ATM pair
+  kind: synthetic                      # (the future carries basis)
+
+safety_stop:                           # the resting premium stop placed after every fill (ChartLines.safetyStopPct):
+  margin_pct: 15                       # the premium at the stop line, from the entry ask and half a point of premium per
+  min_pct: 15                          # index point, less this margin, clamped to min..max % below the entry
+  max_pct: 60
+
+position:
+  premium_budget: 125000               # the line's budget on the Rs 5 L model account; followers scale it by their equity.
+                                       # It goes on the decision's own budget field only, never as a budget:chart-line
+                                       # set budget (plan 4.4: that would shrink the other strategies' LIVE sizes on v17)
+  intended_lots: 1                     # the unit of the budget
+  strike_offset: 0                     # the session's ATM when the entry fires
+
+exits:
+  premium_stop_pct: 25                 # fallback resting stop when a decision carries no stop_pct
+  target: single                       # D8: the target line sells the whole position (T1/T2 after the pilot)

@@ -28,7 +28,57 @@ public record FollowerRisk(String version, CapitalLimits limits, int maxOpenPosi
                            double rvolBoostThreshold, double rvolBoostFactor, double adverseBps, OrderRules orders,
                            Combined combined, LiveLimits live, boolean dailyLossCountsOpen, double convictionRvolFull,
                            double maxStopRiskPct, boolean stopRiskCountsRealised, boolean fillLiveAllocation,
-                           PaperFill paperFill) {
+                           PaperFill paperFill, StrategyLimits strategyLimits) {
+
+    /** A file without per-strategy limits (every file before v22). */
+    public FollowerRisk(String version, CapitalLimits limits, int maxOpenPositions, int maxLotsPerUnderlying,
+                        double rvolBoostThreshold, double rvolBoostFactor, double adverseBps, OrderRules orders,
+                        Combined combined, LiveLimits live, boolean dailyLossCountsOpen, double convictionRvolFull,
+                        double maxStopRiskPct, boolean stopRiskCountsRealised, boolean fillLiveAllocation,
+                        PaperFill paperFill) {
+        this(version, limits, maxOpenPositions, maxLotsPerUnderlying, rvolBoostThreshold, rvolBoostFactor, adverseBps,
+                orders, combined, live, dailyLossCountsOpen, convictionRvolFull, maxStopRiskPct, stopRiskCountsRealised,
+                fillLiveAllocation, paperFill, StrategyLimits.NONE);
+    }
+
+    /**
+     * v22 (chart-line plan 2026-11-28, decisions D3 and D5): limits of one strategy on top of the account's.
+     * {@code maxLots} ({@code live.max_lots}): a ceiling on a DRY_RUN or LIVE entry's lots after its scaled size (the
+     * one-lot pilot of a strategy, e.g. chart-line: 1). {@code dailyLoss} ({@code capital.strategy_daily_loss}): the
+     * strategy's own day loss on the account (realised + open at the bid) at or past this many rupees stops its new
+     * entries and adds; the other strategies keep trading and the account's own limit still covers everything.
+     */
+    public record StrategyLimits(java.util.Map<String, Integer> maxLots, java.util.Map<String, Double> dailyLoss) {
+
+        public static final StrategyLimits NONE = new StrategyLimits(java.util.Map.of(), java.util.Map.of());
+
+        public StrategyLimits {
+            maxLots = java.util.Map.copyOf(maxLots);
+            dailyLoss = java.util.Map.copyOf(dailyLoss);
+            maxLots.forEach((k, v) -> {
+                if (v == null || v < 1) {
+                    throw new IllegalArgumentException("live.max_lots." + k + " must be 1 or more, not " + v);
+                }
+            });
+            dailyLoss.forEach((k, v) -> {
+                if (v == null || !(v > 0) || !Double.isFinite(v)) {
+                    throw new IllegalArgumentException("capital.strategy_daily_loss." + k + " must be rupees above 0, not "
+                            + v);
+                }
+            });
+        }
+
+        /** The strategy's lot ceiling for DRY_RUN and LIVE entries, or null when none. */
+        public Integer maxLotsFor(String strategyId) {
+            return maxLots.get(strategyId);
+        }
+
+        /** The strategy's own day loss limit in rupees, NaN when none. */
+        public double dailyLossFor(String strategyId) {
+            Double v = dailyLoss.get(strategyId);
+            return v == null ? Double.NaN : v;
+        }
+    }
 
     /**
      * From v19 (23 Nov 2026), {@code simulation.entry_fill: captured_book}: how a simulated (PAPER, or DRY_RUN without a
@@ -53,6 +103,10 @@ public record FollowerRisk(String version, CapitalLimits limits, int maxOpenPosi
         }
         if (fillLiveAllocation && live == null) {
             throw new IllegalArgumentException("live.fill_allocation needs a live section");
+        }
+        strategyLimits = strategyLimits == null ? StrategyLimits.NONE : strategyLimits;
+        if (!strategyLimits.maxLots().isEmpty() && live == null) {
+            throw new IllegalArgumentException("live.max_lots needs a live section");
         }
         // v14: a share of the daily loss limit; off (NaN) or positive only
         if (!Double.isNaN(maxStopRiskPct) && !(maxStopRiskPct > 0 && Double.isFinite(maxStopRiskPct))) {
@@ -124,7 +178,23 @@ public record FollowerRisk(String version, CapitalLimits limits, int maxOpenPosi
                 c.has("capital.max_stop_risk_pct_of_daily_loss") ? c.getDouble("capital.max_stop_risk_pct_of_daily_loss")
                         : Double.NaN,
                 c.has("capital.stop_risk_counts_realised") && c.getBoolean("capital.stop_risk_counts_realised"),
-                c.has("live.fill_allocation") && c.getBoolean("live.fill_allocation"), paperFill(c));
+                c.has("live.fill_allocation") && c.getBoolean("live.fill_allocation"), paperFill(c), strategyLimits(c));
+    }
+
+    /** v22: {@code live.max_lots} and {@code capital.strategy_daily_loss}, by strategy id. */
+    private static StrategyLimits strategyLimits(ThresholdConfig c) {
+        java.util.Map<String, Integer> lots = new java.util.HashMap<>();
+        if (c.has("live.max_lots")) {
+            c.getNumberMap("live.max_lots").forEach((k, v) -> {
+                if (v != Math.floor(v)) {
+                    throw new IllegalArgumentException("live.max_lots." + k + " must be whole lots, not " + v);
+                }
+                lots.put(k, v.intValue());
+            });
+        }
+        java.util.Map<String, Double> loss = c.has("capital.strategy_daily_loss")
+                ? c.getNumberMap("capital.strategy_daily_loss") : java.util.Map.of();
+        return new StrategyLimits(lots, loss);
     }
 
     private static PaperFill paperFill(ThresholdConfig c) {

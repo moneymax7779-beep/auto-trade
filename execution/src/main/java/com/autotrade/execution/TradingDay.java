@@ -289,7 +289,7 @@ public final class TradingDay {
     public int closeIdleIntents(long brokerAccountId) {
         return jdbc.update("update exec.trade_intent set state = 'SKIPPED', reject_code = 'NOT_HELD', reject_reason = "
                 + "'the account holds nothing (today''s entries go to another account)', updated_at = now() where broker_account_id = ? "
-                + "and state = 'CREATED' and action in ('EXIT', 'ADD')", brokerAccountId);
+                + "and state = 'CREATED' and action in ('EXIT', 'ADD', 'RESTOP')", brokerAccountId);
     }
 
     /** Accounts of the workspace that hold a LIVE position or have an order working at a broker now. */

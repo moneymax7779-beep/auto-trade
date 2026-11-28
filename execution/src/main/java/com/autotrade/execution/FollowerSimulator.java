@@ -69,7 +69,8 @@ public final class FollowerSimulator {
                            double budget, double referenceCapital, int lots, String legGroup, Instant at, String reason,
                            double sizeMultiplier, double strategyLots, double intendedLots, double liquidityLots,
                            double rvol, double callAsk, double putAsk, double bookQuantity, double stopPct,
-                           int fixedLots, Map<String, Double> setBudgets) {
+                           int fixedLots, Map<String, Double> setBudgets, boolean lineLive, double indexStop,
+                           double chartLineId) {
     }
 
     /** A broker exit is sent this many times at most, this far apart (code review 3 Nov 2026). */
@@ -133,7 +134,11 @@ public final class FollowerSimulator {
         this.kills = new KillSwitches(dataSource);
         this.tradingDay = new TradingDay(dataSource);
         this.liveStrategies = new LiveStrategies(dataSource);
+        this.spotStops = SpotTargets.stops(dataSource);
     }
+
+    /** V60: chart lines' index stops on this side (written when a chart-line entry fills, moved by RESTOP). */
+    private final SpotTargets spotStops;
 
     private String workerId;                     // set by an execution worker: claim intents before running them
     private Long leaseEpoch;                     // the worker's lease epoch, recorded on every order (fencing)
@@ -290,7 +295,7 @@ public final class FollowerSimulator {
             if (sessionLost) {
                 // entries refused; exits wait for the next login. Review 8 Nov 2026: so does an entry with orders already at
                 // the broker (it is resumed by tag after the login; refused, its fill would have no position or stop)
-                if (!p.action().equals("EXIT") && !(venue.broker() && hasOrders(p.intentId(), "ENTRY"))) {
+                if (!holdsOnly(p) && !(venue.broker() && hasOrders(p.intentId(), "ENTRY"))) {
                     outcomes.add(refuseToTwin(account, p, brokerCode(lostBy), lostBy != null && lostBy.isNoMarketData()
                             ? lostBy.getMessage() : "the broker session is not valid: log in again"));
                 } else {
@@ -298,7 +303,7 @@ public final class FollowerSimulator {
                 }
             } else {
                 java.util.concurrent.locks.ReentrantLock tenantLock = risk.combined() != null && venue.broker()
-                        && !p.action().equals("EXIT") ? TENANT_ENTRY_LOCKS.computeIfAbsent(account.tenantId(),
+                        && !holdsOnly(p) ? TENANT_ENTRY_LOCKS.computeIfAbsent(account.tenantId(),
                         t -> new java.util.concurrent.locks.ReentrantLock()) : null;
                 if (tenantLock != null) {
                     tenantLock.lock();
@@ -315,7 +320,9 @@ public final class FollowerSimulator {
                         outcomes.add(switch (p.action()) {
                             case "ENTER" -> enter(day, p);
                             case "ADD" -> add(day, p);
-                            default -> exit(day, p);
+                            case "RESTOP" -> restop(day, p);
+                            case "EXIT" -> exit(day, p);
+                            default -> reject(p, "UNKNOWN_ACTION", "no such action: " + p.action());
                         });
                     }
                 } catch (BrokerException e) {
@@ -327,7 +334,7 @@ public final class FollowerSimulator {
                     loseSession(account, e);
                     // an exit, or an entry with an order already at the broker, waits for the next login (it resumes
                     // by tag); an entry that sent nothing is refused (and an ENTER made again for the paper twin)
-                    outcomes.add(p.action().equals("EXIT") || hasOrders(p.intentId()) ? "PENDING_BROKER_SESSION"
+                    outcomes.add(holdsOnly(p) || hasOrders(p.intentId()) ? "PENDING_BROKER_SESSION"
                             : refuseToTwin(account, p, brokerCode(e), e.getMessage()));
                 } finally {
                     if (tenantLock != null) {
@@ -585,6 +592,13 @@ public final class FollowerSimulator {
         if (lots < 1) {
             return resumable ? resumeEntry(day, p) : reject(p, "SIZE", "under one lot after the size step");
         }
+        Integer strategyCap = strategyLotCap(p);                                       // v22 (D3): e.g. chart-line 1 lot
+        if (strategyCap != null && lots > strategyCap) {
+            log.info("account {} ({}): {} {} sized {} -> {} lots by {}'s live.max_lots", day.account.id(),
+                    day.account.displayName(), p.strategyId(), p.symbol(), lots, strategyCap, risk.version());
+            scale = Double.isNaN(scale) ? scale : scale * strategyCap / lots;
+            lots = strategyCap;
+        }
         long fit = stopRiskFit(day, p, price);                                         // v14: the stop-risk cap
         if (fit < lots) {
             if (fit < 1) {
@@ -611,6 +625,24 @@ public final class FollowerSimulator {
     }
 
     /**
+     * V60: a chart-line position gets the line's index stop on this side (the decision's index_stop), so it is sold at the
+     * line even when the signal source stops without publishing an exit. A failure is logged: the broker stop protects
+     * the position meanwhile, and it never undoes the entry.
+     */
+    private void lineStop(Day day, Pending p, long positionId, String positionSide) {
+        if (!ChartLineStore.STRATEGY.equals(p.strategyId()) || !(p.indexStop() > 0)) {
+            return;
+        }
+        try {
+            spotStops.setStop(day.account.id(), positionId, p.underlying(), positionSide, p.indexStop(),
+                    Double.isNaN(p.chartLineId()) ? null : (long) p.chartLineId(), "chart-line");
+        } catch (RuntimeException e) {
+            log.warn("account {} ({}): the chart line's index stop of position {} not written: {}", day.account.id(),
+                    day.account.displayName(), positionId, e.toString());
+        }
+    }
+
+    /**
      * A trader's manual buy (9 Nov 2026, {@link ManualOrders}): exactly the decision's {@code fixed_lots}, no budget
      * scaling, size step, liquidity share or replay ceiling; every check of {@link #check} still applies (kill switches,
      * the LIVE strategy list and entry times, daily loss, positions, lots per underlying, capital, broker funds) and the
@@ -624,6 +656,10 @@ public final class FollowerSimulator {
             return resumable ? resumeEntry(day, p) : reject(p, "SIZE", "no price to buy at");
         }
         long lots = p.fixedLots();
+        Integer strategyCap = strategyLotCap(p);                                       // v22 (D3)
+        if (strategyCap != null) {
+            lots = Math.min(lots, strategyCap);
+        }
         if (stopRiskFit(day, p, price) < lots) {                                       // v14: the stop-risk cap
             return reject(p, "STOP_RISK", stopRiskReason(day, p, price));
         }
@@ -687,6 +723,15 @@ public final class FollowerSimulator {
         }
         long lots = Math.max(1, (long) Math.floor(p.strategyLots() * scale));
         long held = ((Number) position.get("quantity_open")).longValue();
+        Integer strategyCap = strategyLotCap(p);                           // v22: the cap is on what is held, adds too
+        if (strategyCap != null) {
+            long heldLots = held / p.lotSize();
+            if (heldLots >= strategyCap) {
+                return skip(p, "STRATEGY_MAX_LOTS", p.strategyId() + " holds " + heldLots + " lot(s), its ceiling is "
+                        + strategyCap + " (" + risk.version() + ")");
+            }
+            lots = Math.min(lots, strategyCap - heldLots);
+        }
         if (risk.combined() != null && risk.combined().shareLiquidity() && venue.broker() && p.liquidityLots() > 0) {
             lots = Math.min(lots, (long) Math.floor(p.liquidityLots() * liquidityShare(day, p)));   // v4: the add's book share
             if (lots < 1) {
@@ -797,6 +842,21 @@ public final class FollowerSimulator {
         if (liveStrategies.off().contains(p.strategyId())) {
             // V35 (user 11 Nov 2026): the owner turned the strategy OFF; a signal published before the switch opens nothing
             return reject(p, "STRATEGY_OFF", p.strategyId() + " is turned OFF by the owner (no new entry or add)");
+        }
+        // chart-line (plan 2026-11-28, D2): a PAPER line reaches PAPER books only; FanOut makes no other intent for it, and
+        // this refuses one that got through anyway. A LIVE line goes on to the LIVE strategy list below like any strategy.
+        if (ChartLineStore.STRATEGY.equals(p.strategyId()) && !p.lineLive()
+                && (day.account.tradeMode() != TradeMode.PAPER || !TradeMode.PAPER.name().equals(p.mode()))) {
+            return reject(p, "LINE_PAPER_ONLY", "a PAPER chart line trades PAPER books only");
+        }
+        // v22 (D5): the strategy's own day loss on this account stops its new entries and adds; the others keep trading
+        double strategyLimit = risk.strategyLimits().dailyLossFor(p.strategyId());
+        if (Double.isFinite(strategyLimit)) {
+            double lost = -strategyNetToday(day, p.strategyId());
+            if (lost >= strategyLimit) {
+                return reject(p, "STRATEGY_DAILY_LOSS", String.format("%s lost %.0f today on this account, at or past its "
+                        + "own limit of %.0f (%s)", p.strategyId(), lost, strategyLimit, risk.version()));
+            }
         }
         // a desk trade (23 Nov 2026, PAPER only) goes to the paper book the owner chose, whatever the workspace's day is
         String switched = DeskOrders.STRATEGY.equals(p.strategyId()) && !TradeMode.LIVE.name().equals(p.mode()) ? null
@@ -1222,13 +1282,15 @@ public final class FollowerSimulator {
 
     /** The new position (its stop_pct: the signal's, else none); returns its id. */
     private long insertPosition(Day day, Pending p, String side, FollowerVenue.Fill fill, double scale) {
-        return jdbc.queryForObject("insert into exec.position (tenant_id, broker_account_id, entry_trade_intent_id, "
+        long id = jdbc.queryForObject("insert into exec.position (tenant_id, broker_account_id, entry_trade_intent_id, "
                         + "strategy_id, underlying, option_side, instrument_token, instrument_key, symbol, quantity_open, "
                         + "average_entry, opened_at, charges, status, sizing_scale, stop_pct) values (?, ?, ?, ?, ?, ?, ?, ?, ?, "
                         + "?, ?, ?, ?, 'OPEN', ?, ?) returning id", Long.class, day.account.tenantId(), day.account.id(),
                 p.intentId(), p.strategyId(), p.underlying(), side, p.token(), p.instrumentKey(), p.symbol(), fill.quantity(),
                 fill.price(), Timestamp.from(fill.at()), buyCharges(day, p, fill), Double.isNaN(scale) ? null : scale,
                 Double.isNaN(p.stopPct()) ? null : p.stopPct());
+        lineStop(day, p, id, side);                // V60: every chart-line position gets its line's index stop (review)
+        return id;
     }
 
     private void addToPosition(Day day, Pending p, long positionId, long held, double average, FollowerVenue.Fill fill) {
@@ -1839,6 +1901,93 @@ public final class FollowerSimulator {
         return outcome;
     }
 
+    /** An intent about a position already held (EXIT, RESTOP): it waits for a login, never refused to a paper twin. */
+    private static boolean holdsOnly(Pending p) {
+        return p.action().equals("EXIT") || p.action().equals("RESTOP");
+    }
+
+    /**
+     * RESTOP (V59, chart-line plan 2026-11-28 section 5): the signal moved a held position's stop; the position's
+     * stop_pct becomes the decision's (of this account's own entry price) and its resting broker stop follows it
+     * ({@link FollowerVenue#protect}: the broker's modify where it can, else cancel and place again). Holding nothing:
+     * skipped. A position the decision's stop would already have sold is left to its stop and the exits.
+     */
+    private String restop(Day day, Pending p) {
+        Map<String, Object> pos = openPosition(day.account.id(), p.strategyId(), p.underlying(), null);
+        if (pos == null) {
+            return skip(p, "NOT_HELD", "no open " + p.strategyId() + " position on " + p.underlying());
+        }
+        if (!(p.stopPct() > 0 && p.stopPct() < 100)) {
+            return reject(p, "BAD_STOP", "RESTOP needs a stop_pct between 0 and 100, not " + p.stopPct());
+        }
+        long token = ((Number) pos.get("instrument_token")).longValue();
+        if (token != p.token()) {
+            // review 28 Nov 2026: never re-price another contract's stop (a position left from an earlier line)
+            return skip(p, "CONTRACT_MISMATCH", "the open " + p.strategyId() + " position is " + pos.get("symbol")
+                    + ", the RESTOP is for " + p.symbol());
+        }
+        long positionId = ((Number) pos.get("id")).longValue();
+        lineStop(day, p, positionId, (String) pos.get("option_side"));                // V60: the index stop moves first
+        double average = ((Number) pos.get("average_entry")).doubleValue();
+        double trigger = average * (1 - p.stopPct() / 100);
+        double bid;
+        try {
+            bid = mark(day.account, pos);
+        } catch (RuntimeException e) {
+            bid = Double.NaN;
+        }
+        if (bid > 0 && trigger >= bid) {
+            // review 28 Nov 2026: a stop at or above the bid is refused by the broker (or sells at once); the old stop is
+            // kept, and the line's own exits (the signal's EXIT, the index stop) sell the position
+            return skip(p, "STOP_ABOVE_BID", String.format(java.util.Locale.ROOT, "the moved stop %.2f is at or above "
+                    + "the bid %.2f: the old stop is kept", trigger, bid));
+        }
+        Object oldPct = pos.get("stop_pct");
+        jdbc.update("update exec.position set stop_pct = ? where id = ?", p.stopPct(), positionId);
+        String outcome = restopProtect(day, p, positionId, oldPct);
+        log.info("account {} ({}): {} {} stop moved to {} % below entry (RESTOP): {}", day.account.id(),
+                day.account.displayName(), p.strategyId(), p.symbol(), p.stopPct(), outcome);
+        if (outcome != null) {
+            return reject(p, "RESTOP_FAILED", outcome);
+        }
+        long open = jdbc.queryForObject("select quantity_open from exec.position where id = ?", Long.class, positionId);
+        return open > 0 ? done(p, open) : skip(p, "SOLD", "the position was sold while its stop moved");
+    }
+
+    /**
+     * Moves the broker stop for a RESTOP. Unlike an entry's protection, a refusal never sells the position nor stops the
+     * account (review 28 Nov 2026): the position had a working stop, so the old stop_pct is put back and the stop placed
+     * again at it. Only when even that fails is it an unprotected position, handled as any (protectRest). Returns null
+     * when the moved stop rests, else why not.
+     */
+    private String restopProtect(Day day, Pending p, long positionId, Object oldPct) {
+        FollowerVenue.Protection r;
+        try {
+            r = venue.protect(day.account, positionId, leaseEpoch);
+        } catch (BrokerException e) {
+            if (e.kind() == BrokerException.Kind.SESSION) {
+                throw e;
+            }
+            r = FollowerVenue.Protection.later(e.getMessage());
+        }
+        if (r.soldQuantity() > 0) {
+            book(day, positionId, r.sold(), r.at(), "BROKER_STOP");
+            return null;
+        }
+        if (r.isLater()) {
+            unarmed(day, positionId, p.symbol(), r);                // re-armed next turn, as any unconfirmed stop
+            return null;
+        }
+        if (r.failure() == null) {
+            armed(positionId);
+            return null;
+        }
+        jdbc.update("update exec.position set stop_pct = ? where id = ?", oldPct, positionId);
+        RestStop back = protectRest(day, positionId, p.symbol());
+        return "the broker refused the moved stop (" + r.failure() + "); the old stop is "
+                + (back == RestStop.ARMED ? "back" : "being restored: " + back);
+    }
+
     private String done(Pending p, long quantity) {
         jdbc.update("update exec.trade_intent set state = 'EXECUTED', quantity = ?, attempts = attempts + 1, "
                 + "reject_code = null, updated_at = now() where id = ?", quantity, p.intentId());   // a retried exit's code goes
@@ -1878,7 +2027,8 @@ public final class FollowerSimulator {
     /** The open position of a strategy on an underlying; {@code side} narrows to one straddle leg. */
     private Map<String, Object> openPosition(long accountId, String strategyId, String underlying, String side) {
         List<Map<String, Object>> rows = jdbc.queryForList("select id, entry_trade_intent_id, quantity_open, average_entry, "
-                + "sizing_scale, instrument_token, instrument_key from exec.position where broker_account_id = ? and strategy_id = ? "
+                + "sizing_scale, instrument_token, instrument_key, option_side, stop_pct, symbol from exec.position "
+                + "where broker_account_id = ? and strategy_id = ? "
                 + "and underlying = ? "
                 + "and status = 'OPEN' and (?::text is null or option_side = ?) order by id limit 1", accountId, strategyId,
                 underlying, side, side);
@@ -1914,6 +2064,37 @@ public final class FollowerSimulator {
     }
 
     /** Realised net (gross minus charges) of the account's positions closed on days [from, until). */
+    /** v22 (D3): the strategy's lot ceiling for a DRY_RUN or LIVE entry, null for PAPER or when the file has none. */
+    private Integer strategyLotCap(Pending p) {
+        return TradeMode.PAPER.name().equals(p.mode()) ? null : risk.strategyLimits().maxLotsFor(p.strategyId());
+    }
+
+    /**
+     * v22 (D5): the strategy's net today on this account: its closed positions' realised net plus its open positions at
+     * the bid now (as the daily loss stop marks them; a position with no bid is counted at its entry).
+     */
+    private double strategyNetToday(Day day, String strategyId) {
+        Double closed = jdbc.queryForObject("select coalesce(sum(realised_gross - charges), 0) from exec.position "
+                + "where broker_account_id = ? and strategy_id = ? and status = 'CLOSED' "
+                + "and (closed_at at time zone 'Asia/Kolkata')::date = ?", Double.class, day.account.id(), strategyId,
+                Date.valueOf(day.date));
+        double open = 0;
+        for (Map<String, Object> pos : jdbc.queryForList("select id, instrument_token, instrument_key, symbol, "
+                + "quantity_open, average_entry, charges from exec.position where broker_account_id = ? and strategy_id = ? "
+                + "and status = 'OPEN' and quantity_open > 0", day.account.id(), strategyId)) {
+            double bid;
+            try {
+                bid = mark(day.account, pos);
+            } catch (RuntimeException e) {
+                bid = Double.NaN;
+            }
+            double entry = ((Number) pos.get("average_entry")).doubleValue();
+            open += ((bid > 0 ? bid : entry) - entry) * ((Number) pos.get("quantity_open")).longValue()
+                    - ((Number) pos.get("charges")).doubleValue();
+        }
+        return (closed == null ? 0 : closed) + open;
+    }
+
     private double realisedNet(long accountId, LocalDate from, LocalDate until) {
         Double net = jdbc.queryForObject("select coalesce(sum(realised_gross - charges), 0) from exec.position "
                 + "where broker_account_id = ? and status = 'CLOSED' and (closed_at at time zone 'Asia/Kolkata')::date >= ? "
@@ -1929,7 +2110,8 @@ public final class FollowerSimulator {
             + "(d.context->>'liquidity_lots')::float8 as liquidity_lots, (d.context->>'rvol_tod')::float8 as rvol_tod, "
             + "(d.context->>'call_ask')::float8 as call_ask, (d.context->>'put_ask')::float8 as put_ask, "
             + "(d.context->>'stop_pct')::float8 as stop_pct, (d.context->>'fixed_lots')::float8::int as fixed_lots, "
-            + "d.context::text as context_json, "
+            + "d.context::text as context_json, coalesce((d.context->>'line_live')::float8, 0) = 1 as line_live, "
+            + "(d.context->>'index_stop')::float8 as index_stop, (d.context->>'chart_line_id')::float8 as chart_line_id, "
             // replay depth ceiling: what the signal account's own position got filled through the same book
             + "(select tp.quantity from trade.position tp where tp.session_id = d.signal_session_id "
             + "and tp.strategy_id = d.strategy_id and tp.underlying = d.underlying and tp.symbol = d.symbol "
@@ -1986,7 +2168,8 @@ public final class FollowerSimulator {
                 rs.getString("reason"), rs.getDouble("size_multiplier"), orNaN(rs, "strategy_lots"),
                 orNaN(rs, "intended_lots"), orNaN(rs, "liquidity_lots"), orNaN(rs, "rvol_tod"), orNaN(rs, "call_ask"),
                 orNaN(rs, "put_ask"), bookQuantity(rs), orNaN(rs, "stop_pct"), rs.getInt("fixed_lots"),
-                setBudgets(rs.getString("context_json")));
+                setBudgets(rs.getString("context_json")), rs.getBoolean("line_live"), orNaN(rs, "index_stop"),
+                orNaN(rs, "chart_line_id"));
     }
 
     /** v17: each strategy's premium budget on the signal's session ({@code budget:<strategy>} keys of the context). */

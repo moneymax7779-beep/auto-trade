@@ -83,6 +83,7 @@ class ExecutionService implements DisposableBean {
                      @org.springframework.beans.factory.annotation.Value("${autotrade.execution.live-brokers:"
                              + com.autotrade.execution.LiveBrokers.DEFAULT + "}") String liveBrokerNames) {
         this.dataSource = dataSource;
+        this.spotStops = com.autotrade.execution.SpotTargets.stops(dataSource);   // V60
         this.properties = properties;
         this.kiteSessions = kiteSessions;
         this.kotakSessions = kotakSessions;
@@ -583,6 +584,43 @@ class ExecutionService implements DisposableBean {
                 log.warn("spot exit watch: {}", e.getMessage());
             } finally {
                 spotWatching.set(false);
+            }
+        });
+    }
+
+    /** V60: the chart lines' index stops on the followers' side (one watcher, like the spot exits'). */
+    private final com.autotrade.execution.SpotTargets spotStops;
+    private final java.util.concurrent.atomic.AtomicBoolean stopWatching = new java.util.concurrent.atomic.AtomicBoolean();
+
+    /**
+     * Every second: the chart lines' index stops on the followers' side (V60, {@link
+     * com.autotrade.execution.SpotTargets#stops}): sell a follower's chart-line position whose index reached its line's
+     * stop (exit reason SPOT_STOP), even when the signal source stopped without publishing an exit. As {@link #spotWatch}:
+     * its own thread, never two at once, accounts another worker holds left to that worker.
+     */
+    @Scheduled(fixedDelayString = "${autotrade.execution.target-watch-ms:1000}", initialDelay = 15000)
+    void spotStopWatch() {
+        ExecutionLoop current = loop;
+        if (current == null || !stopWatching.compareAndSet(false, true)) {
+            return;
+        }
+        Thread.ofVirtual().name("exec-spot-stop-watch").start(() -> {
+            try {
+                spotStops.watch(new com.autotrade.execution.PositionTargets.Exiter() {
+                    @Override
+                    public List<String> exit(long account, long position, java.util.Map<String, ?> audit) throws Exception {
+                        return current.exitAtSpotStop(account, position, day(), audit);
+                    }
+
+                    @Override
+                    public boolean mine(long account) {
+                        return !current.leasedElsewhere(account);
+                    }
+                }).forEach(line -> log.info("chart-line stop: {}", line));
+            } catch (RuntimeException e) {
+                log.warn("chart-line stop watch: {}", e.getMessage());
+            } finally {
+                stopWatching.set(false);
             }
         });
     }

@@ -32,8 +32,12 @@ import com.autotrade.oms.ManagedPosition;
  */
 final class ReplayChartOrders {
 
-    /** The strategy id of every chart trade in a replay (one position per index at a time, as the OMS allows). */
-    static final String STRATEGY = "chart";
+    /**
+     * The strategy id of every chart trade in a replay (one position per index at a time, as the OMS allows): the live
+     * set's {@code chart-line} (plan docs/plans/2026-11-28-chart-line-live-plan.md, phase L0, 28 Nov 2026), so a replayed
+     * line trade and a live one share an id. Replay sessions stored before 28 Nov keep their trades under {@code chart}.
+     */
+    static final String STRATEGY = com.autotrade.strategy.egb.ChartLine.ID;
 
     static final Set<String> WORKING = Set.of("ARMED", "TRIGGERED", "OPEN", "EXITING");
 
