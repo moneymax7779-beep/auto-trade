@@ -161,6 +161,17 @@ export function ReplayControls({ s }: { s: Status }) {
 }
 
 /** Every trade of the session, one row each, the entry context and both snapshots flattened: for a spreadsheet or a study. */
+/**
+ * " · +12.4% of premium": the net (after costs) over the premium paid, as the trades table shows it; empty while open or
+ * unknown.
+ */
+function premiumPct(t: TradeContext): string {
+  const paid = t.quantity != null && t.average_cost != null ? t.quantity * t.average_cost : null;
+  if (t.net == null || paid == null || paid <= 0) return "";
+  const pct = (100 * t.net) / paid;
+  return ` · ${pct > 0 ? "+" : pct < 0 ? "−" : ""}${Math.abs(pct).toFixed(1)}% of premium`;
+}
+
 export function downloadTradesCsv(rows: TradeContext[], name: string) {
   const flat = rows.map((r) => ({
     strategy: r.strategy_id, underlying: r.underlying, side: r.option_side, symbol: r.symbol, opened: r.opened_at,
@@ -180,7 +191,12 @@ export function downloadTradesCsv(rows: TradeContext[], name: string) {
 }
 
 /** The trade picked on the chart: what the strategy saw at entry, and every feature at entry and exit with the change. */
-export function TradeDetail({ trade, all, onClose, sessionId }: { trade: TradeContext; all: TradeContext[]; onClose: () => void; sessionId: number }) {
+/**
+ * percent (a member's view with the owner's switch on, 28 Nov 2026): the result as % of the premium paid instead of the
+ * model account's rupees, and no CSV of the model account's trades.
+ */
+export function TradeDetail({ trade, all, onClose, sessionId, percent = false }: { trade: TradeContext; all: TradeContext[];
+  onClose: () => void; sessionId: number; percent?: boolean }) {
   const [filter, setFilter] = useState("");
   const ctx = flatten(trade.entry_context);
   const entry = flatten(trade.entry_features), exit = flatten(trade.exit_features);
@@ -190,10 +206,10 @@ export function TradeDetail({ trade, all, onClose, sessionId }: { trade: TradeCo
   return (
     <Panel title={<>{trade.strategy_id ? strategyShort(trade.strategy_id) : ""} {trade.underlying} {trade.option_side} · {trade.symbol ?? "open"}
       <span className="ml-2 text-xs font-normal text-muted">{trade.opened_at.slice(11)} → {trade.closed_at?.slice(11) ?? "open"}
-        {trade.exit_reason ? ` · ${trade.exit_reason}` : ""}{trade.net != null ? ` · net ₹${nf(trade.net)}` : ""}</span></>}
+        {trade.exit_reason ? ` · ${trade.exit_reason}` : ""}{percent ? premiumPct(trade) : trade.net != null ? ` · net ₹${nf(trade.net)}` : ""}</span></>}
       right={<span className="flex gap-2 text-xs">
-        <button type="button" className="text-accent underline" onClick={() => downloadTradesCsv(all, `session-${sessionId}-trades.csv`)}>
-          all trades as CSV</button>
+        {!percent && <button type="button" className="text-accent underline" onClick={() => downloadTradesCsv(all, `session-${sessionId}-trades.csv`)}>
+          all trades as CSV</button>}
         <button type="button" className="text-muted hover:text-text" onClick={onClose}>close ✕</button></span>}>
       <div className="flex flex-col gap-4 lg:flex-row">
         <div className="shrink-0 lg:w-80">

@@ -160,7 +160,7 @@ function cutStructure(s: SessionStructure | undefined, until: string): SessionSt
     trades: s.trades.filter((tr) => known(tr.at)).map((tr) => (tr.exit && !known(tr.exit) ? { ...tr, exit: null } : tr)) };
 }
 
-export function SurgePanel({ live, date, underlying, nav, trades = NO_TRADES, until, sessionId, plain = false, drawing, desk }: { live?: boolean; date?: string; underlying?: string; nav?: DayNav;
+export function SurgePanel({ live, date, underlying, nav, trades = NO_TRADES, until, sessionId, plain = false, percent = plain, drawing, desk }: { live?: boolean; date?: string; underlying?: string; nav?: DayNav;
   /** chart orders' lines on this index's price pane (its live day only) */
   drawing?: ChartDrawing;
   /** the chart-order desk (draw buttons, ticket, orders), shown right above this index's chart so it sits by the lines */
@@ -175,7 +175,12 @@ export function SurgePanel({ live, date, underlying, nav, trades = NO_TRADES, un
    * A member's chart (user, 10 Nov 2026: everyone but the owner sees "the chart and trades, nothing more"): the index,
    * its futures volume and the trades; no surges, levels, lines, premium, structure, inspector or surge table.
    */
-  plain?: boolean }) {
+  plain?: boolean;
+  /**
+   * each trade's result as % of premium (a member's chart: the live set's rupees are its ₹5 L model account's, user
+   * 23 Nov 2026); a member's plain chart, and their full view with the owner's switch on (28 Nov 2026)
+   */
+  percent?: boolean }) {
   const q = useQuery({
     queryKey: ["surges", date ?? "latest"],
     queryFn: () => get<SurgeReport>(`/api/surges${date ? `?date=${date}` : ""}`),
@@ -194,7 +199,7 @@ export function SurgePanel({ live, date, underlying, nav, trades = NO_TRADES, un
     <div className="space-y-4">
       {r.underlyings.filter((u) => !underlying || u.underlying === underlying).map((u) => (
         <UnderlyingSurgesPanel key={u.underlying} date={r.date!} data={until ? cutDay(u, until) : u} live={live} until={until} sessionId={sessionId}
-          filters={filters} onFilters={update} nav={nav} plain={plain}
+          filters={filters} onFilters={update} nav={nav} plain={plain} percent={percent}
           trades={u.underlying === underlying ? trades : NO_TRADES} drawing={u.underlying === underlying ? drawing : undefined}
           desk={u.underlying === underlying ? desk : undefined} />
       ))}
@@ -202,9 +207,9 @@ export function SurgePanel({ live, date, underlying, nav, trades = NO_TRADES, un
   );
 }
 
-function UnderlyingSurgesPanel({ date, data: polled, live, until, sessionId, filters, onFilters, nav, trades, plain, drawing, desk }:
+function UnderlyingSurgesPanel({ date, data: polled, live, until, sessionId, filters, onFilters, nav, trades, plain, percent, drawing, desk }:
   { date: string; data: UnderlyingSurges; live?: boolean; until?: string; sessionId?: number; filters: Filters; onFilters: (f: Filters) => void;
-    nav?: DayNav; trades: ChartTrade[]; plain: boolean; drawing?: ChartDrawing; desk?: ReactNode }) {
+    nav?: DayNav; trades: ChartTrade[]; plain: boolean; percent: boolean; drawing?: ChartDrawing; desk?: ReactNode }) {
   // the pushed price (live and paced replays): the last minute moves as the index does, between the 30-second refreshes
   const pushed = useLiveBars(polled.underlying, date, !!live);
   const data = useMemo(() => (pushed.bars ? { ...polled, index: withLiveCloses(polled.index, pushed.bars, until) } : polled),
@@ -220,7 +225,7 @@ function UnderlyingSurgesPanel({ date, data: polled, live, until, sessionId, fil
   const shownDrawing = !drawing?.boxes?.length ? drawing
     : { ...drawing, boxes: showTrades ? drawing.boxes.filter((bx) => !hidden.has(`box:${bx.key}`)) : [] };
   const tradesToggle = <TradesToggle on={showTrades} onChange={setShowTrades} count={trades.length + (drawing?.boxes?.length ?? 0)}
-    trades={trades} boxes={drawing?.boxes ?? []} hidden={hidden} onToggle={toggleHidden} onShowAll={showAll} percent={plain} />;
+    trades={trades} boxes={drawing?.boxes ?? []} hidden={hidden} onToggle={toggleHidden} onShowAll={showAll} percent={percent} />;
   const contexts = useTradeContext(sessionId, !!live, picked != null);
   // a chart trade is the stored trade of the same strategy and side that opened in the same minute
   // the trade's row: same index, side and strategy, opened within a minute of the marker (an open trade's row carries the
@@ -290,13 +295,13 @@ function UnderlyingSurgesPanel({ date, data: polled, live, until, sessionId, fil
         <p className="mb-2 text-xs text-warn">SENSEX futures trade thinly (hundreds to a few thousand contracts a minute), so its surges rest on small volumes.</p>
       )}
       {desk}
-      <SurgeChart date={date} live={live} until={until} nav={nav} data={data} shown={shown} groups={groups} selected={selected}
+      <SurgeChart date={date} live={live} until={until} nav={nav} data={data} shown={shown} groups={groups} selected={selected} percent={percent}
         onSelect={setSelected} levels={levels.data} toggles={toggles} trades={shownTrades} onPickTrade={sessionId != null ? setPicked : undefined}
         structure={structure} structureToggles={structureToggles} drawing={shownDrawing} />
       {picked && sessionId != null && (
         <div className="mt-3">
           {pickedContext
-            ? <TradeDetail trade={pickedContext} all={contexts.data ?? []} sessionId={sessionId} onClose={() => setPicked(null)} />
+            ? <TradeDetail trade={pickedContext} all={contexts.data ?? []} sessionId={sessionId} percent={percent} onClose={() => setPicked(null)} />
             : <p className="text-xs text-muted">{contexts.isLoading ? "Loading the trade's data…" : contexts.error
               ? `The trade's data is not available here (${String(contexts.error)}).` : "No stored data for this trade yet."}</p>}
         </div>
@@ -547,7 +552,7 @@ function loadSize(): Size {
 }
 
 function SurgeChart({ date, live, until, nav, data, shown, groups, selected, onSelect, levels, toggles, trades, onPickTrade,
-  structure, structureToggles, plain = false, drawing }:
+  structure, structureToggles, plain = false, percent = plain, drawing }:
   { date: string; live?: boolean; until?: string; nav?: DayNav; data: UnderlyingSurges; shown: Surge[]; groups: Burst[]; selected: string | null;
     onSelect: (t: string | null) => void; levels?: LevelsData; toggles: LevelToggles; trades: ChartTrade[];
     /** a click on a trade's entry arrow or exit square (its data opens under the chart) */
@@ -556,6 +561,8 @@ function SurgeChart({ date, live, until, nav, data, shown, groups, selected, onS
     structure?: SessionStructure; structureToggles: StructureToggles;
     /** a member's chart: no premium pane */
     plain?: boolean;
+    /** each trade's result as % of premium, not the model account's rupees (a member's chart) */
+    percent?: boolean;
     /** chart orders' lines: drawn on the price pane, placed by a click and moved by dragging */
     drawing?: ChartDrawing }) {
   const svgRef = useRef<SVGSVGElement>(null);
@@ -1225,7 +1232,7 @@ function SurgeChart({ date, live, until, nav, data, shown, groups, selected, onS
                   {/* an exit near the right edge is labelled to its left (23 Nov 2026: "#4 +62.7%" was cut to "#4 +6") */}
                   <text x={x1 > X(b) - 80 ? x1 - 6 : x1 + 6} textAnchor={x1 > X(b) - 80 ? "end" : "start"}
                     y={y1p + (put ? 15 : -8)} fontSize="10" fill={col} className="num font-semibold" {...HALO}>
-                    #{tr.n} {tr.to ? "" : "open "}{tradeResult(tr, plain)}</text>
+                    #{tr.n} {tr.to ? "" : "open "}{tradeResult(tr, percent)}</text>
                 </g>
               );
             })}

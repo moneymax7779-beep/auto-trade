@@ -34,13 +34,17 @@ export function IndexPage() {
   // the days the own capture holds: a day can be shown (charts, OI tape, PCR) without a live session record of it
   const captured = useQuery({ queryKey: ["oi-tape-days"], queryFn: () => get<string[]>("/api/oi-tape/days") });
   // a session's trade data, minute inspector and replay controls are the operator's (the API refuses anyone else)
-  const me = useQuery({ queryKey: ["me"], queryFn: () => get<{ mode: string; operator: boolean }>("/api/me"), staleTime: 60_000 });
+  const me = useQuery({ queryKey: ["me"], queryFn: () => get<{ mode: string; operator: boolean; fullView?: boolean }>("/api/me"), staleTime: 60_000 });
   // off until /api/me answers (a viewer never sees operator controls, even for a moment or when the call fails)
   const inspect = !!me.data && (me.data.mode !== "oidc" || me.data.operator);
+  // what the owner reads: the owner, and a member while the owner's switch is on (user 28 Nov 2026); read-only for them
+  const read = inspect || me.data?.fullView === true;
+  const member = !!me.data && me.data.mode === "oidc" && !me.data.operator;
   if (me.isLoading) return <Loading what="sign-in" />;
   // everyone but the owner (operator role) sees the chart and the trades only (user, 10 Nov 2026: "Other than Owner, all
-  // other accounts, Follower Demo and whoever it is should only see the chart and trades, nothing more")
-  const plain = !inspect;
+  // other accounts, Follower Demo and whoever it is should only see the chart and trades, nothing more"), unless the owner
+  // lets the members see everything (28 Nov 2026)
+  const plain = !read;
   if (status.isLoading) return <Loading what="live status" />;
   if (status.error) return <ErrorNote error={status.error} />;
   const s = status.data!;
@@ -60,7 +64,7 @@ export function IndexPage() {
 
   return (
     <div className="space-y-4">
-      {!plain && <AlertBanner />}
+      {inspect && <AlertBanner />}
       <div className="flex flex-wrap items-center gap-2">
         {INDICES.map((u) => (
           <NavLink key={u} to={`/index/${u}${picked ? `?date=${picked}` : ""}`}
@@ -82,11 +86,11 @@ export function IndexPage() {
             <button type="button" className="ml-1 rounded border border-accent px-2 py-0.5 text-xs text-accent" onClick={() => go(null)}>live</button>
           )}
         </div>
-        {!plain && <Link to="/live" className="ml-auto text-xs text-accent hover:underline">← overview</Link>}
+        {inspect && <Link to="/live" className="ml-auto text-xs text-accent hover:underline">← overview</Link>}
       </div>
       {/* a member's own LIVE accounts (open and closed positions, Exit, booking a hand exit): on the Overview until
           10 Nov 2026, which is the owner's now; their real-money trades must stay in reach */}
-      {plain && <LiveBooks />}
+      {(plain || member) && <LiveBooks />}
       {CONTEXT_ONLY.has(underlying) && (
         <p className="text-xs text-muted">{plain ? `${underlying} is shown for context; no strategy trades it.`
           : `${underlying} is recorded for context (chart, futures volume, PCR, levels); no strategy trades it.`}</p>
@@ -96,16 +100,20 @@ export function IndexPage() {
         // keyed (review 16 Nov 2026): a draft drawn on NIFTY, or in one session (a replay, a restarted replay), never
         // carries over to SENSEX or another session
         : <LiveDay key={`${underlying}-${s.session}`} underlying={underlying} s={s}
-            nav={nav} inspect={inspect} />) : day
+            nav={nav} inspect={inspect} read={read} member={member} />) : day
         ? (plain ? <PlainPastDay key={day} underlying={underlying} day={day} nav={nav} sessionId={sessionOf(day)} />
-          : <PastDay key={day} underlying={underlying} day={day} nav={nav} inspect={inspect} sessionId={sessionOf(day)} />)
+          : <PastDay key={day} underlying={underlying} day={day} nav={nav} read={read} inspect={inspect} member={member} sessionId={sessionOf(day)} />)
         : <p className="text-sm text-muted">No live session recorded yet.</p>}
     </div>
   );
 }
 
-/** The running session on this index. */
-function LiveDay({ underlying, s, nav, inspect }: { underlying: string; s: Status; nav: DayNav; inspect: boolean }) {
+/**
+ * The running session on this index. inspect: the operator's controls (replay, chart orders); read: the session's trade
+ * data and minute inspector (the owner, and a member while the owner's switch is on).
+ */
+function LiveDay({ underlying, s, nav, inspect, read, member }: { underlying: string; s: Status; nav: DayNav; inspect: boolean;
+  read: boolean; member: boolean }) {
   const entries = Object.entries(s.strategy ?? {}).map(([key, view]) => ({ ...splitDecisionKey(key), view }))
     .filter((e) => e.underlying === underlying);
   const market = entries[0]?.view;
@@ -117,12 +125,14 @@ function LiveDay({ underlying, s, nav, inspect }: { underlying: string; s: Statu
   const until = replayClock(s);
   // chart orders (14 Nov 2026): lines drawn on this chart for a PAPER account, live days of NIFTY and SENSEX only;
   // in a paced replay (15 Nov 2026) on the replay's own paper account, at the replay's clock and prices
-  const tradable = !CONTEXT_ONLY.has(underlying);
+  // the operator's only: a member with the full view reads the page, never places orders through it
+  const tradable = !CONTEXT_ONLY.has(underlying) && inspect;
   const desk = useChartDesk(underlying, tradable, s.mode === "PAPER_REPLAY");
   return (
     <>
       {inspect && <ReplayControls s={s} />}
-      <p className="text-xs text-muted">session {s.session} · {s.date} · {underlying} P&L <Pnl value={Math.round(pnl)} /></p>
+      {/* the model account's rupees are the owner's; a member reads each trade as % of premium (23 Nov 2026) */}
+      <p className="text-xs text-muted">session {s.session} · {s.date}{member ? "" : <> · {underlying} P&L <Pnl value={Math.round(pnl)} /></>}</p>
       {market && (
         <MarketCard title={underlying} spot={market.spot} time={market.time} state={market.state}
           volatility={market.volatility} cas={market.cas} />
@@ -130,7 +140,7 @@ function LiveDay({ underlying, s, nav, inspect }: { underlying: string; s: Statu
       {/* on a phone the chart comes before the day's context cards (mobile phase 3) */}
       <div className="flex flex-col gap-4">
       <div className="order-2 md:order-1">{s.date && <DayContextCard date={s.date} underlying={underlying} live until={until} />}</div>
-      <div className="order-1 md:order-2"><SurgePanel live date={s.date} underlying={underlying} nav={nav} until={until} sessionId={inspect ? s.session : undefined}
+      <div className="order-1 md:order-2"><SurgePanel live date={s.date} underlying={underlying} nav={nav} until={until} sessionId={read ? s.session : undefined} percent={member}
         drawing={tradable ? desk.drawing : undefined} desk={tradable ? <ChartOrdersPanel desk={desk} embedded /> : undefined}
         trades={chartTrades([...open, ...closed].filter((p) => p.opened).map((p) => liveAsStored(p, s.date!)), underlying, null, strategyShort, noSpot)} /></div>
       </div>
@@ -156,7 +166,8 @@ function LiveDay({ underlying, s, nav, inspect }: { underlying: string; s: Statu
 }
 
 /** An earlier live day on this index, from the database: how it closed, the chart, every strategy's end state, the trades. */
-function PastDay({ underlying, day, sessionId, nav, inspect }: { underlying: string; day: string; sessionId?: number; nav: DayNav; inspect: boolean }) {
+function PastDay({ underlying, day, sessionId, nav, read, inspect, member }: { underlying: string; day: string; sessionId?: number;
+  nav: DayNav; read: boolean; inspect: boolean; member: boolean }) {
   const last = useQuery({
     queryKey: ["last-decisions", sessionId], enabled: sessionId != null,
     queryFn: () => get<LastDecisionRow[]>(`/api/sessions/${sessionId}/last-decisions`),
@@ -173,11 +184,12 @@ function PastDay({ underlying, day, sessionId, nav, inspect }: { underlying: str
       {r && (
         <MarketCard spot={r.spot} time={r.t} state={r.state}
           title={<>{underlying} <span className="ml-1 text-xs font-normal text-muted">{day} at close ·{" "}
-            <Link to={`/sessions/${sessionId}`} className="hover:underline">session #{sessionId}</Link></span></>} />
+            {inspect ? <Link to={`/sessions/${sessionId}`} className="hover:underline">session #{sessionId}</Link>
+              : <>session #{sessionId}</>}</span></>} />
       )}
       <div className="flex flex-col gap-4">
       <div className="order-2 md:order-1"><DayContextCard date={day} underlying={underlying} /></div>
-      <div className="order-1 md:order-2"><SurgePanel date={day} underlying={underlying} nav={nav} sessionId={inspect ? sessionId : undefined} trades={chartTrades(trades, underlying, null, strategyShort, noSpot)} /></div>
+      <div className="order-1 md:order-2"><SurgePanel date={day} underlying={underlying} nav={nav} sessionId={read ? sessionId : undefined} percent={member} trades={chartTrades(trades, underlying, null, strategyShort, noSpot)} /></div>
       </div>
       <PhoneFold label="OI tape and strikes"><OiTapePanel underlying={underlying} date={day}
         trades={trades.map((p): TapeTrade => ({ label: `${p.strategy_id ?? ""} ${p.option_side}`, opened: p.opened_at, closed: p.closed_at, net: p.net }))} /></PhoneFold>
@@ -189,7 +201,8 @@ function PastDay({ underlying, day, sessionId, nav, inspect }: { underlying: str
         </Panel>
       )}
       <Panel title={`Trades on ${underlying} · ${day}`}>
-        <TradesTable rows={trades} showStrategy empty={sessionId == null ? "No live session of this day is recorded on this server (its market data is)."
+        {member && <p className="mb-2 text-xs text-muted">{SIGNAL_NOTE}</p>}
+        <TradesTable rows={trades} showStrategy percentOnly={member} empty={sessionId == null ? "No live session of this day is recorded on this server (its market data is)."
           : positions.isLoading ? "Loading…" : "No trades on this index that day."} />
       </Panel>
     </>

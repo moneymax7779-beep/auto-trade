@@ -54,6 +54,28 @@ class MemberViewTest {
         assertThat(new TradingController(runner, NONE).status(null).getBody()).containsKeys("strategy", "schedule");
     }
 
+    /** 28 Nov 2026: with the owner's member switch on, a member reads the strategy states too; never the account. */
+    @Test
+    void withTheOwnersSwitchOnAMemberReadsTheStrategyStatesToo() {
+        SessionRunner runner = mock(SessionRunner.class);
+        TradingSession session = mock(TradingSession.class);
+        Map<String, Object> full = new LinkedHashMap<>();
+        for (String key : List.of("status", "session", "strategy", "capital", "killSwitches")) {
+            full.put(key, key);
+        }
+        when(runner.current()).thenReturn(session);
+        when(session.status()).thenReturn(full);
+        when(runner.schedule()).thenReturn(Map.of("mode", "auto"));
+        assertThat(new TradingController(runner, OIDC, MemberView.fixed(true)).status(MEMBER).getBody())
+                .as("the index pages' strategy states, nothing of the account").containsOnlyKeys("status", "session", "strategy");
+        assertThat(new TradingController(runner, OIDC, MemberView.fixed(true)).status(OPERATOR).getBody())
+                .containsKeys("strategy", "capital", "killSwitches", "schedule");
+        assertThat(new TradingController(runner, OIDC, MemberView.fixed(false)).status(MEMBER).getBody())
+                .doesNotContainKeys("strategy", "capital", "killSwitches", "schedule");
+        assertThat(MemberView.fixed(true).restricted(OIDC, MEMBER)).isFalse();
+        assertThat(MemberView.fixed(false).restricted(NONE, MEMBER)).as("no login: the single owner").isFalse();
+    }
+
     @Test
     void aMembersChartHasTheIndexAndVolumeWithoutSurges() {
         Map<String, Object> full = Map.of("underlying", "NIFTY", "index", List.of(List.of("09:15", 22300.0)),

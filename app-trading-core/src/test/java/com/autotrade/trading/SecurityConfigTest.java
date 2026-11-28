@@ -42,6 +42,16 @@ class SecurityConfigTest {
     @EnableConfigurationProperties(AuthProperties.class)
     @Import({SecurityConfig.class, MeController.class, Controls.class, ClientErrorController.class})
     static class App {
+        /** Session 7 is a live session the index pages show; 8 is not (a replay, a shadow). */
+        @org.springframework.context.annotation.Bean
+        MemberSessions memberSessions() {
+            return new MemberSessions((org.springframework.jdbc.core.JdbcTemplate) null) {
+                @Override
+                boolean shown(long id) {
+                    return id == 7;
+                }
+            };
+        }
     }
 
     /** Stand-ins for TradingController's system controls. */
@@ -64,12 +74,25 @@ class SecurityConfigTest {
         }
 
         @org.springframework.web.bind.annotation.GetMapping({"/api/sessions", "/api/configs", "/api/execution/accounts",
-                "/api/execution", "/actuator/info", "/api/surges", "/api/sessions/7/positions", "/api/sessions/7/decisions",
-                "/api/oi-tape/strikes", "/api/runs", "/api/equity", "/api/sessions/7/rejections", "/api/close-auction",
-                "/api/live/ticks", "/api/replay-control", "/api/sessions/7/trade-context", "/api/sessions/7/at", "/api/structure",
-                "/api/day-context", "/api/sessions/7/structure", "/api/oi-tape/days", "/api/activity", "/api/me/devices"})
+                "/api/execution", "/actuator/info", "/api/surges",
+                "/api/oi-tape/strikes", "/api/runs", "/api/equity", "/api/close-auction",
+                "/api/live/ticks", "/api/replay-control", "/api/structure",
+                "/api/day-context", "/api/oi-tape/days", "/api/activity", "/api/me/devices",
+                "/api/alerts", "/api/levels", "/api/oi-tape", "/api/oi-tape/max-pain", "/api/pcr", "/api/premium",
+                "/api/performance", "/api/snapshots", "/api/status"})
         String read() {
             return "ok";
+        }
+
+        /**
+         * One session's data, its id read as the real controllers read it (review 28 Nov 2026: a fixed "7" path here hid
+         * "+8" and "0x8" reaching session 8 through Spring's number conversion).
+         */
+        @org.springframework.web.bind.annotation.GetMapping({"/api/sessions/{id}/positions", "/api/sessions/{id}/decisions",
+                "/api/sessions/{id}/rejections", "/api/sessions/{id}/trade-context", "/api/sessions/{id}/at",
+                "/api/sessions/{id}/structure", "/api/sessions/{id}/last-decisions", "/api/sessions/{id}/premium"})
+        String session(@org.springframework.web.bind.annotation.PathVariable long id) {
+            return "session " + id;
         }
 
         @PostMapping("/api/presence")
@@ -217,7 +240,8 @@ class SecurityConfigTest {
             mvc(context).perform(get("/api/me").with(user("satya", "ROLE_OPERATOR"))).andExpect(status().isOk())
                     .andExpect(jsonPath("$.mode").value("oidc")).andExpect(jsonPath("$.user").value("satya"))
                     .andExpect(jsonPath("$.operator").value(true));
-            mvc(context).perform(get("/api/me").with(user("viewer"))).andExpect(jsonPath("$.operator").value(false));
+            mvc(context).perform(get("/api/me").with(user("viewer"))).andExpect(jsonPath("$.operator").value(false))
+                    .andExpect(jsonPath("$.fullView").value(false));
         }
 
         @Test
@@ -263,6 +287,101 @@ class SecurityConfigTest {
                 mvc.perform(post(path).with(user("satya", "ROLE_OPERATOR"))).andExpect(status().isOk());
             }
             mvc.perform(get("/accounts").with(user("member"))).andExpect(status().isNotFound());   // a page: signed in is enough
+        }
+    }
+
+    /** The owner's member switch turned on (28 Nov 2026), with its controller. */
+    @Configuration
+    @Import(MemberViewController.class)
+    static class FullViewOn {
+        @org.springframework.context.annotation.Bean
+        MemberView memberView() {
+            return MemberView.fixed(true);
+        }
+    }
+
+    /**
+     * User 28 Nov 2026: "create a flag or toggle for the owner to enable so that trader accounts can see what exactly
+     * owner/primary account can see". With it on a member reads every page the owner reads; every write and the user
+     * activity stay the operator's.
+     */
+    @Nested
+    @SpringJUnitWebConfig(classes = {App.class, FullViewOn.class})
+    @TestPropertySource(properties = {"autotrade.auth.mode=oidc", "autotrade.auth.public-base=http://localhost:8180/auth/",
+            "autotrade.auth.internal-base=http://keycloak:8180/auth", "autotrade.auth.client-secret=test-only"})
+    class ModeOidcMemberFullView {
+        /** User 28 Nov 2026: "users should only see the index pages with all their panels". */
+        @Test
+        void aMemberReadsTheIndexPagesPanels(WebApplicationContext context) throws Exception {
+            MockMvc mvc = mvc(context);
+            for (String path : List.of("/api/status", "/api/surges", "/api/sessions", "/api/sessions/7/positions",
+                    "/api/live/ticks", "/api/oi-tape/days", "/api/day-context", "/api/levels",
+                    "/api/close-auction", "/api/oi-tape", "/api/oi-tape/strikes", "/api/oi-tape/max-pain", "/api/pcr",
+                    "/api/premium", "/api/structure", "/api/sessions/7/last-decisions",
+                    "/api/sessions/7/trade-context", "/api/sessions/7/at", "/api/sessions/7/structure",
+                    "/api/sessions/7/premium")) {
+                mvc.perform(get(path).with(user("member"))).andExpect(status().isOk());
+            }
+            mvc.perform(get("/api/me").with(user("member"))).andExpect(jsonPath("$.operator").value(false))
+                    .andExpect(jsonPath("$.fullView").value(true));
+        }
+
+        @Test
+        void theOtherPagesTheActivityAndEveryWriteStayTheOwners(WebApplicationContext context) throws Exception {
+            MockMvc mvc = mvc(context);
+            // the Overview's, Sessions', Performance's, Research's and Config's own reads
+            for (String path : List.of("/api/configs", "/api/runs", "/api/equity", "/api/performance", "/api/snapshots",
+                    "/api/sessions/7/decisions", "/api/sessions/7/rejections", "/api/activity", "/api/me/devices",
+                    "/actuator/info", "/api/alerts", "/api/replay-control", "/api/member-view")) {
+                mvc.perform(get(path).with(user("member"))).andExpect(status().isForbidden());
+                mvc.perform(get(path).with(user("satya", "ROLE_OPERATOR"))).andExpect(status().isOk());
+            }
+            for (String path : List.of("/api/kill", "/api/kill/release", "/api/stop", "/api/exit-all", "/api/replay-control",
+                    "/api/replay", "/api/sessions/exit-everything", "/api/sessions/7/positions/exit",
+                    "/api/sessions/7/entries/release")) {
+                mvc.perform(post(path).with(user("member"))).andExpect(status().isForbidden());
+            }
+        }
+
+        @Test
+        void aSessionTheIndexPagesDoNotShowIsNotFound(WebApplicationContext context) throws Exception {
+            MockMvc mvc = mvc(context);
+            for (String path : List.of("/api/sessions/8/trade-context", "/api/sessions/8/positions")) {
+                mvc.perform(get(path).with(user("member"))).andExpect(status().isNotFound());
+                mvc.perform(get(path).with(user("satya", "ROLE_OPERATOR"))).andExpect(status().isOk());
+            }
+            mvc.perform(get("/api/sessions/7/trade-context").with(user("member")))
+                    .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.content().string("session 7"));
+        }
+
+        /** Review 28 Nov 2026: Spring reads "+8", "0x8", " 8" and "%38" as session 8; a member never gets past them. */
+        @Test
+        void aSessionIdWrittenAnotherWayIsNotFoundForAMember(WebApplicationContext context) throws Exception {
+            MockMvc mvc = mvc(context);
+            for (String id : List.of("+8", "0x8", "%38", "%2B8", "08x", "99999999999999999999", "+7")) {
+                for (String part : List.of("trade-context", "last-decisions", "positions", "structure", "premium")) {
+                    int code = mvc.perform(get(java.net.URI.create("/api/sessions/" + id + "/" + part)).with(user("member")))
+                            .andReturn().getResponse().getStatus();
+                    assertThat(code).as(id + "/" + part).isEqualTo(404);
+                }
+            }
+            mvc.perform(get(java.net.URI.create("/api/sessions/+8/trade-context")).with(user("satya", "ROLE_OPERATOR")))
+                    .andExpect(status().isOk());
+        }
+
+        @Test
+        void onlyTheOwnerReadsOrChangesTheSwitch(WebApplicationContext context) throws Exception {
+            MockMvc mvc = mvc(context);
+            mvc.perform(get("/api/member-view").with(user("member"))).andExpect(status().isForbidden());
+            mvc.perform(post("/api/member-view?fullView=false").with(user("member"))).andExpect(status().isForbidden());
+            mvc.perform(get("/api/member-view").with(user("satya", "ROLE_OPERATOR"))).andExpect(status().isOk())
+                    .andExpect(jsonPath("$.fullView").value(true));
+        }
+
+        @Test
+        void notSignedInStillReadsNothing(WebApplicationContext context) throws Exception {
+            mvc(context).perform(get("/api/levels")).andExpect(status().isUnauthorized());
+            mvc(context).perform(get("/api/surges")).andExpect(status().isUnauthorized());
         }
     }
 

@@ -109,9 +109,24 @@ class SecurityConfig {
     static final String[] MEMBER_CHART_GETS = {"/api/status", "/api/sessions", "/api/sessions/*/positions", "/api/surges",
             "/api/live/ticks", "/api/oi-tape/days"};
 
+    /**
+     * And, while the owner's member switch is on ({@link MemberView}), what the index pages' other panels read (user
+     * 28 Nov 2026: "users should only see the index pages with all their panels"): day context, levels,
+     * max pain, closing auction, OI tape and strike ladder, PCR, premium, ma-cross structure and, for a session the index
+     * page shows ({@link MemberSessions}), its strategies' end states, trade context and minute inspector. Nothing of the
+     * Overview, Sessions, Performance, Research, Replay or Config pages, no write, and not the operational alerts or the
+     * replay controls (review 28 Nov 2026: the alerts carry infrastructure state and every message sent).
+     */
+    static final String[] FULL_VIEW_GETS = {"/api/day-context", "/api/levels", "/api/close-auction", "/api/oi-tape",
+            "/api/oi-tape/strikes", "/api/oi-tape/max-pain", "/api/pcr", "/api/premium", "/api/structure",
+            "/api/sessions/*/last-decisions", "/api/sessions/*/trade-context", "/api/sessions/*/at",
+            "/api/sessions/*/structure", "/api/sessions/*/premium"};
+
     @Bean
     SecurityFilterChain securityChain(HttpSecurity http, AuthProperties auth,
-                                      org.springframework.beans.factory.ObjectProvider<ActivityWeb> activityWeb) throws Exception {
+                                      org.springframework.beans.factory.ObjectProvider<ActivityWeb> activityWeb,
+                                      org.springframework.beans.factory.ObjectProvider<MemberView> memberView,
+                                      org.springframework.beans.factory.ObjectProvider<MemberSessions> memberSessions) throws Exception {
         // user activity (23 Nov 2026); off where no recorder is configured (the web slice tests)
         ActivityWeb activity = activityWeb.getIfAvailable(() -> new ActivityWeb(ActivityRecorder.disabled(),
                 new com.autotrade.trading.activity.ClientAddress(null)));
@@ -142,6 +157,9 @@ class SecurityConfig {
                         .requestMatchers(HttpMethod.POST, OPERATOR_POSTS).hasAuthority(auth.operatorAuthority())
                         .requestMatchers(MEMBER_APIS).authenticated()
                         .requestMatchers(HttpMethod.GET, MEMBER_CHART_GETS).authenticated()
+                        // the owner's switch (28 Nov 2026): while on, a signed-in member reads the index pages' panels too
+                        .requestMatchers(HttpMethod.GET, FULL_VIEW_GETS)
+                        .access(operatorOrFullView(auth.operatorAuthority(), memberView.getIfAvailable(() -> MemberView.fixed(false))))
                         .requestMatchers("/api/**", "/actuator/**").hasAuthority(auth.operatorAuthority())
                         .anyRequest().authenticated())
                 .oauth2Login(o -> o.clientRegistrationRepository(registrations)
@@ -156,7 +174,32 @@ class SecurityConfig {
                 .addFilterBefore(new MaxSessionAge(auth.maxSession(), Clock.systemUTC(),
                         a -> activity.ended(a, ActivityRecorder.EndReason.MAX_AGE)), AuthorizationFilter.class)
                 .addFilterAfter(activity.seenFilter(), AuthorizationFilter.class)
+                // a member reads one session's data only for a session the index pages show (28 Nov 2026)
+                .addFilterAfter(MemberSessions.filter(auth, sessionShown(memberSessions)), AuthorizationFilter.class)
                 .build();
+    }
+
+    /** Where no {@link MemberSessions} is configured (the web slice tests without one): no session is a member's. */
+    static java.util.function.LongPredicate sessionShown(
+            org.springframework.beans.factory.ObjectProvider<MemberSessions> sessions) {
+        MemberSessions s = sessions.getIfAvailable();
+        return s == null ? id -> false : s::shown;
+    }
+
+    /**
+     * A read on the index pages' panels: the operator always; any other signed-in user only while the owner's member switch is
+     * on ({@link MemberView}). Anonymous never.
+     */
+    static org.springframework.security.authorization.AuthorizationManager<
+            org.springframework.security.web.access.intercept.RequestAuthorizationContext> operatorOrFullView(
+            String operatorAuthority, MemberView view) {
+        return (authentication, context) -> {
+            Authentication a = authentication.get();
+            boolean signedIn = a != null && a.isAuthenticated()
+                    && !(a instanceof org.springframework.security.authentication.AnonymousAuthenticationToken);
+            boolean operator = signedIn && a.getAuthorities().stream().anyMatch(g -> operatorAuthority.equals(g.getAuthority()));
+            return new org.springframework.security.authorization.AuthorizationDecision(operator || (signedIn && view.fullView()));
+        };
     }
 
     /**

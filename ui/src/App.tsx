@@ -176,7 +176,9 @@ const MEMBER_TABS = TABS;
 const PHONE_MORE: readonly NavItem[] = [["/strategies", "Strategies"], ["/notifications", "Notifications"]];
 
 export function App() {
-  const me = useQuery({ queryKey: ["me"], queryFn: () => get<Me>("/api/me"), staleTime: 60_000 });
+  // read again every 15 s: the owner's member switch (28 Nov 2026) reaches an open index page without a reload (turned
+  // off, the extra panels would otherwise show refusals until the next read)
+  const me = useQuery({ queryKey: ["me"], queryFn: () => get<Me>("/api/me"), staleTime: 15_000, refetchInterval: 15_000 });
   const execMe = useQuery({ queryKey: ["exec-me"], queryFn: () => get<ExecMe>("/api/execution/me"), staleTime: 30_000,
     retry: false });
   const location = useLocation();
@@ -278,6 +280,11 @@ interface Me {
   mode: "none" | "oidc";
   user: string;
   operator: boolean;
+  /**
+   * the index pages with all their panels: the owner, and a member while the owner's switch is on (28 Nov 2026); the
+   * member's menu stays the same
+   */
+  fullView?: boolean;
   logout: boolean;
 }
 

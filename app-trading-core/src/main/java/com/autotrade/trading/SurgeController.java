@@ -62,6 +62,7 @@ class SurgeController {
     private final JdbcTemplate jdbc;
     private final TradingProperties properties;
     private final AuthProperties auth;
+    private final MemberView memberView;
     private final Map<String, Map<LocalTime, Double>> medians = new ConcurrentHashMap<>();
     private final Map<String, Cached> cache = new ConcurrentHashMap<>();
     /** A surge's flow is fixed once minute t + 1 has closed: computed once per day, underlying and minute. */
@@ -69,6 +70,13 @@ class SurgeController {
     private volatile HikariDataSource zt;
 
     SurgeController(ChartDb db, TradingProperties properties, AuthProperties auth) {
+        this(db, properties, auth, MemberView.fixed(false));
+    }
+
+    /** @param memberView the owner's switch: with it on, a member reads the whole chart data (28 Nov 2026) */
+    @org.springframework.beans.factory.annotation.Autowired
+    SurgeController(ChartDb db, TradingProperties properties, AuthProperties auth, MemberView memberView) {
+        this.memberView = memberView;
         this.db = db;
         this.auth = auth;
         this.jdbc = db.jdbc();                               // the charts pool, never the engine's (28 Oct 2026)
@@ -77,7 +85,7 @@ class SurgeController {
 
     @GetMapping("/surges")
     Map<String, Object> surges(@RequestParam(required = false) String date, Principal principal) {
-        boolean member = auth.member(principal);
+        boolean member = memberView.restricted(auth, principal);
         LocalDate day = date != null ? LocalDate.parse(date) : latestDay();
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("date", day == null ? null : day.toString());

@@ -27,13 +27,27 @@ class TradingController {
      */
     static final List<String> MEMBER_STATUS = List.of("status", "session", "date", "mode", "lastEvent", "openPositions",
             "closedPositions");
+    /**
+     * With the owner's member switch on (28 Nov 2026): the index pages' strategy states too, nothing of the account
+     * (capital, loss limits, kill switches, refusals, feed, events), which is the Overview's (review 28 Nov 2026).
+     */
+    static final List<String> MEMBER_FULL_VIEW_STATUS = List.of("status", "session", "date", "mode", "lastEvent",
+            "openPositions", "closedPositions", "strategy");
 
     private final SessionRunner runner;
     private final AuthProperties auth;
+    private final MemberView memberView;
 
     TradingController(SessionRunner runner, AuthProperties auth) {
+        this(runner, auth, MemberView.fixed(false));
+    }
+
+    /** @param memberView the owner's switch: with it on, a member reads the whole status (28 Nov 2026) */
+    @org.springframework.beans.factory.annotation.Autowired
+    TradingController(SessionRunner runner, AuthProperties auth, MemberView memberView) {
         this.runner = runner;
         this.auth = auth;
+        this.memberView = memberView;
     }
 
     @GetMapping("/status")
@@ -50,7 +64,7 @@ class TradingController {
         }
         status.put("schedule", runner.schedule());
         if (auth.member(principal)) {
-            status.keySet().retainAll(MEMBER_STATUS);
+            status.keySet().retainAll(memberView.fullView() ? MEMBER_FULL_VIEW_STATUS : MEMBER_STATUS);
         }
         return ResponseEntity.ok(status);
     }
