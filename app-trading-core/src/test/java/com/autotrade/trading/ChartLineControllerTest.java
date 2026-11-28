@@ -71,6 +71,10 @@ class ChartLineControllerTest {
         assertThat(entry.context().keySet()).noneMatch(k -> k.startsWith("budget:"));
         assertThat(TradingSession.lineEntry(line, ce, 100, 31.5, Long.MAX_VALUE).context().get("liquidity_lots"))
                 .as("no book cap").isNaN();
+        ChartLineStore.Line live = new ChartLineStore.Line(10, DAY, "owner", "NIFTY", "CE", Kind.BREAKOUT, 23_100, 23_070,
+                23_160, 2, 8, 1, LocalTime.of(14, 45), "LIVE", "FIRED", null, null, 2);
+        assertThat(TradingSession.lineEntry(live, ce, 100, 31.5, Long.MAX_VALUE).context())
+                .as("D2: the line's mode travels to FanOut and the follower").containsEntry("line_live", 1.0);
     }
 
     @Test

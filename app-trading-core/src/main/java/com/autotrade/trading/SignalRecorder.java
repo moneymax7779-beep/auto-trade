@@ -70,6 +70,18 @@ final class SignalRecorder {
                 reason, null, context, full) ? full : null;
     }
 
+    /**
+     * A held position's stop moved (V59 RESTOP, chart-line plan 2026-11-28 section 5): {@code context} carries the new
+     * stop_pct (of each follower's own entry price); published once under {@code key}. Returns the key, null when not
+     * written.
+     */
+    String restopped(Instant at, String strategyId, String underlying, OptionSide side, Contract contract, double price,
+                     int lots, String reason, Map<String, Double> context, String key) {
+        String full = copyGroupId + ":" + key;
+        return write(at, strategyId, underlying, SignalDecision.Action.RESTOP, side, contract, price, Double.NaN, lots,
+                null, reason, null, context, full) ? full : null;
+    }
+
     void added(Instant at, String strategyId, String underlying, OptionSide side, Contract contract, double ask,
                int lots, String stage, String reason, Map<String, Double> context) {
         write(at, strategyId, underlying, SignalDecision.Action.ADD, side, contract, ask, Double.NaN, lots, stage, reason,

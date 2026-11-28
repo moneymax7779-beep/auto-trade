@@ -33,8 +33,9 @@ import org.springframework.jdbc.core.JdbcTemplate;
  * BUY CE / BUY PE. Nor desk orders ({@link DeskOrders#STRATEGY}, 23 Nov 2026): their intents are written for the chosen
  * accounts only.
  * <p>
- * <b>Chart lines</b> ({@link ChartLineStore#STRATEGY}, phase L1 of plan 2026-11-28-chart-line-live-plan.md): fanned out
- * like any strategy, to PAPER subscriptions only (no DRY_RUN or LIVE intent) until phase L2.
+ * <b>Chart lines</b> ({@link ChartLineStore#STRATEGY}, plan 2026-11-28-chart-line-live-plan.md): fanned out like any
+ * strategy; a PAPER line (the decision's {@code line_live} not 1) to PAPER subscriptions only, a LIVE line to every
+ * subscriber (whether it trades LIVE is the follower's LIVE strategy list).
  */
 public final class FanOut {
 
@@ -76,17 +77,19 @@ public final class FanOut {
                 + "where d.copy_group_id = ? and d.session_date = ? and a.account_role = 'FOLLOWER_TRADE' and a.enabled "
                 // a mirror account (V49, 19 Nov 2026) shows another account's trades and opens none of its own; an EXIT
                 // reaches it only while it still holds a position from before the mirror was set (no NOT_HELD noise)
-                + "and (a.mirror_of is null or (d.action = 'EXIT' and exists (select 1 from exec.position hp where "
+                + "and (a.mirror_of is null or (d.action in ('EXIT', 'RESTOP') and exists (select 1 from exec.position hp where "
                 + "hp.broker_account_id = a.id and hp.status <> 'CLOSED'))) "
                 // a trader's manual order is never copied: its own batch and intent are written by ManualOrders
                 + "and d.strategy_id <> '" + ManualOrders.STRATEGY + "' and d.strategy_id <> '" + DeskOrders.STRATEGY
                 + "' "
                 + "and a.tenant_id = b.tenant_id "
                 + "and (coalesce(s.mode_override, a.trade_mode) <> 'LIVE' or a.live_trading_enabled) "
-                // chart-line (plan 2026-11-28, phase L1): the owner's chart lines reach PAPER books only until phase L2
-                // builds the line's PAPER/LIVE mode and its enforcement (FollowerSimulator refuses one too)
-                + "and (d.strategy_id <> '" + ChartLineStore.STRATEGY + "' or coalesce(s.mode_override, a.trade_mode) = 'PAPER') "
-                + "and (d.action = 'EXIT' or s.enabled_at <= d.decided_at "
+                // chart-line (plan 2026-11-28, D2): a PAPER line reaches PAPER books only (a real account's own paper twin
+                // takes it where it subscribes); a LIVE line every subscriber, the LIVE list deciding at the follower
+                + "and (d.strategy_id <> '" + ChartLineStore.STRATEGY + "' or coalesce(s.mode_override, a.trade_mode) = 'PAPER' "
+                + "or coalesce((d.context->>'line_live')::float8, 0) = 1) "
+                // an exit, or a held position's stop moved (RESTOP, V59), reaches a follower whatever its subscription time
+                + "and (d.action in ('EXIT', 'RESTOP') or s.enabled_at <= d.decided_at "
                 + "or (s.enabled_at at time zone 'Asia/Kolkata')::date > d.session_date) ";
         // a DAILY_SWITCH workspace's entry: its target as of the decision, once per batch
         String target = "a.id = acct.entry_target(b.tenant_id, d.decided_at) and not exists (select 1 from exec.trade_intent x "

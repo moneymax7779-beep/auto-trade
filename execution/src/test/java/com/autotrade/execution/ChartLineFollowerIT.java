@@ -73,6 +73,67 @@ class ChartLineFollowerIT {
                 1, key, Map.of("strategy_lots", 1.0, "intended_lots", 1.0, "stop_pct", 30.0, "chart_line_id", 1.0));
     }
 
+    private static SignalDecision liveEnter(long group, String key, String time, double budget) {
+        return new SignalDecision(group, 9102, DAY, ist(time), ChartLineStore.STRATEGY, 8, "NIFTY",
+                SignalDecision.Action.ENTER, "CE", null, "CHART", "chart #2 BREAKOUT 23100 LIVE", 7, "NSE_FO|7",
+                "NIFTY 23100 CE", 65, 100, budget, 500_000, 4, key, Map.of("strategy_lots", 4.0, "intended_lots", 4.0,
+                        "stop_pct", 30.0, "chart_line_id", 2.0, "line_live", 1.0));
+    }
+
+    /**
+     * Phase L2 (D2, D3, D5): a LIVE line reaches the DRY_RUN subscriber too, which takes it at the v22 ceiling of 1 lot
+     * whatever the model's size, and refuses chart-line entries once its own chart-line loss today reaches Rs 10,000.
+     */
+    @Test
+    void aLiveLineReachesEverySubscriberAtOneLotUntilItsOwnLossLimit() {
+        AccountStore accounts = new AccountStore(dataSource);
+        long tenant = accounts.ensureTenant("owner-live");
+        long owner = accounts.ensureUser("kc-owner-live", "owner");
+        accounts.ensureMembership(tenant, owner, "OWNER");
+        long signal = accounts.ensureSignalSourceAccount(tenant, owner, "SIGNAL-L", 500_000, DAY,
+                "config/risk/signal-source.v3.yaml");
+        long group = accounts.ensureCopyGroup(tenant, "LIVE-SET-L", signal);
+        String risk = "../config/risk/follower-risk.v22.yaml";
+        long dry = accounts.ensureFollowerAccount(tenant, owner, "DRY-L", BrokerType.ZERODHA, TradeMode.DRY_RUN, 500_000,
+                EquityMode.FIXED, DAY, risk, 100);
+        FanOut fanOut = new FanOut(dataSource);
+        fanOut.subscribe(group, dry, List.of(ChartLineStore.STRATEGY), 1.0);
+        SignalDecisionStore store = new SignalDecisionStore(dataSource);
+        // the model bought 4 lots (Rs 26,000): scaled to this Rs 5 L account that is 4 lots, the v22 ceiling makes it 1
+        store.insert(liveEnter(group, group + ":chart:2:ENTER", "10:02:00", 26_000));
+        assertThat(fanOut.fanOut(group, DAY)).as("a LIVE line: the DRY_RUN subscriber too").isEqualTo(1);
+
+        CostModel costs = CostModel.from(ThresholdConfig.load(Path.of("..", "config", "costs",
+                "india-index-options-costs.v2.yaml")));
+        FollowerRisk v22 = FollowerRisk.load(Path.of(risk));
+        BrokerAccount account = accounts.followers(group).stream().filter(a -> a.id() == dry).findFirst().orElseThrow();
+        FollowerSimulator simulator = new FollowerSimulator(dataSource, costs, v22, 1e9);
+        assertThat(simulator.run(account, group, DAY).executed()).isEqualTo(1);
+        assertThat(jdbc.queryForObject("select quantity_open from exec.position where broker_account_id = ? "
+                + "and strategy_id = 'chart-line'", Long.class, dry)).as("1 lot (live.max_lots)").isEqualTo(65L);
+
+        // V59 RESTOP: the signal moved the line's stop; the follower's position takes the new stop_pct, sells nothing
+        store.insert(new SignalDecision(group, 9102, DAY, ist("10:10:00"), ChartLineStore.STRATEGY, 8, "NIFTY",
+                SignalDecision.Action.RESTOP, "CE", null, null, "chart #2 stop 23085", 7, "NSE_FO|7", "NIFTY 23100 CE", 65,
+                104, Double.NaN, 500_000, 4, group + ":chart:2:3:RESTOP", Map.of("stop_pct", 18.5, "chart_line_id", 2.0,
+                        "line_live", 1.0)));
+        assertThat(fanOut.fanOut(group, DAY)).isEqualTo(1);
+        FollowerSimulator.DayResult restopped = simulator.run(account, group, DAY);
+        assertThat(restopped.reasons()).containsEntry("EXECUTED", 1);
+        assertThat(restopped.closed()).isZero();
+        assertThat(jdbc.queryForMap("select status, stop_pct, quantity_open from exec.position where broker_account_id = ? "
+                + "and strategy_id = 'chart-line'", dry)).containsEntry("status", "OPEN").containsEntry("quantity_open", 65L)
+                .extractingByKey("stop_pct").satisfies(v -> assertThat(((Number) v).doubleValue()).isEqualTo(18.5));
+
+        // the position closes at a Rs 10,400 loss: chart-line's own limit (Rs 10,000) stops its next entry
+        jdbc.update("update exec.position set status = 'CLOSED', quantity_open = 0, closed_at = ?, realised_gross = -10400 "
+                + "where broker_account_id = ? and strategy_id = 'chart-line'", java.sql.Timestamp.from(ist("10:30:00")), dry);
+        store.insert(liveEnter(group, group + ":chart:3:ENTER", "11:00:00", 26_000));
+        fanOut.fanOut(group, DAY);
+        FollowerSimulator.DayResult second = simulator.run(account, group, DAY);
+        assertThat(second.reasons()).containsEntry("REJECTED_STRATEGY_DAILY_LOSS", 1);
+    }
+
     @Test
     void chartLineReachesPaperBooksOnly() {
         AccountStore accounts = new AccountStore(dataSource);
@@ -97,10 +158,10 @@ class ChartLineFollowerIT {
         store.insert(enter(group, "ma-cross", group + ":9101:1"));
 
         fanOut.fanOut(group, DAY);
-        assertThat(jdbc.queryForList("select broker_account_id from exec.trade_intent where strategy_id = 'chart-line'",
-                Long.class)).as("chart-line: the PAPER book only").containsExactly(paper);
+        assertThat(jdbc.queryForList("select broker_account_id from exec.trade_intent where strategy_id = 'chart-line' "
+                + "and tenant_id = ?", Long.class, tenant)).as("chart-line: the PAPER book only").containsExactly(paper);
         assertThat(jdbc.queryForList("select broker_account_id from exec.trade_intent where strategy_id = 'ma-cross' "
-                + "order by broker_account_id", Long.class)).as("another strategy: as before").containsExactly(paper, dry);
+                + "and tenant_id = ? order by broker_account_id", Long.class, tenant)).as("another strategy: as before").containsExactly(paper, dry);
 
         // a DRY_RUN chart-line intent that got through anyway is refused by the follower
         jdbc.update("insert into exec.trade_intent (tenant_id, trade_batch_id, broker_account_id, broker_type, "

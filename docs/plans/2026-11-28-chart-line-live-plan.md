@@ -1,7 +1,7 @@
 # Chart-line trades LIVE, as a strategy like any other (28 Nov 2026)
 
-Status: **decisions D1–D8 accepted 28 Nov 2026** ("Yes, accept all"). L0 committed (e92a1ac). L1 built on branch
-`feat/chart-line-l1`, not committed or deployed (section 12.2). No broker order runs against a live account from this plan until you ask for
+Status: **decisions D1–D8 accepted 28 Nov 2026** ("Yes, accept all"). L0 committed (e92a1ac). L1 committed (2a8cf2e, review
+fixes 9a5bd54) on branch `feat/chart-line-l1`; L2 part one built there, not committed (12.3). Nothing deployed. No broker order runs against a live account from this plan until you ask for
 the LIVE pilot (phase L4).
 
 Your request, 28 Nov 2026: "I want the manually drawn line trades on the chart to be LIVE also, it should be selectable
@@ -480,6 +480,48 @@ Not covered:
 - A replay on tick days: that is L3.
 - The panel in a browser.
 - Not deployed. GCP needs V57 and V58, and a restart after market hours, on the user's request.
+
+### 12.3 L2 part one as built (28 Nov 2026, branch `feat/chart-line-l1`, not committed)
+
+- **Line mode (D2).**
+  - Arm takes `mode` PAPER (the default) or LIVE. A LIVE line needs `confirm: "LIVE"`, and it records who confirmed
+    it, when, and the rupee risk the ticket showed.
+  - Dragging a LIVE line's stop away from its entry needs `confirm: "LIVE"` again (`LIVE_RECONFIRMED` event).
+  - The ticket on the Live set has a PAPER/LIVE choice and "type LIVE to arm". A LIVE line shows a LIVE badge.
+  - Turning a PAPER line into a LIVE one is not possible. Cancel it and arm again.
+- **Enforcement.**
+  - The decision carries `line_live`. FanOut sends a PAPER line to PAPER subscriptions only (a real account's own
+    paper twin takes it where the twin subscribes), and a LIVE line to every subscriber.
+  - `FollowerSimulator.check` refuses a non-PAPER chart-line intent whose decision is not `line_live` (LINE_PAPER_ONLY).
+    A LIVE line still has to pass the account's LIVE strategy list (risk file ∩ owner ∩ account), as every strategy does.
+- **v22 limits (D3, D5), enforced.**
+  - `FollowerRisk.StrategyLimits` parses `live.max_lots` and `capital.strategy_daily_loss`, and refuses bad values.
+  - The L0 load guard is gone, so v22 loads. It is still on no account.
+  - A DRY_RUN or LIVE entry is capped at the strategy's lots (chart-line: 1). A strategy whose own net today (realised
+    plus open at the bid) is at or past its limit gets no entry or add (STRATEGY_DAILY_LOSS).
+- **`RESTOP` (V59: `RESTOP` added to the action checks).**
+  - A dragged stop on a held line makes SIGNAL-1 publish one RESTOP per line version (key `chart:<id>:<version>:RESTOP`)
+    with the new `stop_pct` (`ChartLines.safetyStopPct` at the signal's entry premium).
+  - FanOut treats it like an exit (any subscription time).
+  - The follower sets its position's `stop_pct` and calls `protect`, which modifies the broker stop or cancels and
+    replaces it. It never sells. With no position held, the intent is skipped (NOT_HELD).
+  - Found and fixed on the way: the follower's dispatch sent every action other than ENTER and ADD to `exit()`, so a
+    new action would have sold.
+- **Tests.**
+  - `LiveChartLinesIT` (10 cases), including a LIVE line reaching the DRY_RUN follower and RESTOP published once.
+  - `ChartLineFollowerIT` (2 cases): a LIVE line at 1 lot on v22, RESTOP moves `stop_pct` without selling, and the
+    ₹10K limit refuses the next entry.
+  - `FollowerRiskV22Test`, and `ChartLineControllerTest` (`line_live` in the entry).
+- **Not yet built (L2 part two).**
+  - V60: index stop rows on V56 spot exits, so a follower sells at the stop line even if SIGNAL-1 dies. V59 now
+    carries RESTOP alone.
+  - The dry fan-out preview behind the LIVE confirmation. Today the ticket says which accounts can trade LIVE, but
+    does not list them.
+  - The synthetic K+C−P reference after 15:15 (D7).
+  - A `chart-line` strategy kill (V46) cancelling ARMED lines. Today V35 OFF cancels them, and a kill refuses the
+    entries.
+  - A broker-simulator test of RESTOP's modify and cancel-replace (IT 3). `BrokerVenue.protect` has that logic
+    already, but no chart-line test drives it.
 
 Each phase is its own branch and merge. Deploys to GCP after market hours, as always, and only when you ask. GCP is at
 flyway 56; V57 (member view) goes first.

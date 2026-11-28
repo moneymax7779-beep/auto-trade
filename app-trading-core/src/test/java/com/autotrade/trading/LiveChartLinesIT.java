@@ -137,17 +137,27 @@ class LiveChartLinesIT {
                     if (!r.approved()) {
                         return new LiveChartLines.Bought(null, r.reason(), null);
                     }
+                    // the session's own published entry (TradingSession.lineEntry), as LineDesk publishes it
+                    TradingSession.LineEntry entry = TradingSession.lineEntry(line, CE, ask, stopPct, Long.MAX_VALUE);
                     String key = recorder == null ? null : recorder.enteredOnce(clock.get(), ChartLineStore.STRATEGY,
-                            line.underlying(), OptionSide.valueOf(line.side()), CE, ask, line.lots() * 65.0 * ask,
-                            line.lots(), "CHART", "chart #" + line.id(), Map.of("stop_pct", stopPct, "strategy_lots",
-                                    (double) line.lots(), "intended_lots", (double) line.lots(), "chart_line_id",
-                                    (double) line.id(), "line_live", 0.0), "chart:" + line.id() + ":ENTER");
+                            line.underlying(), OptionSide.valueOf(line.side()), CE, ask, entry.budget(), entry.lots(),
+                            "CHART", entry.reason(), entry.context(), entry.key());
                     return new LiveChartLines.Bought(oms.livePositions().getFirst(), null, key);
                 }
 
                 @Override
                 public void exit(String underlying, String reason) {
                     oms.exit(ChartLineStore.STRATEGY, underlying, reason);
+                }
+
+                @Override
+                public String restop(Line line, com.autotrade.oms.ManagedPosition position) {
+                    if (recorder == null) {
+                        return null;
+                    }
+                    TradingSession.LineRestop r = TradingSession.lineRestop(line, position.averageCost());
+                    return recorder.restopped(clock.get(), ChartLineStore.STRATEGY, line.underlying(), position.side(),
+                            position.contract(), position.lastBid(), position.lots(), r.reason(), r.context(), r.key());
                 }
 
                 @Override
@@ -270,6 +280,60 @@ class LiveChartLinesIT {
         assertThat(store.legs(DAY)).allSatisfy(g -> assertThat(g.exitReason()).isEqualTo("CHART_STOP"));
         assertThat(store.events(DAY)).extracting(ChartLineStore.Event::kind)
                 .contains("ARMED", "FIRED", "BUY_SENT", "FILLED", "CHART_STOP", "CLOSED", "DONE");
+    }
+
+    /** Phase L2 (V59): a dragged stop on a held line is published once as RESTOP and reaches the followers. */
+    @Test
+    void aMovedStopIsPublishedOnceAsRestop() {
+        index("10:00:00", 23_080);
+        quote("10:00:00", 99.5, 100, 100);
+        Line line = arm(23_100, 23_070, 23_160, "14:45");
+        index("10:02:00", 23_102);
+        quote("10:02:01", 99.5, 100, 100);
+        index("10:02:01", 23_110);
+        Line moved = store.move(line.id(), store.find(line.id()).orElseThrow().version(), 23_100, 23_085, 23_160,
+                line.kind(), "owner", 23_110);
+        paper.reload();
+        signal.reload();
+        signal.reload();                                    // read again: nothing new to publish
+        List<Map<String, Object>> restops = jdbc.queryForList("select idempotency_key, context->>'stop_pct' as stop "
+                + "from exec.signal_decision where action = 'RESTOP'");
+        assertThat(restops).singleElement().satisfies(r -> {
+            assertThat(r.get("idempotency_key")).isEqualTo(group + ":chart:" + line.id() + ":" + moved.version() + ":RESTOP");
+            assertThat(Double.parseDouble((String) r.get("stop"))).as("a nearer stop line: a smaller premium stop")
+                    .isLessThan(Double.parseDouble(jdbc.queryForObject("select context->>'stop_pct' from exec.signal_decision "
+                            + "where action = 'ENTER'", String.class)));
+        });
+        new FanOut(dataSource).fanOut(group, DAY);
+        assertThat(jdbc.queryForList("select broker_account_id from exec.trade_intent where action = 'RESTOP'", Long.class))
+                .as("a PAPER line: the PAPER follower").containsExactly(paperFollower);
+        assertThat(store.events(DAY)).extracting(ChartLineStore.Event::kind).contains("RESTOP");
+        assertThat(signal.oms.livePositions()).as("a RESTOP sells nothing").hasSize(1);
+    }
+
+    /** Phase L2 (D2): a LIVE line records its confirmation and reaches the DRY_RUN follower as well as the PAPER one. */
+    @Test
+    void aLiveLineIsPublishedLiveAndReachesEverySubscriber() {
+        index("10:00:00", 23_080);
+        quote("10:00:00", 99.5, 100, 100);
+        ChartLines.Lines lines = new ChartLines.Lines("CE", 23_100, 23_070, 23_160, 2, 8);
+        Line line = store.arm(DAY, "satya", "NIFTY", ChartLines.validate(lines, 23_080), lines, 1, LocalTime.of(14, 45),
+                23_080, "LIVE", 3_400.0);
+        assertThat(line.mode()).isEqualTo("LIVE");
+        assertThat(jdbc.queryForMap("select live_confirmed_by, live_confirmed_at, confirmed_risk from exec.chart_line "
+                + "where id = ?", line.id())).containsEntry("live_confirmed_by", "satya").containsEntry("confirmed_risk", 3400.0)
+                .extractingByKey("live_confirmed_at").isNotNull();
+        paper.reload();
+        signal.reload();
+        index("10:02:00", 23_102);
+        assertThat(jdbc.queryForObject("select context->>'line_live' from exec.signal_decision where strategy_id = "
+                + "'chart-line'", String.class)).isEqualTo("1.0");
+        assertThat(new FanOut(dataSource).fanOut(group, DAY)).isEqualTo(2);
+        assertThat(jdbc.queryForList("select broker_account_id from exec.trade_intent where strategy_id = 'chart-line' "
+                + "order by broker_account_id", Long.class)).containsExactlyInAnyOrder(paperFollower, dryFollower);
+        assertThatThrownBy(() -> store.arm(DAY, "satya", "SENSEX", ChartLines.Kind.BREAKOUT,
+                new ChartLines.Lines("CE", 80_000, 79_900, 80_200, 6, 25), 1, LocalTime.of(14, 45), 79_950, "MAYBE", null))
+                .hasMessageContaining("PAPER or LIVE");
     }
 
     /** Review 28 Nov 2026: PAPER-1's refused buy left the line DONE, and SIGNAL-1 on the same tick then bought nothing. */

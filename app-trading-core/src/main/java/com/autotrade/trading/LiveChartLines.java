@@ -55,6 +55,12 @@ final class LiveChartLines {
         /** Sells the session's chart-line position in {@code underlying}. */
         void exit(String underlying, String reason);
 
+        /**
+         * The owner moved the stop line of a line this session holds (SIGNAL-1: a RESTOP decision moves the followers'
+         * broker stops); the key published, null when none.
+         */
+        String restop(Line line, ManagedPosition position);
+
         /** True when the owner turned chart-line OFF (V35): no new entry, waiting lines are cancelled. */
         boolean switchedOff();
     }
@@ -140,7 +146,13 @@ final class LiveChartLines {
                     continue;                                 // fired, or ended, before this session saw it waiting
                 }
             }
+            boolean stopMoved = w.position != null && !w.selling && row.stop() != w.line.stop();
             w.line = row;
+            if (stopMoved && row.exitRequestedAt() == null) {
+                String key = desk.restop(row, w.position);
+                store.event(row.id(), "RESTOP", label, desk.spot(row.underlying()), "stop " + row.stop()
+                        + (key == null ? "" : " (published " + key + ")"));
+            }
             if (w.position == null) {
                 if (!row.working()) {
                     watches.remove(row.id());                  // cancelled, void, expired, or done by the other session

@@ -78,8 +78,12 @@ class ChartLineController {
         return ResponseEntity.ok(view);
     }
 
+    /**
+     * {@code mode}: PAPER (default) or LIVE (D2); a LIVE line needs {@code confirm} = "LIVE" (typed, as EXIT) and carries the
+     * rupee risk the ticket showed ({@code confirmedRisk}).
+     */
     record Arm(String underlying, String side, Double entry, Double stop, Double target, Integer lots, String validUntil,
-               String expectKind) {
+               String expectKind, String mode, String confirm, Double confirmedRisk) {
     }
 
     @PostMapping({"", "/chart-orders"})
@@ -117,14 +121,22 @@ class ChartLineController {
                     config.noChase().get(a.underlying()));
             Kind kind = ChartLines.validate(lines, spot);
             ChartLines.requireKind(kind, a.expectKind(), spot);
+            String mode = a.mode() == null || a.mode().isBlank() ? "PAPER" : a.mode();
+            if (!"PAPER".equals(mode) && !"LIVE".equals(mode)) {
+                throw new IllegalArgumentException("mode: PAPER or LIVE");
+            }
+            if ("LIVE".equals(mode) && !"LIVE".equals(a.confirm())) {
+                throw new IllegalArgumentException("a LIVE line needs confirm: LIVE (typed)");
+            }
             Line line = store.arm(LocalDate.now(MarketTime.IST), actor(principal), a.underlying(), kind, lines, a.lots(),
-                    until, spot);
+                    until, spot, mode, a.confirmedRisk());
             poke();
             return view(line, s);
         });
     }
 
-    record Move(Integer version, Double entry, Double stop, Double target) {
+    /** {@code confirm} = "LIVE" and {@code confirmedRisk}: needed when a LIVE line's stop moves away from its entry. */
+    record Move(Integer version, Double entry, Double stop, Double target, String confirm, Double confirmedRisk) {
     }
 
     @PostMapping({"/{id}/move", "/chart-orders/{id}/move"})
@@ -151,7 +163,17 @@ class ChartLineController {
                 default -> throw new IllegalStateException("chart line #" + id + " is " + line.status()
                         + ": its lines no longer move");
             }
+            // D2 / plan 4.3: a LIVE line's stop moved away from the entry risks more than was confirmed: confirmed again
+            boolean widened = "LIVE".equals(line.mode())
+                    && Math.abs(e - st) > Math.abs(line.entry() - line.stop()) + 1e-9;
+            if (widened && !"LIVE".equals(m.confirm())) {
+                throw new IllegalArgumentException("this LIVE line's stop moves away from the entry (more risk than "
+                        + "confirmed): confirm: LIVE again");
+            }
             Line moved = store.move(id, line.version(), e, st, t, kind, actor(principal), spot);
+            if (widened) {
+                store.reconfirm(id, actor(principal), m.confirmedRisk());
+            }
             poke();
             return view(moved, s);
         });

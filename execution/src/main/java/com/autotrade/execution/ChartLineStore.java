@@ -73,20 +73,45 @@ public final class ChartLineStore {
     /** Arms a PAPER line; IllegalStateException when the index already has a working line. */
     public Line arm(LocalDate day, String by, String underlying, Kind kind, Lines lines, int lots, LocalTime validUntil,
                     double index) {
+        return arm(day, by, underlying, kind, lines, lots, validUntil, index, "PAPER", null);
+    }
+
+    /**
+     * Arms a line of {@code mode} PAPER or LIVE (D2); a LIVE line records who confirmed it (the typed LIVE) and the rupee
+     * risk they were shown ({@code confirmedRisk}, null when unknown). IllegalStateException when the index already has a
+     * working line.
+     */
+    public Line arm(LocalDate day, String by, String underlying, Kind kind, Lines lines, int lots, LocalTime validUntil,
+                    double index, String mode, Double confirmedRisk) {
+        if (!"PAPER".equals(mode) && !"LIVE".equals(mode)) {
+            throw new IllegalArgumentException("mode: PAPER or LIVE");
+        }
+        boolean live = "LIVE".equals(mode);
         Long id;
         try {
             id = jdbc.queryForObject("insert into exec.chart_line (session_date, created_by, underlying, option_side, "
                     + "entry_kind, entry_price, stop_price, target_price, buffer_points, no_chase_points, lots, valid_until, "
-                    + "status) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ARMED') returning id", Long.class,
+                    + "line_mode, live_confirmed_by, live_confirmed_at, confirmed_risk, status) values (?, ?, ?, ?, ?, ?, ?, ?, "
+                    + "?, ?, ?, ?, ?, ?, case when ? then now() end, ?, 'ARMED') returning id", Long.class,
                     Date.valueOf(day), by, underlying, lines.side(), kind.name(), lines.entry(), lines.stop(), lines.target(),
-                    lines.buffer(), lines.noChase(), lots, Time.valueOf(validUntil));
+                    lines.buffer(), lines.noChase(), lots, Time.valueOf(validUntil), mode, live ? by : null, live,
+                    live ? confirmedRisk : null);
         } catch (DuplicateKeyException e) {
             throw new IllegalStateException("one working chart line at a time on " + underlying
                     + ": cancel or exit the working one first");
         }
         event(id, "ARMED", by, index, kind.name().toLowerCase(java.util.Locale.ROOT) + ", " + lots + " lot(s) on the model, "
-                + "until " + validUntil + ", PAPER");
+                + "until " + validUntil + ", " + mode + (live && confirmedRisk != null
+                        ? String.format(java.util.Locale.ROOT, " (confirmed, risk shown %.0f)", confirmedRisk) : ""));
         return find(id).orElseThrow();
+    }
+
+    /** A LIVE line's stop widened: confirmed again by {@code by} (the typed LIVE) with the new rupee risk shown. */
+    public void reconfirm(long id, String by, Double confirmedRisk) {
+        jdbc.update("update exec.chart_line set live_confirmed_by = ?, live_confirmed_at = now(), "
+                + "confirmed_risk = coalesce(?, confirmed_risk) where id = ? and line_mode = 'LIVE'", by, confirmedRisk, id);
+        event(id, "LIVE_RECONFIRMED", by, Double.NaN, confirmedRisk == null ? "" : String.format(java.util.Locale.ROOT,
+                "risk shown %.0f", confirmedRisk));
     }
 
     /** Moves a working line's lines (the caller validated them); IllegalStateException when it changed meanwhile. */

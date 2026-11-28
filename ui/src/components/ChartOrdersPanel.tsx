@@ -36,6 +36,8 @@ export interface ChartOrder {
   position?: { open: number; entry: number; status: string; exit_reason: string | null; gross: number | null; charges: number | null };
   /** live-set lines only: the line's own state and each live session's outcome (PAPER-1 the model, SIGNAL-1 the followers') */
   lineStatus?: string;
+  /** live-set lines: PAPER or LIVE (D2) */
+  mode?: "PAPER" | "LIVE";
   legs?: { session: string; status: string; reason: string | null; symbol: string | null; net: number | null }[];
 }
 
@@ -45,7 +47,9 @@ interface ChartOrdersView { account: string; mode: string; canArm: boolean; canE
 
 interface Quote { symbol: string; lotSize: number; ask: number; bid: number; spot: number }
 
-interface Draft { side: "CE" | "PE"; entry: number; stop: number; target: number; lots: number; validUntil: string }
+interface Draft { side: "CE" | "PE"; entry: number; stop: number; target: number; lots: number; validUntil: string;
+  /** live set only (plan 2026-11-28, D2): PAPER by default; LIVE needs "LIVE" typed */
+  mode?: "PAPER" | "LIVE"; confirm?: string }
 
 const WORKING = ["ARMED", "TRIGGERED", "OPEN", "EXITING"];
 const ENTRY = "#2563eb", STOP = "#dc2626", TARGET = "#16a34a";
@@ -116,9 +120,13 @@ export function useChartDesk(underlying: string, enabled: boolean, replay = fals
     queryFn: () => get<ChartOrdersView>(`${base}/chart-orders`), refetchInterval: replay ? 1000 : 2000 });
   const refresh = () => queryClient.invalidateQueries({ queryKey: ["chart-orders", base] });
   const move = useMutation({
-    mutationFn: (m: { order: ChartOrder; field: "entry" | "stop" | "target"; price: number }) =>
-      postJson<ChartOrder>(`${base}/chart-orders/${m.order.id}/move`,
-        { version: m.order.version, [m.field]: m.price }),
+    mutationFn: (m: { order: ChartOrder; field: "entry" | "stop" | "target"; price: number }) => {
+      // D2: a LIVE line's stop dragged away from its entry risks more than was confirmed: typed LIVE again
+      const widens = m.order.mode === "LIVE" && m.field === "stop" && Math.abs(m.order.entry - m.price) > Math.abs(m.order.entry - m.order.stop);
+      const confirm = widens ? window.prompt(`LIVE line #${m.order.id}: the stop moves away from the entry (more risk). Type LIVE to confirm.`) ?? "" : undefined;
+      return postJson<ChartOrder>(`${base}/chart-orders/${m.order.id}/move`,
+        { version: m.order.version, [m.field]: m.price, ...(widens ? { confirm } : {}) });
+    },
     onSettled: async () => { await refresh(); setMoving(null); },
   });
   const canArm = orders.data?.canArm ?? false, canExit = orders.data?.canExit ?? false;
@@ -247,7 +255,8 @@ function Ticket({ desk, draft }: { desk: ChartDesk; draft: Draft }) {
   // review 16 Nov 2026 (D7): the kind the ticket shows goes with the order; the server refuses it when the index has
   // moved through the entry since this quote (a breakout would arm as a pullback), and the quote is read again
   const arm = useMutation({
-    mutationFn: (expectKind: string | undefined) => postJson<ChartOrder>(`${base}/chart-orders`, { underlying, ...draft, expectKind }),
+    mutationFn: (expectKind: string | undefined) => postJson<ChartOrder>(`${base}/chart-orders`, { underlying, ...draft, expectKind,
+      ...(desk.liveSet ? { mode: draft.mode ?? "PAPER", confirm: draft.confirm, confirmedRisk: riskRs ?? undefined } : {}) }),
     onSuccess: () => { desk.setDraft(null); desk.refresh(); },
     onError: () => { quote.refetch(); },
   });
@@ -263,6 +272,8 @@ function Ticket({ desk, draft }: { desk: ChartDesk; draft: Draft }) {
   const rewardRs = q ? 0.5 * (toTarget - buf) * q.lotSize * draft.lots : null;
   const field = "w-28 rounded border border-line bg-bg px-2 py-1 text-right num";
   const check = preview(draft, underlying, q?.spot);
+  const live = desk.liveSet && draft.mode === "LIVE";
+  const liveConfirmed = !live || draft.confirm === "LIVE";
   const side = draft.side === "CE" ? "rises" : "falls";
   return (
     <div className="rounded border border-accent/40 bg-accent/5 p-3">
@@ -297,8 +308,26 @@ function Ticket({ desk, draft }: { desk: ChartDesk; draft: Draft }) {
         Not entered if the first tick is more than {noChase(underlying)} pts past the entry (a gap is not chased). The stop sells {buf} pts
         past its line; the target at its line. Strike: the best ATM when it fires.
       </p>
+      {desk.liveSet && (
+        <div className="mt-2 flex flex-wrap items-center gap-3 text-xs">
+          <span className="text-muted">mode</span>
+          {(["PAPER", "LIVE"] as const).map((m) => (
+            <label key={m} className="flex items-center gap-1">
+              <input type="radio" name="line-mode" checked={(draft.mode ?? "PAPER") === m}
+                onChange={() => desk.setDraft({ ...draft, mode: m, confirm: "" })} />
+              <span className={m === "LIVE" ? "font-semibold text-down" : ""}>{m}</span>
+            </label>
+          ))}
+          {live && (
+            <label className="flex items-center gap-1 text-down">type LIVE to arm
+              <input className="w-20 rounded border border-down bg-bg px-2 py-1" value={draft.confirm ?? ""}
+                onChange={(e) => desk.setDraft({ ...draft, confirm: e.target.value })} /></label>
+          )}
+          {live && <span className="text-muted">real orders only on accounts whose LIVE list holds chart-line (risk v22, the owner's and the account's tick); every other subscriber trades it on paper</span>}
+        </div>
+      )}
       <div className="mt-2 flex gap-2">
-        <button type="button" disabled={arm.isPending || !!check.problem || !check.kind || !!desk.engineDown}
+        <button type="button" disabled={arm.isPending || !!check.problem || !check.kind || !!desk.engineDown || !liveConfirmed}
           title={!check.kind && !check.problem ? "no quote yet: the entry's kind is not known" : undefined} onClick={() => arm.mutate(check.kind)}
           className="rounded bg-accent px-4 py-1.5 text-sm font-semibold text-white disabled:opacity-50">Arm</button>
         <button type="button" onClick={() => desk.setDraft(null)} className="rounded border border-line px-3 py-1.5 text-sm">Discard</button>
@@ -340,6 +369,7 @@ function OrderList({ desk, fold = false }: { desk: ChartDesk; fold?: boolean }) 
               <span className={o.side === "CE" ? "text-up" : "text-down"}>Buy {o.side}</span>
               <span className="text-xs text-muted">{KIND[o.kind] ?? o.kind.toLowerCase()}</span>
               <span className={`rounded px-1.5 py-0.5 text-xs font-bold ${statusTone(o.status)}`}>{o.status}</span>
+              {o.mode === "LIVE" && <span className="rounded bg-down px-1.5 py-0.5 text-xs font-bold text-white">LIVE</span>}
               <span className="num text-xs">
                 <span style={{ color: ENTRY }}>E {nf(o.entry)}</span> · <span style={{ color: STOP }}>S {nf(o.stop)}</span> ·{" "}
                 <span style={{ color: TARGET }}>T {nf(o.target)}</span> · {o.lots} lot{o.lots > 1 ? "s" : ""} · until {o.validUntil.slice(0, 5)}

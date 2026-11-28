@@ -36,7 +36,8 @@ public record SignalDecision(
         String idempotencyKey,
         Map<String, Double> context) {
 
-    public enum Action { ENTER, ADD, EXIT }
+    /** RESTOP (V59, chart-line plan 2026-11-28): move the follower's resting broker stop to the decision's stop_pct. */
+    public enum Action { ENTER, ADD, EXIT, RESTOP }
 
     public SignalDecision {
         context = context == null ? Map.of() : Map.copyOf(context);

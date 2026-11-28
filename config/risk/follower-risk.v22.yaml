@@ -1,7 +1,7 @@
 # follower-risk v22 (DRAFT, plan docs/plans/2026-11-28-chart-line-live-plan.md, phase L0; decisions D1-D8 accepted by the
-# user 28 Nov 2026: "Yes, accept all"). ASSIGNED TO NO ACCOUNT. FollowerRisk.load refuses this file until phase L2 builds
-# the two new limits below into FollowerSimulator (a limit the parser skipped would be silently off), and it goes on
-# ZERODHA-1 only at the LIVE pilot (L4), on the user's explicit request. v21 with three additions:
+# user 28 Nov 2026: "Yes, accept all"). ASSIGNED TO NO ACCOUNT. Phase L2 (28 Nov) built the two new limits below into
+# FollowerSimulator (until then FollowerRisk.load refused the file); it goes on ZERODHA-1 only at the LIVE pilot (L4), on
+# the user's explicit request. v21 with three additions:
 #   - chart-line in live.strategies (D1/D2), so the owner may choose the hand-drawn chart lines to trade LIVE on an account
 #     on this file (the owner's global LIVE list and the account's own choice still decide; each line is PAPER or LIVE on
 #     its own ticket inside that ceiling, default PAPER). Not in default_strategies.

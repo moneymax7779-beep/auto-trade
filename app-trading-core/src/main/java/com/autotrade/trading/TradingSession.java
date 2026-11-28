@@ -1278,6 +1278,24 @@ public final class TradingSession {
         return settings.account();
     }
 
+    /** What SIGNAL-1 publishes when a held line's stop moves (V59 RESTOP). */
+    record LineRestop(Map<String, Double> context, String reason, String key) {
+    }
+
+    /**
+     * A moved stop line as a follower's premium stop: {@link com.autotrade.execution.ChartLines#safetyStopPct} of the new
+     * lines at the signal's own entry premium (each follower applies the % to its own entry), once per line version.
+     */
+    static LineRestop lineRestop(com.autotrade.execution.ChartLineStore.Line line, double entryPremium) {
+        double stopPct = com.autotrade.execution.ChartLines.safetyStopPct(line.lines(), entryPremium);
+        Map<String, Double> context = new HashMap<>();
+        context.put("stop_pct", stopPct);
+        context.put("chart_line_id", (double) line.id());
+        context.put("line_live", "LIVE".equals(line.mode()) ? 1.0 : 0.0);
+        return new LineRestop(Map.copyOf(context), "chart #" + line.id() + " stop " + line.stop(),
+                "chart:" + line.id() + ":" + line.version() + ":RESTOP");
+    }
+
     /** What SIGNAL-1 publishes for a chart line's entry (plan 2026-11-28, 4.4). */
     record LineEntry(int lots, double budget, Map<String, Double> context, String reason, String key) {
     }
@@ -1296,7 +1314,7 @@ public final class TradingSession {
         context.put("liquidity_lots", cap >= Long.MAX_VALUE / contract.lotSize() ? Double.NaN : cap);
         context.put("stop_pct", stopPct);
         context.put("chart_line_id", (double) line.id());
-        context.put("line_live", 0.0);                        // phase L1: every line is PAPER
+        context.put("line_live", "LIVE".equals(line.mode()) ? 1.0 : 0.0);   // D2: the followers' FanOut and check read it
         String reason = "chart #" + line.id() + " " + line.kind() + " " + line.entry() + " (" + line.side() + ")";
         return new LineEntry((int) Math.min(line.lots(), cap), line.lots() * (double) contract.lotSize() * ask,
                 Map.copyOf(context), reason, "chart:" + line.id() + ":ENTER");
@@ -1337,6 +1355,17 @@ public final class TradingSession {
         @Override
         public void exit(String underlying, String reason) {
             oms.exit(com.autotrade.execution.ChartLineStore.STRATEGY, underlying, reason);
+        }
+
+        @Override
+        public String restop(com.autotrade.execution.ChartLineStore.Line line, ManagedPosition position) {
+            if (signals == null || position.boughtQuantity() == 0) {
+                return null;                                  // PAPER-1: its own index stop line already moved
+            }
+            LineRestop r = lineRestop(line, position.averageCost());
+            return signals.restopped(clock.get(), com.autotrade.execution.ChartLineStore.STRATEGY, line.underlying(),
+                    position.side(), position.contract(), position.lastBid(), position.lots(), r.reason(), r.context(),
+                    r.key());
         }
 
         @Override
