@@ -34,6 +34,9 @@ export interface ChartOrder {
   symbol: string | null;
   events: ChartEvent[];
   position?: { open: number; entry: number; status: string; exit_reason: string | null; gross: number | null; charges: number | null };
+  /** live-set lines only: the line's own state and each live session's outcome (PAPER-1 the model, SIGNAL-1 the followers') */
+  lineStatus?: string;
+  legs?: { session: string; status: string; reason: string | null; symbol: string | null; net: number | null }[];
 }
 
 /** engine (live only, review 16 Nov 2026): whether the chart-order engine watches today's orders; arm and move are refused if not */
@@ -80,6 +83,14 @@ const rupees = (v: number) => `₹${Math.round(v).toLocaleString("en-IN")}`;
 const REPLAY_ACCOUNT: PaperAccount = { id: 0, name: "Replay paper account", broker: "PAPER", mode: "PAPER", canBuy: true, canExit: true };
 
 /**
+ * The live set (plan 2026-11-28-chart-line-live-plan.md, phase L1): lines traded by the live sessions as strategy
+ * chart-line, so the trade shows like any strategy's (index page trades, Sessions, matrix) and SIGNAL-1 sends it to the
+ * subscribed PAPER followers. Trading-core's /api/chart-lines, the same shapes. First in the list: the owner's default.
+ */
+const LIVE_SET_ID = -1;
+const LIVE_SET_ACCOUNT: PaperAccount = { id: LIVE_SET_ID, name: "Live set (chart-line)", broker: "PAPER", mode: "PAPER", canBuy: true, canExit: true };
+
+/**
  * The chart-order desk of one index on its live day: the account, the draw tool, the unarmed draft, the account's
  * orders, and the {@link ChartDrawing} the chart draws (draft and working orders' lines) and reports clicks and drags to.
  * {@code replay}: a paced replay's chart, whose orders trade the replay's own paper account at the replayed prices
@@ -90,11 +101,13 @@ export function useChartDesk(underlying: string, enabled: boolean, replay = fals
   const accounts = useQuery({ queryKey: ["manual-accounts"], enabled: enabled && !replay,
     queryFn: () => get<PaperAccount[]>("/api/execution/manual/accounts"), refetchInterval: 15_000 });
   // code review 15 Nov 2026: an account the caller may only Exit on (SUPPORT) is listed too, so its open order shows
-  const paper = replay ? [REPLAY_ACCOUNT] : (accounts.data ?? []).filter((a) => a.mode === "PAPER" && (a.canBuy || a.canExit));
+  const paper = replay ? [REPLAY_ACCOUNT]
+    : [LIVE_SET_ACCOUNT, ...(accounts.data ?? []).filter((a) => a.mode === "PAPER" && (a.canBuy || a.canExit))];
   const [picked, setPicked] = useState<number | null>(null);
   const accountId = paper.some((a) => a.id === picked) ? picked! : paper[0]?.id ?? null;
   // every call of this desk goes under this path: an execution account's, or the running replay's
-  const base = replay ? "/api/replay" : `/api/execution/accounts/${accountId}`;
+  const liveSet = !replay && accountId === LIVE_SET_ID;
+  const base = replay ? "/api/replay" : liveSet ? "/api/chart-lines" : `/api/execution/accounts/${accountId}`;
   const [tool, setTool] = useState<"CE" | "PE" | null>(null);
   const [draft, setDraft] = useState<Draft | null>(null);
   // a dragged line's new price until the server's answer is read back (the line does not jump back meanwhile)
@@ -161,7 +174,7 @@ export function useChartDesk(underlying: string, enabled: boolean, replay = fals
     },
   };
   return { underlying, accounts, paper, accountId, setAccountId: setPicked, tool, setTool, draft, setDraft, orders, mine,
-    move, refresh, drawing, canArm, canExit, base, replay, unavailable: orders.data?.unavailable ?? null,
+    move, refresh, drawing, canArm, canExit, base, replay, liveSet, unavailable: orders.data?.unavailable ?? null,
     engineDown: orders.data?.engine != null && !orders.data.engine.running ? orders.data.engine : null };
 }
 
@@ -175,14 +188,16 @@ export function ChartOrdersPanel({ desk, embedded = false }: { desk: ChartDesk; 
   const { underlying, paper, accountId, tool, draft, orders, move } = desk;
   if (desk.accounts.error) return <ErrorNote error={desk.accounts.error} />;
   // nothing to trade on (a member's chart-only view, or no PAPER account): no panel
-  if (!desk.replay && (desk.accounts.isLoading || paper.length === 0)) return null;
+  if (!desk.replay && paper.length === 0) return null;
   return (
     <section className={embedded ? "mb-2 min-w-0 rounded border border-accent/30 bg-bg/40" : "min-w-0 rounded-lg border border-line bg-panel"}>
       <header className={`flex flex-wrap items-center justify-between gap-2 border-b border-line ${embedded ? "px-3 py-1.5" : "px-4 py-2.5"}`}>
         <h2 className="text-sm font-semibold tracking-wide">Chart orders · {underlying}
           <span className="ml-2 text-xs font-normal text-muted">{desk.replay
             ? "draw entry, stop and target on the replay's chart · trades the replay's paper account at the replayed prices"
-            : "draw entry, stop and target on the chart below · PAPER only"}</span></h2>
+            : desk.liveSet
+              ? "draw entry, stop and target on the chart below · the live set trades it as chart-line · PAPER only"
+              : "draw entry, stop and target on the chart below · PAPER only"}</span></h2>
         <div className="flex flex-wrap items-center gap-2 text-sm">
           {!desk.replay && <label className="flex items-center gap-1.5 text-xs text-muted">Account
             <select value={accountId ?? ""} onChange={(e) => desk.setAccountId(Number(e.target.value))}
@@ -341,6 +356,10 @@ function OrderList({ desk, fold = false }: { desk: ChartDesk; fold?: boolean }) 
               </span>
             </div>
             {o.reason && <p className="mt-1 text-xs text-muted">{o.reason}</p>}
+            {o.legs && o.legs.length > 0 && (
+              <p className="num mt-1 text-xs text-muted">line {o.lineStatus?.toLowerCase()} · {o.legs.map((g) =>
+                `${g.session} ${g.status.toLowerCase()}${g.reason ? ` (${g.reason})` : ""}${g.net != null ? ` ${g.net >= 0 ? "+" : "−"}${rupees(Math.abs(g.net))}` : ""}`).join(" · ")}</p>
+            )}
             <details className="mt-1 text-xs text-muted">
               <summary className="cursor-pointer">{o.events.length} events</summary>
               <ul className="num mt-1 space-y-0.5">

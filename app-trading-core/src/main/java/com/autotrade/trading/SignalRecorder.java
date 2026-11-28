@@ -58,6 +58,18 @@ final class SignalRecorder {
                 legGroup, context);
     }
 
+    /**
+     * An entry published once under its own key (a chart line's, plan 2026-11-28: {@code chart:<line>:ENTER}), not the
+     * session's sequence: a restarted signal session can never publish it twice (the key is unique). Returns the
+     * decision's key, null when nothing was written (no session yet, or the write failed: logged).
+     */
+    String enteredOnce(Instant at, String strategyId, String underlying, OptionSide side, Contract contract, double ask,
+                       double budget, int lots, String stage, String reason, Map<String, Double> context, String key) {
+        String full = copyGroupId + ":" + key;
+        return write(at, strategyId, underlying, SignalDecision.Action.ENTER, side, contract, ask, budget, lots, stage,
+                reason, null, context, full) ? full : null;
+    }
+
     void added(Instant at, String strategyId, String underlying, OptionSide side, Contract contract, double ask,
                int lots, String stage, String reason, Map<String, Double> context) {
         write(at, strategyId, underlying, SignalDecision.Action.ADD, side, contract, ask, Double.NaN, lots, stage, reason,
@@ -77,19 +89,28 @@ final class SignalRecorder {
     private void write(Instant at, String strategyId, String underlying, SignalDecision.Action action, OptionSide side,
                        Contract contract, double price, double budget, int lots, String stage, String reason,
                        String legGroup, Map<String, Double> context) {
+        write(at, strategyId, underlying, action, side, contract, price, budget, lots, stage, reason, legGroup, context,
+                null);
+    }
+
+    /** {@code key}: the decision's idempotency key, null = the session's next sequence number. True when written. */
+    private boolean write(Instant at, String strategyId, String underlying, SignalDecision.Action action, OptionSide side,
+                          Contract contract, double price, double budget, int lots, String stage, String reason,
+                          String legGroup, Map<String, Double> context, String key) {
         if (sessionId == 0) {
-            return;
+            return false;
         }
         try {
-            long seq = sequence.incrementAndGet();
-            store.insert(new SignalDecision(copyGroupId, sessionId, session, at, strategyId,
+            String idempotencyKey = key != null ? key : copyGroupId + ":" + sessionId + ":" + sequence.incrementAndGet();
+            return store.insert(new SignalDecision(copyGroupId, sessionId, session, at, strategyId,
                     priorities.getOrDefault(strategyId, priorities.size()), underlying, action, side.name(), legGroup,
                     stage, reason == null ? action.name() : reason, contract.token(), contract.instrumentKey(),
                     contract.symbol(), contract.lotSize(), price, budget, referenceCapital, lots,
-                    copyGroupId + ":" + sessionId + ":" + seq, context));
+                    idempotencyKey, context));
         } catch (RuntimeException e) {
             log.warn("signal decision not recorded ({} {} {} {}): {}", strategyId, underlying, action, side,
                     e.getMessage());
+            return false;
         }
     }
 }

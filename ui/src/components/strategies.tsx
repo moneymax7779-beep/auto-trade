@@ -32,6 +32,10 @@ export const STRATEGY_INFO: Record<string, { short: string; name: string; when: 
     short: "ETR", name: "Expiry trend rider", when: "expiry index · 11:00–14:30 · flat 15:15",
     what: "Rides a trend with breadth and futures OI behind it, adding up to 3 times; exits on a swing break.",
   },
+  "chart-line": {
+    short: "CHT", name: "Chart lines (owner)", when: "NIFTY / SENSEX · lines armed until 15:05 at the latest",
+    what: "The owner's hand-drawn entry, stop and target lines: buys the ATM when the index crosses the entry, sells at the stop or target line.",
+  },
 };
 
 export const strategyShort = (id: string) => STRATEGY_INFO[id]?.short ?? id;

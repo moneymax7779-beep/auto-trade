@@ -32,6 +32,9 @@ import org.springframework.jdbc.core.JdbcTemplate;
  * <b>Manual orders</b> ({@link ManualOrders#STRATEGY}, 9 Nov 2026): never fanned out; followers do not copy a trader's
  * BUY CE / BUY PE. Nor desk orders ({@link DeskOrders#STRATEGY}, 23 Nov 2026): their intents are written for the chosen
  * accounts only.
+ * <p>
+ * <b>Chart lines</b> ({@link ChartLineStore#STRATEGY}, phase L1 of plan 2026-11-28-chart-line-live-plan.md): fanned out
+ * like any strategy, to PAPER subscriptions only (no DRY_RUN or LIVE intent) until phase L2.
  */
 public final class FanOut {
 
@@ -80,6 +83,9 @@ public final class FanOut {
                 + "' "
                 + "and a.tenant_id = b.tenant_id "
                 + "and (coalesce(s.mode_override, a.trade_mode) <> 'LIVE' or a.live_trading_enabled) "
+                // chart-line (plan 2026-11-28, phase L1): the owner's chart lines reach PAPER books only until phase L2
+                // builds the line's PAPER/LIVE mode and its enforcement (FollowerSimulator refuses one too)
+                + "and (d.strategy_id <> '" + ChartLineStore.STRATEGY + "' or coalesce(s.mode_override, a.trade_mode) = 'PAPER') "
                 + "and (d.action = 'EXIT' or s.enabled_at <= d.decided_at "
                 + "or (s.enabled_at at time zone 'Asia/Kolkata')::date > d.session_date) ";
         // a DAILY_SWITCH workspace's entry: its target as of the decision, once per batch

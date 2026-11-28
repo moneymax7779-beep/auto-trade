@@ -1,0 +1,307 @@
+package com.autotrade.trading;
+
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalTime;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import com.autotrade.core.time.MarketTime;
+import com.autotrade.execution.ChartLineStore;
+import com.autotrade.execution.ChartLineStore.Leg;
+import com.autotrade.execution.ChartLineStore.Line;
+import com.autotrade.execution.ChartLines;
+import com.autotrade.execution.ChartLines.Event;
+import com.autotrade.oms.ManagedPosition;
+
+/**
+ * The live set's chart lines in one live session (plan docs/plans/2026-11-28-chart-line-live-plan.md, phase L1): PAPER-1
+ * and SIGNAL-1 each hold one, over the same day's {@code exec.chart_line} rows, and trade them on their own paper account
+ * as strategy {@value ChartLineStore#STRATEGY} on the index ticks that cross the lines (rules in {@link ChartLines}, as the
+ * replay's {@link ReplayChartOrders}). The owner's API writes the lines; every session reads them about once a second and
+ * at once when the API pokes it ({@link #apply}).
+ * <ul>
+ *   <li>A session takes only a line it saw ARMED: a restarted session never enters a line fired before it started.</li>
+ *   <li>Each session's outcome is its own leg row; the line is FIRED by the first session that enters and DONE once no
+ *       leg holds a position.</li>
+ *   <li>Exit now (the owner) is a flag on the line: each session sells what it holds at its next look.</li>
+ * </ul>
+ * Not thread-safe: {@link TradingSession} calls {@link #apply}, {@link #onIndexTick} and {@link #refresh} under its lock;
+ * {@link #load} reads the database and is called outside it.
+ */
+final class LiveChartLines {
+
+    private static final Logger log = LoggerFactory.getLogger(LiveChartLines.class);
+
+    /** What the session lends the lines: its clock, prices, paper account and V35 switch. */
+    interface Desk {
+
+        Instant now();
+
+        /** The session's latest index print, NaN before the first. */
+        double spot(String underlying);
+
+        /**
+         * Buys the session's ATM for the line (and, on SIGNAL-1, publishes the entry to the followers); the position (null
+         * when refused), the refusal, the published decision's key (null when none).
+         */
+        Bought buy(Line line);
+
+        /** Sells the session's chart-line position in {@code underlying}. */
+        void exit(String underlying, String reason);
+
+        /** True when the owner turned chart-line OFF (V35): no new entry, waiting lines are cancelled. */
+        boolean switchedOff();
+    }
+
+    record Bought(ManagedPosition position, String refused, String decisionKey) {
+    }
+
+    /** A line this session watches: waiting for its entry (no position yet) or holding a position from it. */
+    private static final class Watch {
+        Line line;
+        ManagedPosition position;
+        String legStatus;            // null while waiting
+        boolean selling;
+
+        Watch(Line line) {
+            this.line = line;
+        }
+    }
+
+    private final Desk desk;
+    private final ChartLineStore store;
+    private final String label;
+    private final LocalDate day;
+    private final Map<Long, Watch> watches = new LinkedHashMap<>();
+    private long sessionId;
+    private volatile Instant lastLoad;
+
+    LiveChartLines(Desk desk, ChartLineStore store, String label, LocalDate day) {
+        this.desk = desk;
+        this.store = store;
+        this.label = label;
+        this.day = day;
+    }
+
+    /** The session has its id: its earlier sessions' working legs are LOST, earlier days' lines closed. */
+    void start(long sessionId) {
+        this.sessionId = sessionId;
+        try {
+            store.closePastDays(day);
+            int lost = store.startSession(label, sessionId);
+            if (lost > 0) {
+                log.warn("{}: {} chart-line leg(s) of an earlier session marked LOST (positions are not restored)", label,
+                        lost);
+            }
+        } catch (RuntimeException e) {
+            log.warn("{}: chart lines not tidied at start: {}", label, e.getMessage());
+        }
+    }
+
+    /** The day's lines from the database (outside the session lock); null when the read failed. */
+    List<Line> load() {
+        if (sessionId == 0) {
+            return null;
+        }
+        try {
+            List<Line> lines = store.day(day);
+            lastLoad = Instant.now();
+            return lines;
+        } catch (RuntimeException e) {
+            log.warn("{}: chart lines not read: {}", label, e.getMessage());
+            return null;
+        }
+    }
+
+    /** When the lines were last read (the API's "engine watching" check), null before the first. */
+    Instant lastLoad() {
+        return lastLoad;
+    }
+
+    /** Brings the watched lines up to the database's rows (moved lines, cancels, exit requests, OFF, expiry). */
+    void apply(List<Line> rows) {
+        if (rows == null) {
+            return;
+        }
+        LocalTime time = clock();
+        boolean off = desk.switchedOff();
+        for (Line row : rows) {
+            Watch w = watches.get(row.id());
+            if (w == null) {
+                if ("ARMED".equals(row.status())) {
+                    watches.put(row.id(), w = new Watch(row));
+                } else {
+                    continue;                                 // fired, or ended, before this session saw it waiting
+                }
+            }
+            w.line = row;
+            if (w.position == null) {
+                if (!row.working()) {
+                    watches.remove(row.id());                  // cancelled, void, expired, or done by the other session
+                } else if ("ARMED".equals(row.status()) && off) {
+                    store.end(row.id(), "CANCELLED", "chart-line is turned OFF by the owner", label, Double.NaN);
+                    watches.remove(row.id());
+                } else if ("ARMED".equals(row.status()) && time.isAfter(row.validUntil())) {
+                    store.end(row.id(), "EXPIRED", "not triggered by " + row.validUntil(), label, Double.NaN);
+                    watches.remove(row.id());
+                }
+            } else if (row.exitRequestedAt() != null && !w.selling) {
+                sell(w, "CHART_EXIT", desk.spot(row.underlying()));
+            }
+        }
+        refresh();
+    }
+
+    /** Every watched line on {@code underlying} against this index print. */
+    void onIndexTick(String underlying, double price) {
+        if (!(price > 0) || !ChartLines.checked(clock())) {
+            return;                                           // the pre-open auction's index (ChartLines#FIRST_CHECK)
+        }
+        for (Watch w : List.copyOf(watches.values())) {
+            if (!w.line.underlying().equals(underlying)) {
+                continue;
+            }
+            if (w.position == null) {
+                waiting(w, price);
+            } else if (!follow(w) && !w.selling) {
+                Event event = ChartLines.onOpen(w.line.lines(), price);
+                if (event == Event.STOP || event == Event.TARGET) {
+                    sell(w, "CHART_" + event.name(), price);
+                }
+            }
+        }
+    }
+
+    /** Follows every held position between ticks (a square-off, kill switch, safety stop or the session's end). */
+    void refresh() {
+        for (Watch w : List.copyOf(watches.values())) {
+            if (w.position != null) {
+                follow(w);
+            }
+        }
+    }
+
+    /** The positions this session holds from lines, by line id (the API's view of the model's legs). */
+    Map<Long, ManagedPosition> positions() {
+        Map<Long, ManagedPosition> out = new LinkedHashMap<>();
+        watches.forEach((id, w) -> {
+            if (w.position != null) {
+                out.put(id, w.position);
+            }
+        });
+        return out;
+    }
+
+    String label() {
+        return label;
+    }
+
+    private void waiting(Watch w, double price) {
+        Line line = w.line;
+        if (!line.working() || line.exitRequestedAt() != null) {
+            watches.remove(line.id());
+            return;
+        }
+        if (clock().isAfter(line.validUntil())) {
+            store.end(line.id(), "EXPIRED", "not triggered by " + line.validUntil(), label, price);
+            watches.remove(line.id());
+            return;
+        }
+        Event event = ChartLines.onArmed(line.lines(), line.kind(), price);
+        switch (event) {
+            case VOID_STOP_FIRST -> {
+                store.end(line.id(), "VOID", "the index reached the stop line before the entry", label, price);
+                watches.remove(line.id());
+            }
+            case VOID_CHASE -> {
+                store.end(line.id(), "VOID", "the first tick past the entry was more than " + line.noChase()
+                        + " pts beyond it, or at the target (not chased)", label, price);
+                watches.remove(line.id());
+            }
+            case ENTER -> enter(w, price);
+            default -> { }
+        }
+    }
+
+    private void enter(Watch w, double price) {
+        Line line = w.line;
+        if (desk.switchedOff()) {
+            store.end(line.id(), "CANCELLED", "chart-line is turned OFF by the owner", label, price);
+            watches.remove(line.id());
+            return;
+        }
+        if (!store.fire(line.id(), label, price)) {
+            // the other session fired it first (fine: this one takes its own leg), or it ended since the last read (the
+            // owner cancelled it, it expired): then nothing is bought
+            Line now = store.find(line.id()).orElse(null);
+            if (now == null || !"FIRED".equals(now.status()) || now.exitRequestedAt() != null) {
+                watches.remove(line.id());
+                return;
+            }
+            w.line = now;
+        }
+        Bought bought = desk.buy(w.line);
+        if (bought.position() == null) {
+            store.leg(new Leg(line.id(), sessionId, label, "REFUSED", bought.refused(), null, null, null, null, null,
+                    bought.decisionKey(), null));
+            store.event(line.id(), "REFUSED", label, price, bought.refused());
+            watches.remove(line.id());
+            return;
+        }
+        w.position = bought.position();
+        w.legStatus = "TRIGGERED";
+        store.leg(new Leg(line.id(), sessionId, label, "TRIGGERED", null, bought.position().contract().symbol(),
+                bought.position().lots(), null, null, null, bought.decisionKey(), null));
+        store.event(line.id(), "BUY_SENT", label, price, bought.position().lots() + " lot(s) "
+                + bought.position().contract().symbol());
+        follow(w);
+    }
+
+    /** Moves the leg on with its position; true when the position is gone (the watch is dropped). */
+    private boolean follow(Watch w) {
+        ManagedPosition p = w.position;
+        if (!p.isLive()) {
+            boolean filled = p.boughtQuantity() > 0;
+            String status = filled ? "CLOSED" : "CANCELLED";
+            store.leg(new Leg(w.line.id(), sessionId, label, status, filled ? null : "the buy did not fill", null, null,
+                    filled ? p.averageCost() : null, p.exitReason(), filled ? p.net() : null, null, null));
+            store.event(w.line.id(), filled ? "CLOSED" : "NOT_FILLED", label, desk.spot(w.line.underlying()),
+                    (p.exitReason() == null ? "" : p.exitReason()) + (filled ? String.format(java.util.Locale.ROOT,
+                            " net %.0f", p.net()) : ""));
+            watches.remove(w.line.id());
+            return true;
+        }
+        if ("TRIGGERED".equals(w.legStatus) && p.quantity() > 0 && p.state() == ManagedPosition.State.OPEN) {
+            w.legStatus = "OPEN";
+            store.leg(new Leg(w.line.id(), sessionId, label, "OPEN", null, null, null, p.averageCost(), null, null, null,
+                    null));
+            store.event(w.line.id(), "FILLED", label, desk.spot(w.line.underlying()), p.quantity() + " @ "
+                    + String.format(java.util.Locale.ROOT, "%.2f", p.averageCost()));
+        }
+        return false;
+    }
+
+    private void sell(Watch w, String reason, double price) {
+        desk.exit(w.line.underlying(), reason);
+        w.selling = true;
+        w.legStatus = "EXITING";
+        store.leg(new Leg(w.line.id(), sessionId, label, "EXITING", reason, null, null, null, null, null, null, null));
+        store.event(w.line.id(), reason, label, price, "");
+        follow(w);                                            // a buy cancelled before any fill ends here at once
+    }
+
+    private LocalTime clock() {
+        return desk.now().atZone(MarketTime.IST).toLocalTime();
+    }
+
+    /** For tests: the line ids watched now. */
+    List<Long> watched() {
+        return new ArrayList<>(watches.keySet());
+    }
+}

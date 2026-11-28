@@ -767,6 +767,14 @@ class SessionRunner implements ApplicationRunner {
             taps.add(tick -> engine.onIndexTick(tick.underlying(), tick.price(), tick.receivedAt()));
             chartEngine = engine;
         }
+        // the live set's chart lines (plan 2026-11-28-chart-line-live-plan.md, phase L1): when chart-line is in the strategy
+        // files, PAPER-1 (and SIGNAL-1 below) trade the owner's lines; autotrade.chart-lines.enabled=false turns them off
+        boolean chartLines = !replay && chartLinesWanted(strategies);
+        if (chartLines) {
+            trading.chartLines(new com.autotrade.execution.ChartLineStore(target));
+            log.info("chart lines: {} trades the live set's chart lines as {}", account,
+                    com.autotrade.execution.ChartLineStore.STRATEGY);
+        }
         if (!taps.isEmpty()) {
             List<java.util.function.Consumer<com.autotrade.core.event.IndexTick>> all = List.copyOf(taps);
             trading.indexTap(tick -> all.forEach(tap -> tap.accept(tick)));
@@ -912,6 +920,12 @@ class SessionRunner implements ApplicationRunner {
         }
     }
 
+    /** True when chart-line is in the strategy files and autotrade.chart-lines.enabled is not false. */
+    private boolean chartLinesWanted(List<StrategyFactory> strategies) {
+        return context.getEnvironment().getProperty("autotrade.chart-lines.enabled", Boolean.class, true)
+                && strategies.stream().anyMatch(f -> com.autotrade.execution.ChartLineStore.STRATEGY.equals(f.id()));
+    }
+
     /**
      * Live execution L1: starts the copy group's signal source next to the session, on its own thread and heartbeat,
      * fed by {@code feed} (the tee's branch). It trades the virtual account (SIGNAL-1, signal-source risk) with the same
@@ -935,6 +949,9 @@ class SessionRunner implements ApplicationRunner {
         this.signalSession = signalSession;
         if (!replay) {
             signalSession.strategySwitch(com.autotrade.execution.LiveStrategies.offReader(target, OFF_READ_EVERY));   // V35
+            if (chartLinesWanted(strategies)) {                       // plan 2026-11-28, phase L1: publishes line entries
+                signalSession.chartLines(new com.autotrade.execution.ChartLineStore(target));
+            }
         }
         com.autotrade.account.AccountStore accounts = new com.autotrade.account.AccountStore(target);
         long tenant = accounts.ensureTenant(signal.tenantName());

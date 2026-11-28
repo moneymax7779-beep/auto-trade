@@ -99,7 +99,25 @@ class SecurityConfigTest {
         String presence() {
             return "ok";
         }
+
+        /** The live set's chart lines (plan 2026-11-28 section 8): the read and the owner's writes. */
+        @org.springframework.web.bind.annotation.GetMapping({"/api/chart-lines", "/api/chart-lines/chart-orders",
+                "/api/chart-lines/quote"})
+        String chartLines() {
+            return "ok";
+        }
+
+        @PostMapping({"/api/chart-lines", "/api/chart-lines/chart-orders", "/api/chart-lines/1/move",
+                "/api/chart-lines/1/cancel", "/api/chart-lines/1/exit", "/api/chart-lines/chart-orders/1/move"})
+        String chartLineWrite() {
+            return "ok";
+        }
     }
+
+    /** Every write of the live set's chart lines. */
+    static final List<String> CHART_LINE_WRITES = List.of("/api/chart-lines", "/api/chart-lines/chart-orders",
+            "/api/chart-lines/1/move", "/api/chart-lines/1/cancel", "/api/chart-lines/1/exit",
+            "/api/chart-lines/chart-orders/1/move");
 
     static MockMvc mvc(WebApplicationContext context) {
         return MockMvcBuilders.webAppContextSetup(context).apply(springSecurity()).build();
@@ -287,6 +305,15 @@ class SecurityConfigTest {
                 mvc.perform(post(path).with(user("satya", "ROLE_OPERATOR"))).andExpect(status().isOk());
             }
             mvc.perform(get("/accounts").with(user("member"))).andExpect(status().isNotFound());   // a page: signed in is enough
+            // the live set's chart lines (plan 2026-11-28 section 8): the owner's; with the full view off not even the read
+            for (String path : List.of("/api/chart-lines", "/api/chart-lines/chart-orders", "/api/chart-lines/quote")) {
+                mvc.perform(get(path).with(user("member"))).andExpect(status().isForbidden());
+                mvc.perform(get(path).with(user("satya", "ROLE_OPERATOR"))).andExpect(status().isOk());
+            }
+            for (String path : CHART_LINE_WRITES) {
+                mvc.perform(post(path).with(user("member"))).andExpect(status().isForbidden());
+                mvc.perform(post(path).with(user("satya", "ROLE_OPERATOR"))).andExpect(status().isOk());
+            }
         }
     }
 
@@ -324,6 +351,14 @@ class SecurityConfigTest {
             }
             mvc.perform(get("/api/me").with(user("member"))).andExpect(jsonPath("$.operator").value(false))
                     .andExpect(jsonPath("$.fullView").value(true));
+            // the live set's chart lines, read-only (plan 2026-11-28 section 8); never a write, nor the ticket's quote
+            for (String path : List.of("/api/chart-lines", "/api/chart-lines/chart-orders")) {
+                mvc.perform(get(path).with(user("member"))).andExpect(status().isOk());
+            }
+            mvc.perform(get("/api/chart-lines/quote").with(user("member"))).andExpect(status().isForbidden());
+            for (String path : CHART_LINE_WRITES) {
+                mvc.perform(post(path).with(user("member"))).andExpect(status().isForbidden());
+            }
         }
 
         @Test

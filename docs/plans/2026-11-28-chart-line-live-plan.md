@@ -1,7 +1,7 @@
 # Chart-line trades LIVE, as a strategy like any other (28 Nov 2026)
 
-Status: **decisions D1–D8 accepted 28 Nov 2026** ("Yes, accept all"); phase L0 in progress (no schema, no live
-orders). Nothing committed or deployed. No broker order runs against a live account from this plan until you ask for
+Status: **decisions D1–D8 accepted 28 Nov 2026** ("Yes, accept all"). L0 committed (e92a1ac). L1 built on branch
+`feat/chart-line-l1`, not committed or deployed (section 12.2). No broker order runs against a live account from this plan until you ask for
 the LIVE pilot (phase L4).
 
 Your request, 28 Nov 2026: "I want the manually drawn line trades on the chart to be LIVE also, it should be selectable
@@ -409,14 +409,14 @@ config gains `chart-line` last. Each is a new versioned file, never an edit.
 
 | Phase | Builds | Done when | Size |
 |---|---|---|---|
-| **L0 prep** (no schema; in progress 28 Nov, see 12.1) | `chart-line.v1.yaml`; `chart-line` `StrategyFactory` (no-op decide, line state); replay strategy id `chart` → `chart-line` (old replay sessions keep `chart`); follower-risk v22 file drafted, assigned to no account | replay desk trades as `chart-line`; build green | ~1 day |
-| **L1 strategy in the live set (PAPER)** | V58; `SessionChartLines` (from `ReplayChartOrders`, DB-backed, NOTIFY + 1 s reload, V40 beat) in PAPER-1 and SIGNAL-1; `signals.entered` for line buys; `chart_order_leg`; `/api/chart-lines` (operator); the panel's "Live set" scope; lines forced PAPER | IT 1, 4, 6, 7; a trade shows on the index page, Sessions, matrix and inspector; followers get PAPER intents only | ~4 days |
+| **L0 prep** (no schema; done 28 Nov, e92a1ac, see 12.1) | `chart-line.v1.yaml`; `chart-line` `StrategyFactory` (no-op decide, line state); replay strategy id `chart` → `chart-line` (old replay sessions keep `chart`); follower-risk v22 file drafted, assigned to no account | replay desk trades as `chart-line`; build green | ~1 day |
+| **L1 strategy in the live set (PAPER)** (built 28 Nov, see 12.2) | V58; `SessionChartLines` (from `ReplayChartOrders`, DB-backed, NOTIFY + 1 s reload, V40 beat) in PAPER-1 and SIGNAL-1; `signals.entered` for line buys; `chart_order_leg`; `/api/chart-lines` (operator); the panel's "Live set" scope; lines forced PAPER | IT 1, 4, 6, 7; a trade shows on the index page, Sessions, matrix and inspector; followers get PAPER intents only | ~4 days |
 | **L2 LIVE plumbing, no live orders** | line mode on decisions; FanOut and `check` enforcement; paper-twin routing; V59 + `RESTOP` (modify / cancel-replace); V56 STOP rows from fills; synthetic reference after 15:15; strategy kill cancels lines; `strategy_daily_loss` and `max_lots` in `FollowerSimulator`; the LIVE confirmation dialog with the dry fan-out preview | IT 2, 3, 5, 8; unit tests; the full reactor build green | ~4–5 days |
 | **L3 practice and drill** | scripted replays; 5 PAPER sessions; 2 DRY_RUN sessions on ZERODHA-1 | every number matches across views; no orphan line states; you sign off | ~1 week of sessions |
 | **L4 LIVE pilot** | ZERODHA-1 on risk v22; the owner ticks `chart-line` LIVE (global and account) | **only on your explicit request**; 10 sessions reviewed | config + 1 day of checks |
 | **L5 tidy** | decide P0's account path (keep as `manual` PAPER for members, or retire); journal (V60) | your choice | ~2 days |
 
-### 12.1 L0 as built (28 Nov 2026, not committed)
+### 12.1 L0 as built (28 Nov 2026, committed e92a1ac)
 
 - `config/strategy/chart-line.v1.yaml` (version `chart-line-v1`): buffers 2 / 6, no-chase 8 / 25, latest valid-until
   15:05, synthetic reference from 15:15 (D7), safety stop 15 % margin clamped 15–60 %, line budget ₹1.25 L, fallback
@@ -433,6 +433,53 @@ config gains `chart-line` last. Each is a new versioned file, never an edit.
   The file therefore cannot be put on an account with its 1-lot cap silently off. No account uses it. Accounts change
   risk file only through a migration.
 - Tests: `ChartLineTest` (strategy-egb) and `FollowerRiskV22Test` (execution).
+
+### 12.2 L1 as built (28 Nov 2026, branch `feat/chart-line-l1`, not committed)
+
+Changes from sections 3 and 10, with the reason:
+- **Own tables, not new columns on `exec.chart_order`.** `V58__chart_line_strategy.sql` adds `exec.chart_line`,
+  `exec.chart_line_leg` and `exec.chart_line_event`. P0's `ChartOrderEngine` reads every working `chart_order` row of
+  the day, so live-set rows there would have been picked up by it. P0 is untouched.
+- **No NOTIFY.** The API runs in the same process as PAPER-1 and SIGNAL-1. After every write it tells both sessions to
+  read the lines at once. Each session also reads them every second on its heartbeat. Arm is refused when the session
+  has not read them in the last 5 s.
+- **One working line per index and day** (the index includes `session_date`). Each session closes earlier days' lines
+  when it starts, so a line left working by a stopped service never blocks the next day.
+- **Restart, checked (section 7's open question).** A live session does **not** restore positions. On stop it sells
+  them as SESSION_STOPPED, and SIGNAL-1 then publishes an EXIT to followers, as it does for every strategy. A restarted
+  session marks its earlier session's working legs LOST. It takes only lines it saw ARMED, so it never re-enters a fired
+  line. The ENTER decision's key is `<copy group>:chart:<line id>:ENTER` and is unique, so a line's entry can never
+  publish twice.
+- **Follower size.** The decision's budget is the model's own spend (lots × lot size × ask), with `strategy_lots` =
+  `intended_lots` = the ticket's lots. A follower then takes the same share of its equity as the model. No
+  `budget:chart-line` set budget is published (4.4). The factory's NaN budget is stored as null and dropped.
+
+Built:
+- `execution`: `ChartLineStore`. `FanOut` makes chart-line intents for PAPER subscriptions only.
+  `FollowerSimulator.check` refuses any other chart-line intent with `LINE_PAPER_ONLY`.
+- `app-trading-core`:
+  - `LiveChartLines`: the per-session host, built on the `ChartLines` rules.
+  - `TradingSession`: starts the host, passes it index ticks, reloads it on the heartbeat. It buys through a
+    `chartBuy` shared with the replay desk. On SIGNAL-1 it publishes through `SignalRecorder.enteredOnce`.
+  - `SessionRunner`: attaches the host to PAPER-1 and SIGNAL-1 when `chart-line` is in the strategy files.
+    `autotrade.chart-lines.enabled=false` turns it off.
+  - `ChartLineController`: `/api/chart-lines`, operator-only. The read is also open under the full view (V57).
+- `application.yml`: `chart-line.v1.yaml` is last in the live set (D4).
+- UI: the chart-order panel's account list starts with **Live set (chart-line)** on `/api/chart-lines`. Each line
+  shows the line's state and every session's outcome. `chart-line` is in `STRATEGY_INFO` as CHT.
+- Tests:
+  - `LiveChartLinesIT` (7). Both sessions trade a line; SIGNAL-1 publishes once; only the PAPER follower gets the
+    intent. Also: restart never re-enters a fired line; a line cancelled between reads is never bought; OFF cancels;
+    expiry; Exit now; no-chase void with one working line per index; earlier days are closed.
+  - `ChartLineFollowerIT`: PAPER-only fan-out, and a forged DRY_RUN intent is refused.
+  - `ChartLineControllerTest`.
+  - `SecurityConfigTest`: member 403 on every write; the read only with the full view on.
+
+Not covered:
+- The real `TradingSession.LineDesk` publish code: the IT's desk mirrors it.
+- A replay on tick days: that is L3.
+- The panel in a browser.
+- Not deployed. GCP needs V57 and V58, and a restart after market hours, on the user's request.
 
 Each phase is its own branch and merge. Deploys to GCP after market hours, as always, and only when you ask. GCP is at
 flyway 56; V57 (member view) goes first.

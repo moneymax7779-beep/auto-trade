@@ -798,6 +798,12 @@ public final class FollowerSimulator {
             // V35 (user 11 Nov 2026): the owner turned the strategy OFF; a signal published before the switch opens nothing
             return reject(p, "STRATEGY_OFF", p.strategyId() + " is turned OFF by the owner (no new entry or add)");
         }
+        // chart-line (plan 2026-11-28, phase L1): PAPER books only until phase L2 builds the line's PAPER/LIVE mode; FanOut
+        // makes no other intent, this refuses one that got through anyway
+        if (ChartLineStore.STRATEGY.equals(p.strategyId())
+                && (day.account.tradeMode() != TradeMode.PAPER || !TradeMode.PAPER.name().equals(p.mode()))) {
+            return reject(p, "LINE_PAPER_ONLY", "chart-line trades PAPER books only until its LIVE phase (plan L2)");
+        }
         // a desk trade (23 Nov 2026, PAPER only) goes to the paper book the owner chose, whatever the workspace's day is
         String switched = DeskOrders.STRATEGY.equals(p.strategyId()) && !TradeMode.LIVE.name().equals(p.mode()) ? null
                 : dailySwitchRefusal(day, add);

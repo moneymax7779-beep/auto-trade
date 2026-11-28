@@ -1,0 +1,122 @@
+package com.autotrade.execution;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+import java.nio.file.Path;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.util.List;
+import java.util.Map;
+
+import org.flywaydb.core.Flyway;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.testcontainers.junit.jupiter.Testcontainers;
+import org.testcontainers.postgresql.PostgreSQLContainer;
+import org.testcontainers.utility.DockerImageName;
+
+import com.autotrade.account.AccountStore;
+import com.autotrade.account.BrokerAccount;
+import com.autotrade.account.BrokerType;
+import com.autotrade.account.EquityMode;
+import com.autotrade.account.TradeMode;
+import com.autotrade.config.ThresholdConfig;
+import com.autotrade.sim.CostModel;
+import com.zaxxer.hikari.HikariConfig;
+import com.zaxxer.hikari.HikariDataSource;
+
+/**
+ * Chart-line phase L1 (plan docs/plans/2026-11-28-chart-line-live-plan.md): a chart-line decision fans out to PAPER
+ * subscriptions only, never to a DRY_RUN or LIVE account, and a follower refuses a non-PAPER chart-line intent that got
+ * through anyway (LINE_PAPER_ONLY). Another strategy's decision still reaches the DRY_RUN account as before.
+ */
+@Testcontainers(disabledWithoutDocker = true)
+class ChartLineFollowerIT {
+
+    private static final DockerImageName TIMESCALE =
+            DockerImageName.parse("timescale/timescaledb:2.30.1-pg17").asCompatibleSubstituteFor("postgres");
+    private static final LocalDate DAY = LocalDate.of(2026, 11, 30);
+
+    private static PostgreSQLContainer postgres;
+    private static HikariDataSource dataSource;
+    private static JdbcTemplate jdbc;
+
+    @BeforeAll
+    static void start() {
+        postgres = new PostgreSQLContainer(TIMESCALE);
+        postgres.start();
+        HikariConfig config = new HikariConfig();
+        config.setJdbcUrl(postgres.getJdbcUrl());
+        config.setUsername(postgres.getUsername());
+        config.setPassword(postgres.getPassword());
+        dataSource = new HikariDataSource(config);
+        Flyway.configure().dataSource(dataSource).locations("classpath:db/migration").load().migrate();
+        jdbc = new JdbcTemplate(dataSource);
+    }
+
+    @AfterAll
+    static void stop() {
+        dataSource.close();
+        postgres.stop();
+    }
+
+    private static Instant ist(String time) {
+        return LocalDateTime.parse(DAY + "T" + time).atZone(java.time.ZoneId.of("Asia/Kolkata")).toInstant();
+    }
+
+    private static SignalDecision enter(long group, String strategy, String key) {
+        return new SignalDecision(group, 9101, DAY, ist("10:02:00"), strategy, 8, "NIFTY", SignalDecision.Action.ENTER,
+                "CE", null, "CHART", "chart #1 BREAKOUT 23100", 7, "NSE_FO|7", "NIFTY 23100 CE", 65, 100, 6_500, 500_000,
+                1, key, Map.of("strategy_lots", 1.0, "intended_lots", 1.0, "stop_pct", 30.0, "chart_line_id", 1.0));
+    }
+
+    @Test
+    void chartLineReachesPaperBooksOnly() {
+        AccountStore accounts = new AccountStore(dataSource);
+        long tenant = accounts.ensureTenant("owner");
+        long owner = accounts.ensureUser("kc-owner", "owner");
+        accounts.ensureMembership(tenant, owner, "OWNER");
+        long signal = accounts.ensureSignalSourceAccount(tenant, owner, "SIGNAL-1", 500_000, DAY,
+                "config/risk/signal-source.v3.yaml");
+        long group = accounts.ensureCopyGroup(tenant, "LIVE-SET", signal);
+        String risk = "../config/risk/follower-risk.v19.yaml";
+        long paper = accounts.ensureFollowerAccount(tenant, owner, "PAPER-F", BrokerType.PAPER, TradeMode.PAPER, 500_000,
+                EquityMode.FIXED, DAY, risk, 100);
+        long dry = accounts.ensureFollowerAccount(tenant, owner, "DRY-F", BrokerType.ZERODHA, TradeMode.DRY_RUN, 500_000,
+                EquityMode.FIXED, DAY, risk, 100);
+        FanOut fanOut = new FanOut(dataSource);
+        // (a LIVE account needs a broker login to exist here; the fan-out's rule is "PAPER only", so DRY_RUN shows it)
+        for (long account : List.of(paper, dry)) {
+            fanOut.subscribe(group, account, List.of(ChartLineStore.STRATEGY, "ma-cross"), 1.0);
+        }
+        SignalDecisionStore store = new SignalDecisionStore(dataSource);
+        store.insert(enter(group, ChartLineStore.STRATEGY, group + ":chart:1:ENTER"));
+        store.insert(enter(group, "ma-cross", group + ":9101:1"));
+
+        fanOut.fanOut(group, DAY);
+        assertThat(jdbc.queryForList("select broker_account_id from exec.trade_intent where strategy_id = 'chart-line'",
+                Long.class)).as("chart-line: the PAPER book only").containsExactly(paper);
+        assertThat(jdbc.queryForList("select broker_account_id from exec.trade_intent where strategy_id = 'ma-cross' "
+                + "order by broker_account_id", Long.class)).as("another strategy: as before").containsExactly(paper, dry);
+
+        // a DRY_RUN chart-line intent that got through anyway is refused by the follower
+        jdbc.update("insert into exec.trade_intent (tenant_id, trade_batch_id, broker_account_id, broker_type, "
+                + "execution_mode, strategy_id, priority, underlying, action, option_side, instrument_token, symbol, state, "
+                + "idempotency_key) select tenant_id, trade_batch_id, ?, 'ZERODHA', 'DRY_RUN', strategy_id, priority, "
+                + "underlying, action, option_side, instrument_token, symbol, 'CREATED', idempotency_key || ':forged' "
+                + "from exec.trade_intent where strategy_id = 'chart-line' and broker_account_id = ?", dry, paper);
+        jdbc.update("delete from exec.trade_intent where strategy_id = 'ma-cross' and broker_account_id = ?", dry);
+        CostModel costs = CostModel.from(ThresholdConfig.load(Path.of("..", "config", "costs",
+                "india-index-options-costs.v2.yaml")));
+        FollowerRisk followerRisk = FollowerRisk.load(Path.of(risk));
+        BrokerAccount dryAccount = accounts.followers(group).stream().filter(a -> a.id() == dry).findFirst().orElseThrow();
+        FollowerSimulator.DayResult refused = new FollowerSimulator(dataSource, costs, followerRisk, 1e9)
+                .run(dryAccount, group, DAY);
+        assertThat(refused.reasons()).containsEntry("REJECTED_LINE_PAPER_ONLY", 1);
+        assertThat(jdbc.queryForObject("select count(*) from exec.position where broker_account_id = ?", Integer.class, dry))
+                .isZero();
+    }
+}
