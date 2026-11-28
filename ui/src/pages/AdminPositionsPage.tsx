@@ -11,8 +11,8 @@ import { ExitSheet, shareChoices } from "../mobile/PositionsScreen";
  * PAPER/LIVE from all trader/demo accounts"; plan 2026-11-20, phases A, B, D): every open position of every workspace and
  * account in one place, LIVE first, then PAPER, then the engine's own (read-only); a quote older than 10 s and a broker that
  * is not logged in in red; refreshed every 3 s. Per position Exit (the account page's exit sheet, with a reason), per
- * account "Exit all in this account" (no kill switch) and Flatten (kill switch), and Exit selected / Exit everything (one
- * typed confirmation with the count, LIVE first, paced per broker app, a result per position). Works in the phone shell.
+ * account "Exit all in this account" (no kill switch) and Flatten (kill switch), and Exit selected / Exit everything (a
+ * reason, then one click; no typed count since 24 Nov 2026; LIVE first, paced per broker app, a result per position). Works in the phone shell.
  *
  * 25 Nov 2026 (user: partial exits like the Overview's open positions, and a LIVE / PAPER choice): the book chosen (LIVE,
  * PAPER or both, remembered in this browser) decides what the page shows and what its exits act on; the server refuses a
@@ -362,7 +362,7 @@ const amount = (r: DeskPosition, lots: number | null) => lots == null
 
 /**
  * Exit selected / everything / all in one account: one reason, the kill switch after (on by default when a LIVE position
- * is in it, decision 2), the count typed ("EXIT 3 POSITIONS"), one key per opened sheet (a double tap or retry answers the
+ * is in it, decision 2), the count sent as "EXIT 3 POSITIONS" (no typing, user 24 Nov 2026), one key per opened sheet (a double tap or retry answers the
  * first result and sells nothing more). The server runs LIVE first (largest premium at risk first), paced per broker app.
  * 25 Nov 2026: the book chosen is said at the top and sent with it (the server refuses a position of the other book);
  * Exit selected may sell a part of each (a share or a number of lots); a LIVE position in it is confirmed by a tick that
@@ -404,17 +404,17 @@ function BatchSheet({ rows, title, kill, everything, partial, scope, onClose, on
   const [engineDone, setEngineDone] = useState<string | null>(null);
   const [globalDone, setGlobalDone] = useState<string | null>(null);
   const [reason, setReason] = useState("");
-  const [typed, setTyped] = useState("");
   const [liveOk, setLiveOk] = useState(false);
   const [key, setKey] = useState(newKey);
   const sending = useRef(false);
+  // sent, not typed (user 24 Nov 2026): the server checks it against the positions listed in the request, which are this
+  // sheet's snapshot (positions opened after the sheet opened are not in it); it no longer proves a person read the count
   const countPhrase = `EXIT ${sent.length} POSITIONS`;
-  const phrase = everything ? "EXIT EVERYTHING" : countPhrase;
   const choosePart = (p: Part) => {
     // review 25 Nov 2026: after an unclear result (the batch may have started) the request stays exactly as sent: a new
     // part would be a new key and a second batch selling again
     if (run.data || run.isPending || unknown) return;
-    setPart(p); setTyped(""); setLiveOk(false); setKey(newKey()); run.reset();
+    setPart(p); setLiveOk(false); setKey(newKey()); run.reset();
     if (!killTouched) setKillAfter(p.kind === "all" ? killDefault : false);
   };
   // review 20 Nov 2026: the batch runs in the background (a LIVE batch can outlast the proxy's 150 s); POST answers at
@@ -470,8 +470,8 @@ function BatchSheet({ rows, title, kill, everything, partial, scope, onClose, on
   }, [finished, onDone, client]);
   const unknown = run.error != null && !/^4\d\d:/.test((run.error as Error).message);
   const nothing = sent.length === 0 && !(everything && (withEngine || stopEngine || globalLive));
-  const ready = !run.isPending && !nothing && reason.trim() !== "" && typed.trim().toUpperCase() === phrase
-    && (liveRows.length === 0 || liveOk);
+  // the LIVE tick that names the accounts and quantities stays (25 Nov 2026): a click, not typing
+  const ready = !run.isPending && !nothing && reason.trim() !== "" && (liveRows.length === 0 || liveOk);
   const order = [...sent].sort((a, b) => (a.r.mode === "LIVE" ? 0 : 1) - (b.r.mode === "LIVE" ? 0 : 1)
     || b.r.premiumAtRisk - a.r.premiumAtRisk);
   const tint = (o: string) => o === "SOLD" ? "text-up" : o === "ALREADY_CLOSED" || o === "PENDING" || o === "RUNNING" ? "text-muted"
@@ -584,8 +584,6 @@ function BatchSheet({ rows, title, kill, everything, partial, scope, onClose, on
           )}
           <input className="min-h-11 rounded-lg border border-line bg-bg px-3 text-base" placeholder="Reason (each member is told)"
             value={reason} maxLength={300} onChange={(e) => setReason(e.target.value)} aria-label="Reason" />
-          <input className="min-h-11 rounded-lg border border-line bg-bg px-3 text-base uppercase" placeholder={`Type ${phrase}`}
-            autoCapitalize="characters" autoCorrect="off" value={typed} onChange={(e) => setTyped(e.target.value)} aria-label={`Type ${phrase}`} />
           {run.error && <p className="text-sm text-down">{(run.error as Error).message}</p>}
           {unknown && <p className="text-sm font-semibold text-warn">Not known whether the batch started. Do not sell by hand in the
             broker app; sending again answers with the same batch if it did.</p>}
@@ -606,12 +604,11 @@ function ScopeBadge({ scope }: { scope: DeskScope }) {
 
 /**
  * One engine position's exit (plan 2026-11-23 A1): the strategy's position on its index in that session, through the
- * session's order manager; a reason and the typed word EXIT. On SIGNAL-1 the follower copies are listed: they exit too.
+ * session's order manager; a reason, then the button. On SIGNAL-1 the follower copies are listed: they exit too.
  */
 function EngineExitSheet({ session, p, followers, scope, onClose, onDone }: { session: EngineSessionPositions; p: PositionRow;
   followers: DeskPosition[]; scope: DeskScope; onClose: () => void; onDone: () => void }) {
   const [reason, setReason] = useState("");
-  const [typed, setTyped] = useState("");
   const sending = useRef(false);
   const copies = followers.filter((f) => f.source === session.account && f.strategy === p.strategy && f.underlying === p.underlying);
   const exit = useMutation({
@@ -636,10 +633,8 @@ function EngineExitSheet({ session, p, followers, scope, onClose, onDone }: { se
             : "Followers holding this trade exit too (none open on the desk now)."}</p>}
           <input className="min-h-11 rounded-lg border border-line bg-bg px-3 text-base" placeholder="Reason (audited)"
             value={reason} maxLength={300} onChange={(e) => setReason(e.target.value)} aria-label="Reason" />
-          <input className="min-h-11 rounded-lg border border-line bg-bg px-3 text-base uppercase" placeholder="Type EXIT"
-            autoCapitalize="characters" autoCorrect="off" value={typed} onChange={(e) => setTyped(e.target.value)} aria-label="Type EXIT" />
           {exit.error && <p className="text-sm text-down">{(exit.error as Error).message}</p>}
-          <Big kind="danger" disabled={typed.trim().toUpperCase() !== "EXIT" || reason.trim().length < 3 || exit.isPending}
+          <Big kind="danger" disabled={reason.trim().length < 3 || exit.isPending}
             onClick={() => { if (!sending.current) { sending.current = true; exit.mutate(); } }}>
             {exit.isPending ? "Exiting…" : "Exit now"}</Big>
           <Big onClick={onClose}>Cancel</Big>
@@ -745,10 +740,9 @@ function TargetSheet({ rows, title, scope, onClose, onDone }: { rows: DeskPositi
   );
 }
 
-/** Flatten one account: its kill switch, broker stops off, every open position sold now (typed FLATTEN, a reason). */
+/** Flatten one account: its kill switch, broker stops off, every open position sold now (a reason, then the button). */
 function FlattenSheet({ accountId, account, mode, open, onClose, onDone }: { accountId: number; account: string; mode: string;
   open: number; onClose: () => void; onDone: () => void }) {
-  const [typed, setTyped] = useState("");
   const [reason, setReason] = useState("");
   const sending = useRef(false);
   const flatten = useMutation({
@@ -767,10 +761,8 @@ function FlattenSheet({ accountId, account, mode, open, onClose, onDone }: { acc
             sells all {open} open position{open === 1 ? "" : "s"} now. The switch stays until it is released.</p>
           <input className="min-h-11 rounded-lg border border-line bg-bg px-3 text-base" placeholder="Reason (the member is told)"
             value={reason} maxLength={300} onChange={(e) => setReason(e.target.value)} aria-label="Reason" />
-          <input className="min-h-11 rounded-lg border border-line bg-bg px-3 text-base uppercase" placeholder="Type FLATTEN"
-            autoCapitalize="characters" autoCorrect="off" value={typed} onChange={(e) => setTyped(e.target.value)} aria-label="Type FLATTEN" />
           {flatten.error && <p className="text-sm text-down">{(flatten.error as Error).message}</p>}
-          <Big kind="danger" disabled={typed.trim().toUpperCase() !== "FLATTEN" || reason.trim() === "" || flatten.isPending}
+          <Big kind="danger" disabled={reason.trim() === "" || flatten.isPending}
             onClick={() => { if (!sending.current) { sending.current = true; flatten.mutate(); } }}>
             {flatten.isPending ? "Flattening…" : "Flatten now"}</Big>
           <Big onClick={onClose}>Cancel</Big>

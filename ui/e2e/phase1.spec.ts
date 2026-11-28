@@ -61,7 +61,7 @@ test("Positions: half exit with a preview, one sale per sheet even on a double t
   expect((exits[0].body as { key: string }).key).toMatch(/.{8,}/);
 });
 
-test("Positions: a risky sale needs EXIT typed; All sends no quantity", async ({ page }) => {
+test("Positions: a risky sale shows its warning and sells on one tap (no typed EXIT); All sends no quantity", async ({ page }) => {
   const m = await mock(page);
   m.warnings.push("Spread 6 % of the bid: the sale may fill well below it.");
   await page.goto("/positions");
@@ -69,21 +69,19 @@ test("Positions: a risky sale needs EXIT typed; All sends no quantity", async ({
   const sheet = page.getByRole("dialog", { name: /Exit NIFTY 24650 CE/ });
   await expect(sheet.getByText("Spread 6 %")).toBeVisible();
   const go = sheet.getByRole("button", { name: /^Exit all/ });
-  await expect(go).toBeDisabled();
-  await sheet.getByLabel("Type EXIT to confirm").fill("exit");
+  await expect(sheet.getByLabel("Type EXIT to confirm")).toHaveCount(0);
   await expect(go).toBeEnabled();
   await go.click();
   await expect(sheet.getByText("sold 195 at 141.60")).toBeVisible();
   expect(m.posts.filter((x) => x.url.endsWith("/exit"))[0].body).toMatchObject({ quantity: null });
 });
 
-test("Positions: Flatten needs FLATTEN typed", async ({ page }) => {
+test("Positions: Flatten on one tap (no typed FLATTEN)", async ({ page }) => {
   const m = await mock(page);
   await page.goto("/positions");
   await page.getByRole("button", { name: "Flatten ZERODHA-1…" }).click();
   const sheet = page.getByRole("dialog", { name: "Flatten ZERODHA-1" });
-  await expect(sheet.getByRole("button", { name: "Flatten now" })).toBeDisabled();
-  await sheet.getByLabel("Type FLATTEN to confirm").fill("FLATTEN");
+  await expect(sheet.getByLabel("Type FLATTEN to confirm")).toHaveCount(0);
   await sheet.getByRole("button", { name: "Flatten now" }).click();
   await expect(sheet.getByText("sold 390")).toBeVisible();
   expect(m.posts.filter((x) => x.url.endsWith("/flatten"))).toHaveLength(1);
@@ -125,7 +123,30 @@ test("Positions: Exit waits for the preview (no risky sale before its warnings a
   await expect(sheet.getByText("Getting the price…")).toBeVisible();
   await expect(sheet.getByRole("button", { name: /^Exit all/ })).toBeDisabled();
   await expect(sheet.getByText("Spread 6 %")).toBeVisible();
-  await expect(sheet.getByRole("button", { name: /^Exit all/ })).toBeDisabled();     // now it needs EXIT typed
+  await expect(sheet.getByRole("button", { name: /^Exit all/ })).toBeEnabled();      // warning on screen, then one tap
+});
+
+test("Positions: a reopened sheet waits for a new preview (no sale on the last sheet's cached price)", async ({ page }) => {
+  await mock(page);
+  await page.goto("/positions");
+  await page.getByRole("button", { name: "Exit…" }).click();
+  let sheet = page.getByRole("dialog", { name: /Exit NIFTY 24650 CE/ });
+  await expect(sheet.getByRole("button", { name: /^Exit all/ })).toBeEnabled();
+  await sheet.getByRole("button", { name: "Cancel" }).click();
+  await page.route("**/api/execution/accounts/1/positions/87/exit-preview*", async (route) => {
+    await new Promise((r) => setTimeout(r, 1_500));
+    await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ positionId: 87, symbol: "x",
+      mode: "LIVE", open: 390, lotSize: 65, quantity: 390, lots: 6, remaining: 0, entry: 147.25, price: 120.5, priceFrom: "bid",
+      gross: -10600, net: -10640, orders: 1, how: "x", warnings: ["Spread 9 %"], typeToConfirm: true }) });
+  });
+  await page.getByRole("button", { name: "Exit…" }).click();
+  sheet = page.getByRole("dialog", { name: /Exit NIFTY 24650 CE/ });
+  await expect(sheet.getByText("Getting the price…")).toBeVisible();
+  await expect(sheet.getByRole("button", { name: /^Exit all/ })).toBeDisabled();
+  await expect(sheet.getByText("Spread 9 %")).toBeVisible();
+  await expect(sheet.getByText("Big or risky sale", { exact: false })).toBeVisible();
+  await expect(sheet.getByText("120.50", { exact: false })).toBeVisible();
+  await expect(sheet.getByRole("button", { name: /^Exit all/ })).toBeEnabled();
 });
 
 test("Positions: after an unknown outcome the lots are locked and Retry resends the same key", async ({ page }) => {

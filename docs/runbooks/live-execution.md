@@ -123,9 +123,9 @@ The page shows:
 
 - the worker's heartbeat;
 - each follower account: broker, mode, session, allocation, route, last turn and result;
-- Kill, "Logged in" (marks the session ACTIVE) and Flatten (type FLATTEN) per account;
+- Kill, "Logged in" (marks the session ACTIVE) and Flatten per account (Flatten, then Confirm within 8 s; no typed word since 24 Nov 2026);
 - kill switches: list, release, engage by account, strategy, contract, or every LIVE account (admin);
-- Flatten all (type FLATTEN ALL);
+- Flatten all (Flatten all accounts, then Confirm);
 - the audit log, filterable by account.
 
 ```bash

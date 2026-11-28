@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { useNavigate } from "react-router";
 import { useWorkspace } from "../workspace";
 import {
@@ -288,26 +288,43 @@ function GlobalLivePanel({ onDone }: { onDone: (text: string, ok: boolean) => vo
   );
 }
 
-/** A destructive action that needs its word typed before it is sent. */
-function TypedConfirm({ word, label, busy, onConfirm, requireReason }: {
-  word: string; label: string; busy: boolean; onConfirm: (reason: string) => void;
+/** A destructive action: one click arms it, a second click on "Confirm" sends it (user 24 Nov 2026: no typed word). */
+function ClickConfirm({ label, busy, onConfirm, requireReason }: {
+  label: string; busy: boolean; onConfirm: (reason: string) => void;
   /** review 20 Nov 2026: the platform admin and SUPPORT say why (the server refuses a blank reason; members are told) */
   requireReason?: boolean;
 }) {
-  const [typed, setTyped] = useState("");
+  const [armed, setArmed] = useState(false);
   const [reason, setReason] = useState("");
+  // Confirm appears where the first button was: it takes clicks only after 600 ms (a double click never flattens), and an
+  // armed Confirm left alone disarms after 8 s (a click minutes later must not flatten anything)
+  const [live, setLive] = useState(false);
+  const missingReason = requireReason === true && reason.trim() === "";
+  useEffect(() => {
+    if (!armed) { setLive(false); return; }
+    const on = setTimeout(() => setLive(true), 600);
+    const off = setTimeout(() => setArmed(false), 8_000);
+    return () => { clearTimeout(on); clearTimeout(off); };
+  }, [armed]);
   return (
     <div className="flex flex-wrap items-center gap-2">
-      <input className="w-40 rounded border border-line bg-bg px-2 py-1 text-sm" placeholder={`type ${word}`}
-        value={typed} onChange={(e) => setTyped(e.target.value)} />
       <input className="w-48 rounded border border-line bg-bg px-2 py-1 text-sm"
         placeholder={requireReason ? "reason (required: the members are told)" : "reason"}
         value={reason} onChange={(e) => setReason(e.target.value)} />
-      <button className="rounded bg-down px-3 py-1 text-sm font-semibold text-white disabled:opacity-40"
-        disabled={typed !== word || busy || (requireReason === true && reason.trim() === "")}
-        onClick={() => { onConfirm(reason.trim() || "manual"); setTyped(""); }}>
-        {busy ? "Working…" : label}
-      </button>
+      {!armed ? (
+        <button className="rounded bg-down px-3 py-1 text-sm font-semibold text-white disabled:opacity-40"
+          disabled={busy || missingReason} onClick={() => setArmed(true)}>
+          {busy ? "Working…" : label}
+        </button>
+      ) : (
+        <>
+          <button className="rounded bg-down px-3 py-1 text-sm font-semibold text-white ring-2 ring-down/40 disabled:opacity-40"
+            disabled={!live || busy || missingReason} onClick={() => { onConfirm(reason.trim() || "manual"); setArmed(false); }}>
+            Confirm: {label}
+          </button>
+          <button className="rounded border border-line px-3 py-1 text-sm" onClick={() => setArmed(false)}>Cancel</button>
+        </>
+      )}
     </div>
   );
 }
@@ -571,7 +588,8 @@ export function AccountsPage() {
               Flatten <span className="font-semibold">{names.get(flattenFor)}</span>: stops its entries (kill switch), takes
               each position's broker stop off, then sells every open position now.
             </p>
-            <TypedConfirm word="FLATTEN" label="Flatten account" busy={act.isPending} requireReason={adminOrSupport} onConfirm={(reason) =>
+            {/* review 24 Nov 2026: one per account, so an armed Confirm (or a reason) never carries to another account */}
+            <ClickConfirm key={flattenFor} label={`Flatten ${names.get(flattenFor) ?? "account"}`} busy={act.isPending} requireReason={adminOrSupport} onConfirm={(reason) =>
               act.mutate({ path: `/api/execution/accounts/${flattenFor}/flatten`, body: { confirm: "FLATTEN", reason },
                 done: `${names.get(flattenFor)} flattened` })} />
           </div>
@@ -603,7 +621,7 @@ export function AccountsPage() {
           Every follower account you may act on{several ? ` (${acting.map((t) => t.name).join(", ")})` : ""}: kill switch,
           broker stops off, every open position sold.
         </p>
-        <TypedConfirm word="FLATTEN ALL" label="Flatten all accounts" busy={act.isPending} requireReason={adminOrSupport} onConfirm={(reason) =>
+        <ClickConfirm label="Flatten all accounts" busy={act.isPending} requireReason={adminOrSupport} onConfirm={(reason) =>
           act.mutate({ path: "/api/execution/flatten-all", body: { confirm: "FLATTEN ALL", reason }, done: "flatten all done" })} />
       </Panel>
       </>}

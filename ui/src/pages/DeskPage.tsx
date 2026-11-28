@@ -294,11 +294,10 @@ function Orders() {
 
 function ExitSheet({ order, onClose, onDone }: { order: DeskOrder; onClose: () => void; onDone: () => void }) {
   const [reason, setReason] = useState("");
-  const [typed, setTyped] = useState("");
   const sending = useRef(false);
   const exit = useMutation({
     mutationFn: () => postJson<{ lines: string[] }>(`/api/execution/desk/orders/${order.id}/exit`, { reason: reason.trim(),
-      confirm: typed.trim() }),
+      confirm: "EXIT" }),       // user 24 Nov 2026: the button is the confirmation, nothing typed
     onSettled: () => { sending.current = false; onDone(); },
   });
   return (
@@ -315,10 +314,8 @@ function ExitSheet({ order, onClose, onDone }: { order: DeskOrder; onClose: () =
             run.</p>
           <input className={field} placeholder="Reason (audited)" value={reason} maxLength={300}
             onChange={(e) => setReason(e.target.value)} aria-label="Reason" />
-          <input className={`${field} uppercase`} placeholder="Type EXIT" autoCapitalize="characters" autoCorrect="off" value={typed}
-            onChange={(e) => setTyped(e.target.value)} aria-label="Type EXIT" />
           {exit.error && <p className="text-sm text-down">{plainError(exit.error)}</p>}
-          <Big kind="danger" disabled={typed.trim().toUpperCase() !== "EXIT" || reason.trim().length < 3 || exit.isPending}
+          <Big kind="danger" disabled={reason.trim().length < 3 || exit.isPending}
             onClick={() => { if (!sending.current) { sending.current = true; exit.mutate(); } }}>
             {exit.isPending ? "Exiting…" : "Exit all holders"}</Big>
           <Big onClick={onClose}>Cancel</Big>

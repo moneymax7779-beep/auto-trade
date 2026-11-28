@@ -259,12 +259,14 @@ function PositionActions({ accountId, p, paper, reasonRequired, canTarget }: { a
   const [done, setDone] = useState<string | null>(null);
   const refresh = () => client.invalidateQueries({ queryKey: ["live-book", accountId] });
   const base = `/api/execution/accounts/${accountId}/positions/${p.id}`;
-  // the exit sheet (17 Nov 2026, phase 2): how many lots, a preview of the sale, typed EXIT when it is big or risky,
-  // and one key per opened sheet so a double click or a retry never sells twice
+  // the exit sheet (17 Nov 2026, phase 2): how many lots, a preview of the sale, and one key per opened sheet so a
+  // double click or a retry never sells twice. User 24 Nov 2026: no typed EXIT; the red button sells (warnings shown)
   const allLots = p.lotSize ? Math.max(1, Math.round(p.quantity / p.lotSize)) : 1;
   const [lots, setLots] = useState(allLots);
-  const [typed, setTyped] = useState("");
   const [key, setKey] = useState("");
+  // review 24 Nov 2026: this component stays mounted, so its preview query keeps the last sheet's answer; with no typed
+  // EXIT the sale must wait for a preview fetched after this sheet opened (no click on a minutes-old price or warnings)
+  const [openedAt, setOpenedAt] = useState(0);
   // review 17 Nov 2026: All sends no quantity (everything that is open), never a computed lot count
   const all = !p.lotSize || lots >= allLots;
   const qty: number | undefined = all ? undefined : lots * p.lotSize!;
@@ -281,12 +283,13 @@ function PositionActions({ accountId, p, paper, reasonRequired, canTarget }: { a
     onSettled: refresh,
   });
   const openExit = () => {
-    exit.reset(); setLots(allLots); setTyped(""); newKey();
+    exit.reset(); setLots(allLots); newKey(); setOpenedAt(Date.now());
     setMode("exit");
   };
-  const pv = preview.data;
-  // review 17 Nov 2026: a failed preview never blocks the exit; it asks for the typed EXIT instead
-  const mustType = preview.error != null || (pv != null && (pv.typeToConfirm || (paper === true && pv.warnings.length > 0)));
+  // only answers from this opening count (a stale answer shows as "Pricing…")
+  const pv = preview.data != null && preview.dataUpdatedAt >= openedAt ? preview.data : undefined;
+  // review 17 Nov 2026: a failed preview never blocks the exit
+  const previewError = preview.error != null && preview.errorUpdatedAt >= openedAt ? preview.error as Error : null;
   const needsReason = reasonRequired === true || pv?.reasonRequired === true;
   const hand = useMutation({
     mutationFn: () => postJson<{ result: string }>(`${base}/hand-exit`, { price: Number(price), at, unchecked }),
@@ -333,7 +336,7 @@ function PositionActions({ accountId, p, paper, reasonRequired, canTarget }: { a
                 onChange={(e) => setLots(Math.max(1, Math.min(allLots, Math.floor(Number(e.target.value) || 1))))}
                 className="num w-16 rounded border border-line bg-white px-2 py-1 text-sm text-text" /></label>}
           </div>
-          {preview.error ? <div className="text-rose-800">No preview ({(preview.error as Error).message}): you can still exit; type EXIT to confirm.</div> : !pv ? <div className="text-muted">Pricing…</div> : (
+          {previewError ? <div className="text-rose-800">No preview ({previewError.message}): you can still exit.</div> : !pv ? <div className="text-muted">Pricing…</div> : (
             <table className="w-full max-w-xl text-sm">
               <tbody>
                 <tr><td className="py-0.5 pr-3 text-muted">Sell</td><td className="num">{lotsText(pv.quantity, pv.lotSize)}{pv.remaining > 0 ? ` · ${pv.remaining.toLocaleString("en-IN")} stay open` : " · closes the position"}</td></tr>
@@ -347,6 +350,7 @@ function PositionActions({ accountId, p, paper, reasonRequired, canTarget }: { a
               </tbody>
             </table>
           )}
+          {pv?.typeToConfirm && <div className="font-semibold text-amber-900">Big or risky sale: check the price and warnings before you press Exit.</div>}
           {pv && pv.warnings.length > 0 && (
             <ul className="list-disc pl-5 text-amber-900">{pv.warnings.map((w) => <li key={w}>{w}</li>)}</ul>
           )}
@@ -365,15 +369,11 @@ function PositionActions({ accountId, p, paper, reasonRequired, canTarget }: { a
           {needsReason && <input placeholder="Reason (the member is told)" value={reason} maxLength={300}
             onChange={(e) => setReason(e.target.value)} className="w-full max-w-xl rounded border border-rose-300 bg-white px-2 py-1 text-sm" />}
           <div className="flex flex-wrap items-center gap-2">
-            {mustType && <input placeholder="type EXIT" value={typed} onChange={(e) => setTyped(e.target.value)}
-              className="w-28 rounded border border-rose-300 bg-white px-2 py-1 text-sm" />}
             <button className={`${btn} border-rose-500 bg-rose-600 text-white hover:bg-rose-700`}
-              disabled={exit.isPending || (!pv && !preview.error) || (mustType && typed !== "EXIT") || pv?.refusal != null
+              disabled={exit.isPending || (!pv && !previewError) || pv?.refusal != null
                 || (needsReason && reason.trim() === "")}
               onClick={() => exit.mutate()}>{exit.isPending ? "Selling…" : `Exit ${Math.min(lots, allLots)} lot${Math.min(lots, allLots) === 1 ? "" : "s"} now`}</button>
             <button className={`${btn} border-line bg-white`} disabled={exit.isPending} onClick={() => setMode("idle")}>Cancel</button>
-            {mustType && <span className="text-xs text-muted">{preview.error ? "No preview: type EXIT to confirm."
-              : pv?.typeToConfirm ? "Big or risky sale: type EXIT to confirm." : "The price is not a fresh bid: type EXIT to confirm."}</span>}
           </div>
           {exit.error && <div className="text-rose-800">Not sold: {(exit.error as Error).message}</div>}
         </div>

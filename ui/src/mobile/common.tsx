@@ -64,6 +64,19 @@ export function ModeBadge({ mode }: { mode: string | null | undefined }) {
   );
 }
 
+/**
+ * False for the first {@code ms} after mount (review 24 Nov 2026): with no typed word, the second tap of a double tap on
+ * the button that opened a sheet must not land on the sheet's sell button.
+ */
+export function useArmed(ms = 600): boolean {
+  const [armed, setArmed] = useState(false);
+  useEffect(() => {
+    const t = setTimeout(() => setArmed(true), ms);
+    return () => clearTimeout(t);
+  }, [ms]);
+  return armed;
+}
+
 /** A full-width button sized for a thumb (44 px). */
 export function Big({ children, onClick, kind = "plain", disabled, type = "button" }: {
   children: ReactNode; onClick?: () => void; kind?: "plain" | "primary" | "danger"; disabled?: boolean;
