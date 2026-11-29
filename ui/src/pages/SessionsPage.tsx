@@ -10,6 +10,7 @@ import { type ChartLine, TimelineChart } from "../components/TimelineChart";
 import { ErrorNote, Loading, Panel, Pnl, StageBadge, Table } from "../components/ui";
 import { chartTrades, TradesTable } from "../components/TradesTable";
 import { compactRupees } from "../components/TimelineChart";
+import { type PickOption, PickList } from "../components/PickList";
 import { STRATEGY_INFO, strategyShort } from "../components/strategies";
 import { EMA9_COLOR, EMA20_3M_COLOR, StructureTogglesBar, useStructureToggles } from "../components/structure";
 
@@ -93,20 +94,41 @@ function groupRuns(sessions: SessionRow[]): { rows: SessionRow[]; runOf: Run[] }
 /** A run's dropdown value: everything the sessions filter needs. */
 const runValue = (r: SessionRunRow) => [r.mode, r.code_version, r.strategy_id, r.config_key, r.data].join("|");
 
-/** "zq3 · QP v4 · risk v17 · ticks · 27 days 2026-09-02 – 2026-10-16 · +₹9.62L" */
-function runLabel(r: SessionRunRow): string {
+/**
+ * A run in the run picker: title "zq3 · QP v4 · ticks · 27 days 2026-09-02 – 2026-10-16" ("8 strategies" for a set), the net on the right, and the
+ * strategies and risk file as the wrapped second line ("QP v4 · risk v17"; a set lists every strategy).
+ */
+function runOption(r: SessionRunRow): PickOption {
   const tags = configTags(r);
   const what = r.mode === "PAPER_LIVE" ? "Live PAPER" : r.data === "bars" ? "bars" : "ticks";
   const days = r.date_from === r.date_to ? r.date_from : `${r.date_from} – ${r.date_to}`;
-  return [r.code_version, tags.strategies.join(" + ") || r.strategy_id, tags.risk, what,
-    `${r.days} day${r.days === 1 ? "" : "s"} ${days}`, compactRupees(Number(r.net))].filter(Boolean).join(" · ");
+  const n = tags.strategies.length;
+  const net = Number(r.net);
+  return {
+    value: runValue(r),
+    title: [r.code_version, n > 1 ? `${n} strategies` : tags.strategies[0] ?? r.strategy_id, what,
+      `${r.days} day${r.days === 1 ? "" : "s"} ${days}`].join(" · "),
+    right: compactRupees(net),
+    tone: net > 0 ? "up" : net < 0 ? "down" : undefined,
+    detail: [tags.strategies.join(" + ") || r.strategy_id, tags.risk].filter(Boolean).join(" · "),
+  };
 }
 
-/** The strategy dropdown's label for a strategy set ("Quiet positioning", or "6 strategies: ETR + MAC + …"). */
+/** The strategy dropdown's label for a strategy set ("Quiet positioning", or "6 strategies"). */
 function strategyLabel(id: string): string {
   const ids = id.split("+").filter(Boolean);
   if (ids.length === 1) return STRATEGY_INFO[id]?.name ?? id;
-  return `${ids.length} strategies: ${ids.map(strategyShort).join(" + ")}`;
+  return `${ids.length} strategies`;
+}
+
+/** A strategy (or strategy set) in the strategy picker; a set lists its members on the second line. */
+function strategyOption(id: string, runs: number): PickOption {
+  const ids = id.split("+").filter(Boolean);
+  return {
+    value: id,
+    title: `${strategyLabel(id)} (${runs} run${runs === 1 ? "" : "s"})`,
+    detail: ids.length > 1 ? ids.map(strategyShort).join(" + ") : undefined,
+  };
 }
 
 export function SessionsPage() {
@@ -130,7 +152,8 @@ export function SessionsPage() {
   const strategies = useMemo(() => {
     const count = new Map<string, number>();
     for (const r of runList.data ?? []) count.set(r.strategy_id, (count.get(r.strategy_id) ?? 0) + 1);
-    return [...count].sort((a, b) => strategyLabel(a[0]).localeCompare(strategyLabel(b[0])));
+    const label = (id: string) => strategyOption(id, 0).title + (strategyOption(id, 0).detail ?? "");
+    return [...count].sort((a, b) => label(a[0]).localeCompare(label(b[0])));
   }, [runList.data]);
   const runChoices = (runList.data ?? []).filter((r) => !pickedStrategy || r.strategy_id === pickedStrategy);
   // a run picked from a bookmark that is no longer among the newest runs still shows as selected
@@ -143,18 +166,17 @@ export function SessionsPage() {
   };
   const filters = (
     <div className="flex flex-wrap items-center gap-2 text-sm">
-      <select aria-label="Strategy" value={pickedStrategy} onChange={(e) => pick(e.target.value, "")}
-        className="min-w-0 max-w-[calc(100vw-4.5rem)] sm:max-w-72 rounded border border-line bg-panel px-2 py-1">
-        <option value="">All strategies</option>
-        {strategies.map(([id, n]) => <option key={id} value={id}>{strategyLabel(id)} ({n} run{n === 1 ? "" : "s"})</option>)}
-      </select>
-      <select aria-label="Run" value={pickedRun} onChange={(e) => pick(pickedStrategy, e.target.value)}
-        className="min-w-0 max-w-[calc(100vw-4.5rem)] sm:max-w-[36rem] rounded border border-line bg-panel px-2 py-1">
-        <option value="">{pickedStrategy ? "All runs of this strategy" : "Newest sessions (all runs)"}</option>
-        {runList.isError && <option value="" disabled>Run list unavailable</option>}
-        {pickedMissing && <option value={pickedRun}>{`${pickedRun.split("|")[1]} · run from the link (not in the run list)`}</option>}
-        {runChoices.map((r) => <option key={runValue(r)} value={runValue(r)}>{runLabel(r)}</option>)}
-      </select>
+      <PickList ariaLabel="Strategy" value={pickedStrategy} onChange={(v) => pick(v, "")} placeholder="All strategies"
+        options={strategies.map(([id, n]) => strategyOption(id, n))}
+        className="max-w-[calc(100vw-4.5rem)] sm:max-w-72" />
+      <PickList ariaLabel="Run" value={pickedRun} onChange={(v) => pick(pickedStrategy, v)}
+        placeholder={pickedStrategy ? "All runs of this strategy" : "Newest sessions (all runs)"}
+        options={[
+          ...(runList.isError ? [{ value: "__error", title: "Run list unavailable", disabled: true }] : []),
+          ...(pickedMissing ? [{ value: pickedRun, title: `${pickedRun.split("|")[1]} · run from the link (not in the run list)` }] : []),
+          ...runChoices.map(runOption),
+        ]}
+        className="max-w-[calc(100vw-4.5rem)] sm:max-w-[36rem]" />
       {(pickedRun || pickedStrategy) && (
         <button type="button" onClick={() => pick("", "")} className="rounded border border-line px-2 py-1 text-muted hover:text-text">
           Clear
