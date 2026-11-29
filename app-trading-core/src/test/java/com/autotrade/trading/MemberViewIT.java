@@ -24,7 +24,7 @@ import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
 
 /**
- * The owner's member switch (V57, 28 Nov 2026; per trader V62, 29 Nov 2026): each trader off until set, each change
+ * The owner's member switch (V57, 28 Nov 2026; per trader V61, 29 Nov 2026): each trader off until set, each change
  * recorded, read again within 5 s elsewhere.
  */
 @Testcontainers(disabledWithoutDocker = true)
@@ -51,7 +51,7 @@ class MemberViewIT {
         config.setUsername(postgres.getUsername());
         config.setPassword(postgres.getPassword());
         db = new HikariDataSource(config);
-        // the V57 global switch turned on before V62, kept as history (and checked to grant nobody)
+        // the V57 global switch turned on before V61, kept as history (and checked to grant nobody)
         Flyway.configure().dataSource(db).locations("classpath:db/migration").target("60").load().migrate();
         new JdbcTemplate(db).update("insert into acct.member_view_change (full_view, changed_by) values (true, 'satya')");
         Flyway.configure().dataSource(db).locations("classpath:db/migration").load().migrate();
@@ -117,7 +117,7 @@ class MemberViewIT {
         JdbcTemplate jdbc = new JdbcTemplate(db);
         jdbc.update("delete from acct.member_view_change where member is not null");
         assertThat(jdbc.queryForObject("select count(*) from acct.member_view_change where member is null and full_view",
-                Integer.class)).as("the V57 global switch, left on before V62").isEqualTo(1);
+                Integer.class)).as("the V57 global switch, left on before V61").isEqualTo(1);
         Hand clock = new Hand();
         MemberView view = new MemberView(jdbc, clock);
         assertThat(view.fullView("demo")).as("the old global row counts for nobody").isFalse();

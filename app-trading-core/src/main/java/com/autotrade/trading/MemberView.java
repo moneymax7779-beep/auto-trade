@@ -22,7 +22,7 @@ import org.springframework.stereotype.Component;
 /**
  * The owner's switch for what each trader (member) login sees (user 28 Nov 2026: "create a flag or toggle for the owner to
  * enable so that trader accounts can see what exactly owner/primary account can see"; V57), set per trader since
- * 29 Nov 2026 (user: "This flag has to be specific to a trader, should not be global"; V62).
+ * 29 Nov 2026 (user: "This flag has to be specific to a trader, should not be global"; V61).
  * <ul>
  *   <li>Off (the default for every trader, and whenever their setting cannot be read): the trader sees the index chart and
  *       the trades only, as since 10 Nov 2026.</li>
