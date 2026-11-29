@@ -38,6 +38,8 @@ export function MemberViewSwitch() {
   const rows: Row[] = [];
   const seen = new Set<string>();
   for (const t of members.data ?? []) {
+    // the owner's own workspace (they are its ADMIN): its logins are the owner's, not traders (e.g. local-owner)
+    if (t.members.some((m) => m.role === "ADMIN" && m.username.trim().toLowerCase() === self)) continue;
     for (const m of t.members) {
       const login = m.username.trim().toLowerCase();
       if (m.role === "SUPPORT" || m.role === "ADMIN" || login === self || seen.has(login)) continue;
