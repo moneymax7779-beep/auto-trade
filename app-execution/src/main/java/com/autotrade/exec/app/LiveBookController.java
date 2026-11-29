@@ -409,7 +409,8 @@ class LiveBookController {
      * What an Exit of {@code quantity} (whole lots; default all) of one open position would do now (17 Nov 2026, phase 2):
      * the price it is estimated at (the captured bid, as the exit itself prices it), whether the bid's size covers it,
      * the spread and the quote's age, the sale's charges and net, how many orders the exchange's freeze quantity splits a
-     * LIVE sale into and how the broker order is worked, the warnings, and whether the trader must type EXIT. Read-only.
+     * LIVE sale into and how the broker order is worked, the warnings, and {@code typeToConfirm}: a big (over 5 lots) or
+     * risky LIVE sale, shown as a warning (no typed word since 24 Nov 2026; the field kept its name). Read-only.
      */
     @GetMapping("/api/execution/accounts/{id}/positions/{positionId}/exit-preview")
     Map<String, Object> exitPreview(@RequestHeader(value = Access.HEADER, required = false) String subject,

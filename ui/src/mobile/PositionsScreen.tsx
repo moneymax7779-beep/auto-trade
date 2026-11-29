@@ -5,7 +5,7 @@ import { get, postJson, type ExecutionAccount, type ExitCheck, type ExitPreview,
 import { PositionTarget } from "../components/PositionTarget";
 import { SpotTarget } from "../components/SpotTarget";
 import { activeAccounts, Big, Card, ErrorLine, Freshness, istTime, ModeBadge, Sheet, signed, tone, useAccess,
-  useAccounts } from "./common";
+  useAccounts, useArmed } from "./common";
 
 const newKey = () => (typeof crypto !== "undefined" && "randomUUID" in crypto ? crypto.randomUUID()
   : `${Date.now()}-${Math.random()}`);
@@ -127,7 +127,7 @@ function OpenCard({ accountId, p, mode, canAct, canTarget, reasonRequired }: { a
 
 /**
  * Sell all, half or a chosen number of whole lots. The preview (refreshed every 3 s) shows the price, estimate and the
- * server's warnings; a big or risky sale, or one without a preview, needs EXIT typed. One key per opened sheet: a double
+ * server's warnings; the red button sells (user 24 Nov 2026: no typed EXIT). One key per opened sheet: a double
  * tap or a retry after a timeout returns the first result and sells nothing more.
  */
 /**
@@ -149,8 +149,8 @@ export function ExitSheet({ accountId, p, mode, onClose, reasonRequired, title, 
   /** admin exit desk (20 Nov 2026): the caller is not the account's owner, so the exit says why (server-enforced) */
   reasonRequired?: boolean; title?: string; onDone?: () => void;
   /**
-   * the account's name (the exit desk, 25 Nov 2026): a LIVE exit then always asks for the typed EXIT under a line that
-   * names the account, the quantity and LIVE
+   * the account's name (the exit desk, 25 Nov 2026): a LIVE exit then shows a line naming the account, the quantity and
+   * LIVE above the button (no typed EXIT since the user's 24 Nov request)
    */
   account?: string }) {
   const client = useQueryClient();
@@ -159,7 +159,10 @@ export function ExitSheet({ accountId, p, mode, onClose, reasonRequired, title, 
   const [lots, setLots] = useState(allLots);
   // review 25 Nov 2026: what is typed in the lots box, kept as typed (clearing it no longer snaps to 1 mid-edit)
   const [lotsText, setLotsText] = useState(String(allLots));
-  const [typed, setTyped] = useState("");
+  // review 24 Nov 2026: the query cache keeps a closed sheet's preview for minutes; with no typed EXIT only an answer
+  // fetched after this sheet opened enables the sale
+  const [openedAt] = useState(() => Date.now());
+  const settled = useArmed();
   const [key, setKey] = useState(newKey);
   const [done, setDone] = useState<string | null>(null);
   // review 17 Nov: after a failure whose outcome is unknown (5xx, timeout: the broker may have sold) the sheet keeps its
@@ -182,26 +185,25 @@ export function ExitSheet({ accountId, p, mode, onClose, reasonRequired, title, 
     onSettled: () => { sending.current = false; client.invalidateQueries({ queryKey: ["live-book", accountId] }); onDone?.(); },
   });
   const send = () => { if (sending.current) return; sending.current = true; exit.mutate(); };
-  const pv = preview.data;
-  const mustType = preview.error != null || (pv != null && (pv.typeToConfirm || pv.warnings.length > 0));
-  // review 17 Nov: not before the preview has answered (or failed), or a risky sale would skip its typed EXIT
-  const previewed = pv != null || preview.error != null;
+  const pv = preview.data != null && preview.dataUpdatedAt >= openedAt ? preview.data : undefined;
+  const previewError = preview.error != null && preview.errorUpdatedAt >= openedAt ? preview.error as Error : null;
+  // review 17 Nov: not before the preview has answered (or failed), so its warnings are on screen first
+  const previewed = pv != null || previewError != null;
   const needsReason = reasonRequired === true || pv?.reasonRequired === true;
   // a paper exit the server would refuse (no fresh quote) is not sent; a LIVE one with its broker down cannot reach it
   const blocked = pv?.refusal != null && !unknown;
   const shownMode = pv?.mode ?? mode;
-  // the desk (25 Nov 2026): real money is confirmed in words naming the account, the quantity and LIVE; a position
-  // entered LIVE asks for it too, whatever its account's exit route is now
+  // the desk (25 Nov 2026): real money is said in words naming the account, the quantity and LIVE (a position entered
+  // LIVE too, whatever its account's exit route is now); the button confirms (user 24 Nov 2026: no typed EXIT)
   const liveConfirm = account != null && (shownMode === "LIVE" || mode === "LIVE");
-  const typeIt = mustType || liveConfirm;
-  const ready = !exit.isPending && !blocked && (previewed || unknown) && (!typeIt || typed.trim().toUpperCase() === "EXIT")
+  const ready = settled && !exit.isPending && !blocked && (previewed || unknown)
     && (!needsReason || reason.trim().length > 0);
   const sellQty = pv?.quantity ?? (all ? p.quantity : lots * (p.lotSize ?? 1));
   const sellLots = pv?.lots ?? (all ? allLots : lots);
   const choose = (n: number) => {
     if (unknown) return;                                           // the first sale may have gone through
     const next = Math.max(1, Math.min(allLots, n));
-    setLots(next); setLotsText(String(next)); setTyped(""); exit.reset(); setKey(newKey());
+    setLots(next); setLotsText(String(next)); exit.reset(); setKey(newKey());
   };
   return (
     <Sheet title={title ?? `Exit ${p.symbol}`} onClose={onClose}>
@@ -244,6 +246,7 @@ export function ExitSheet({ accountId, p, mode, onClose, reasonRequired, title, 
               {pv.orders > 1 && <><dt className="text-muted">Orders</dt><dd className="text-right">{pv.orders} (freeze limit)</dd></>}
             </dl>
           )}
+          {pv?.typeToConfirm && <p className="text-sm font-semibold text-warn">Big or risky sale: check the price and warnings first.</p>}
           {pv?.warnings.map((w) => <p key={w} className="text-xs font-semibold text-warn">{w}</p>)}
           {pv?.preconditions && <Preconditions checks={pv.preconditions} />}
           {pv?.brokerDown && <p className="text-sm font-semibold text-down">{pv.brokerDown}</p>}
@@ -252,16 +255,12 @@ export function ExitSheet({ accountId, p, mode, onClose, reasonRequired, title, 
             <input className="min-h-11 rounded-lg border border-line bg-bg px-3 text-base" placeholder="Reason (the member is told)"
               value={reason} maxLength={300} onChange={(e) => setReason(e.target.value)} aria-label="Reason for this exit" />
           )}
-          {preview.error && <p className="text-xs text-down">No preview ({(preview.error as Error).message}). You can still exit: type EXIT.</p>}
+          {previewError && <p className="text-xs text-down">No preview ({previewError.message}). You can still exit.</p>}
           {liveConfirm && (
             <p className="rounded-lg border border-down bg-down/10 p-2 text-sm font-semibold text-down">
               LIVE · real money: sells {sellLots} lot{sellLots === 1 ? "" : "s"} ({sellQty} qty) of {p.symbol} in {account}
               {shownMode === "LIVE" ? " at the broker now" : ` (entered LIVE; this account's exit route is ${shownMode} now)`}
-              {all ? "" : `; ${allLots - lots === 1 ? "1 lot stays" : `${allLots - lots} lots stay`} open`}. Type EXIT to confirm.</p>
-          )}
-          {typeIt && (
-            <input className="min-h-11 rounded-lg border border-line bg-bg px-3 text-base uppercase" placeholder="Type EXIT to confirm"
-              autoCapitalize="characters" autoCorrect="off" value={typed} onChange={(e) => setTyped(e.target.value)} aria-label="Type EXIT to confirm" />
+              {all ? "" : `; ${allLots - lots === 1 ? "1 lot stays" : `${allLots - lots} lots stay`} open`}.</p>
           )}
           {exit.error && <p className="text-sm text-down">{(exit.error as Error).message}</p>}
           {unknown && <p className="text-sm font-semibold text-warn">The broker may have sold already. Check Positions before
@@ -294,12 +293,12 @@ export function Preconditions({ checks }: { checks: Partial<Record<string, ExitC
   );
 }
 
-/** Flatten: the account's kill switch, its broker stops off, then every open position sold now (typed FLATTEN). */
+/** Flatten: the account's kill switch, its broker stops off, then every open position sold now (one tap on Flatten now). */
 function FlattenSheet({ account, mode, open, onClose }: { account: ExecutionAccount; mode: string; open: number;
   onClose: () => void }) {
   const client = useQueryClient();
-  const [typed, setTyped] = useState("");
   const [done, setDone] = useState<string | null>(null);
+  const settled = useArmed();
   const sending = useRef(false);
   const flatten = useMutation({
     mutationFn: () => postJson<{ result: string[] }>(`/api/execution/accounts/${account.id}/flatten`,
@@ -316,10 +315,8 @@ function FlattenSheet({ account, mode, open, onClose }: { account: ExecutionAcco
         <div className="flex flex-col gap-3">
           <p className="text-sm"><ModeBadge mode={mode} /> Stops new entries on {account.name}, takes the broker stops off and
             sells all {open} open position{open === 1 ? "" : "s"} now. The stop stays until you release it.</p>
-          <input className="min-h-11 rounded-lg border border-line bg-bg px-3 text-base uppercase" placeholder="Type FLATTEN"
-            autoCapitalize="characters" autoCorrect="off" value={typed} onChange={(e) => setTyped(e.target.value)} aria-label="Type FLATTEN to confirm" />
           {flatten.error && <p className="text-sm text-down">{(flatten.error as Error).message}</p>}
-          <Big kind="danger" disabled={typed.trim().toUpperCase() !== "FLATTEN" || flatten.isPending || flatten.isSuccess}
+          <Big kind="danger" disabled={!settled || flatten.isPending || flatten.isSuccess}
             onClick={() => { if (!sending.current) { sending.current = true; flatten.mutate(); } }}>{flatten.isPending ? "Flattening…" : "Flatten now"}</Big>
           <Big onClick={onClose}>Cancel</Big>
         </div>
