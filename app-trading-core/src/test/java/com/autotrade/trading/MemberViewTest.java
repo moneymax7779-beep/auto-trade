@@ -25,6 +25,8 @@ class MemberViewTest {
             List.of(new SimpleGrantedAuthority("ROLE_OPERATOR")));
     private static final UsernamePasswordAuthenticationToken MEMBER = new UsernamePasswordAuthenticationToken("demo", "x",
             List.of(new SimpleGrantedAuthority("OIDC_USER")));
+    private static final UsernamePasswordAuthenticationToken RAVALI = new UsernamePasswordAuthenticationToken("ravali", "x",
+            List.of(new SimpleGrantedAuthority("OIDC_USER")));
 
     @Test
     void aMemberIsSignedInWithoutTheOperatorRole() {
@@ -54,7 +56,7 @@ class MemberViewTest {
         assertThat(new TradingController(runner, NONE).status(null).getBody()).containsKeys("strategy", "schedule");
     }
 
-    /** 28 Nov 2026: with the owner's member switch on, a member reads the strategy states too; never the account. */
+    /** 28 Nov 2026: with the owner's switch on for them, a member reads the strategy states too; never the account. */
     @Test
     void withTheOwnersSwitchOnAMemberReadsTheStrategyStatesToo() {
         SessionRunner runner = mock(SessionRunner.class);
@@ -74,6 +76,31 @@ class MemberViewTest {
                 .doesNotContainKeys("strategy", "capital", "killSwitches", "schedule");
         assertThat(MemberView.fixed(true).restricted(OIDC, MEMBER)).isFalse();
         assertThat(MemberView.fixed(false).restricted(NONE, MEMBER)).as("no login: the single owner").isFalse();
+    }
+
+    /** User 29 Nov 2026: "This flag has to be specific to a trader, should not be global". */
+    @Test
+    void theSwitchIsEachTradersOwn() {
+        SessionRunner runner = mock(SessionRunner.class);
+        TradingSession session = mock(TradingSession.class);
+        Map<String, Object> full = new LinkedHashMap<>();
+        for (String key : List.of("status", "session", "strategy", "capital")) {
+            full.put(key, key);
+        }
+        when(runner.current()).thenReturn(session);
+        when(session.status()).thenReturn(full);
+        when(runner.schedule()).thenReturn(Map.of("mode", "auto"));
+        MemberView onlyRavali = MemberView.fixed("Ravali");
+        TradingController trading = new TradingController(runner, OIDC, onlyRavali);
+        assertThat(trading.status(RAVALI).getBody()).containsOnlyKeys("status", "session", "strategy");
+        assertThat(trading.status(MEMBER).getBody()).containsOnlyKeys("status", "session");
+        assertThat(onlyRavali.restricted(OIDC, RAVALI)).isFalse();
+        assertThat(onlyRavali.restricted(OIDC, MEMBER)).isTrue();
+        assertThat(onlyRavali.restricted(OIDC, OPERATOR)).as("the owner always sees everything").isFalse();
+        assertThat(onlyRavali.restricted(OIDC, null)).as("nobody named: off").isTrue();
+        assertThat(onlyRavali.restricted(NONE, MEMBER)).as("no login: the single owner").isFalse();
+        assertThat(MemberView.key("  Ravali ")).isEqualTo("ravali");
+        assertThat(MemberView.key(" ")).isNull();
     }
 
     @Test

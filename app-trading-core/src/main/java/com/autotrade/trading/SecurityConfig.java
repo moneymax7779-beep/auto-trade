@@ -110,7 +110,7 @@ class SecurityConfig {
             "/api/live/ticks", "/api/oi-tape/days"};
 
     /**
-     * And, while the owner's member switch is on ({@link MemberView}), what the index pages' other panels read (user
+     * And, for a member the owner's switch is on for ({@link MemberView}, per trader), what the index pages' other panels read (user
      * 28 Nov 2026: "users should only see the index pages with all their panels"): day context, levels,
      * max pain, closing auction, OI tape and strike ladder, PCR, premium, ma-cross structure and, for a session the index
      * page shows ({@link MemberSessions}), its strategies' end states, trade context and minute inspector. Nothing of the
@@ -159,7 +159,7 @@ class SecurityConfig {
                         .requestMatchers(HttpMethod.POST, OPERATOR_POSTS).hasAuthority(auth.operatorAuthority())
                         .requestMatchers(MEMBER_APIS).authenticated()
                         .requestMatchers(HttpMethod.GET, MEMBER_CHART_GETS).authenticated()
-                        // the owner's switch (28 Nov 2026): while on, a signed-in member reads the index pages' panels too
+                        // the owner's switch (28 Nov 2026, per trader 29 Nov): a member it is on for reads the index pages' panels too
                         .requestMatchers(HttpMethod.GET, FULL_VIEW_GETS)
                         .access(operatorOrFullView(auth.operatorAuthority(), memberView.getIfAvailable(() -> MemberView.fixed(false))))
                         .requestMatchers("/api/**", "/actuator/**").hasAuthority(auth.operatorAuthority())
@@ -189,8 +189,8 @@ class SecurityConfig {
     }
 
     /**
-     * A read on the index pages' panels: the operator always; any other signed-in user only while the owner's member switch is
-     * on ({@link MemberView}). Anonymous never.
+     * A read on the index pages' panels: the operator always; any other signed-in user only while the owner's switch for that
+     * user is on ({@link MemberView}, per trader). Anonymous never.
      */
     static org.springframework.security.authorization.AuthorizationManager<
             org.springframework.security.web.access.intercept.RequestAuthorizationContext> operatorOrFullView(
@@ -200,7 +200,9 @@ class SecurityConfig {
             boolean signedIn = a != null && a.isAuthenticated()
                     && !(a instanceof org.springframework.security.authentication.AnonymousAuthenticationToken);
             boolean operator = signedIn && a.getAuthorities().stream().anyMatch(g -> operatorAuthority.equals(g.getAuthority()));
-            return new org.springframework.security.authorization.AuthorizationDecision(operator || (signedIn && view.fullView()));
+            // the member's own setting (per trader, 29 Nov 2026): one trader turned on lets no other trader in
+            return new org.springframework.security.authorization.AuthorizationDecision(operator
+                    || (signedIn && view.fullView(a.getName())));
         };
     }
 
