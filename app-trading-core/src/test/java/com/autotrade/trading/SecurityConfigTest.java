@@ -317,20 +317,23 @@ class SecurityConfigTest {
         }
     }
 
-    /** The owner's member switch turned on (28 Nov 2026), with its controller. */
+    /**
+     * The owner's member switch (28 Nov 2026), per trader (29 Nov 2026): turned on for "member" only, "other" left off; with
+     * its controller.
+     */
     @Configuration
     @Import(MemberViewController.class)
     static class FullViewOn {
         @org.springframework.context.annotation.Bean
         MemberView memberView() {
-            return MemberView.fixed(true);
+            return MemberView.fixed("member");
         }
     }
 
     /**
      * User 28 Nov 2026: "create a flag or toggle for the owner to enable so that trader accounts can see what exactly
-     * owner/primary account can see". With it on a member reads every page the owner reads; every write and the user
-     * activity stay the operator's.
+     * owner/primary account can see". With it on for them a member reads the index pages' panels; every write and the user
+     * activity stay the operator's. Per trader since 29 Nov 2026.
      */
     @Nested
     @SpringJUnitWebConfig(classes = {App.class, FullViewOn.class})
@@ -408,9 +411,40 @@ class SecurityConfigTest {
         void onlyTheOwnerReadsOrChangesTheSwitch(WebApplicationContext context) throws Exception {
             MockMvc mvc = mvc(context);
             mvc.perform(get("/api/member-view").with(user("member"))).andExpect(status().isForbidden());
-            mvc.perform(post("/api/member-view?fullView=false").with(user("member"))).andExpect(status().isForbidden());
+            mvc.perform(post("/api/member-view?member=member&fullView=false").with(user("member")))
+                    .andExpect(status().isForbidden());
+            mvc.perform(post("/api/member-view?member=other&fullView=true").with(user("other"))).andExpect(status().isForbidden());
             mvc.perform(get("/api/member-view").with(user("satya", "ROLE_OPERATOR"))).andExpect(status().isOk())
-                    .andExpect(jsonPath("$.fullView").value(true));
+                    .andExpect(jsonPath("$.members").isArray()).andExpect(jsonPath("$.logins").value(true));
+            mvc.perform(post("/api/member-view").param("member", " ").param("fullView", "true")
+                            .with(user("satya", "ROLE_OPERATOR")))
+                    .andExpect(status().isBadRequest());
+            mvc.perform(post("/api/member-view?fullView=true").with(user("satya", "ROLE_OPERATOR")))
+                    .andExpect(status().isBadRequest());
+        }
+
+        /**
+         * User 29 Nov 2026: "This flag has to be specific to a trader, should not be global". Turned on for one trader, the
+         * other still sees the chart and the trades only: every full-view read is refused them.
+         */
+        @Test
+        void aTraderTheSwitchIsOffForStaysOnTheChartAndTrades(WebApplicationContext context) throws Exception {
+            MockMvc mvc = mvc(context);
+            mvc.perform(get("/api/me").with(user("other"))).andExpect(jsonPath("$.operator").value(false))
+                    .andExpect(jsonPath("$.fullView").value(false));
+            mvc.perform(get("/api/me").with(user("member"))).andExpect(jsonPath("$.fullView").value(true));
+            mvc.perform(get("/api/me").with(user("satya", "ROLE_OPERATOR"))).andExpect(jsonPath("$.fullView").value(true));
+            for (String pattern : SecurityConfig.FULL_VIEW_GETS) {
+                String path = pattern.replace("*", "7");
+                mvc.perform(get(path).with(user("other"))).andExpect(status().isForbidden());
+                mvc.perform(get(path).with(user("member"))).andExpect(status().isOk());
+                mvc.perform(get(path).with(user("satya", "ROLE_OPERATOR"))).andExpect(status().isOk());
+            }
+            // what the chart and the trades read stays open to both
+            for (String path : List.of("/api/status", "/api/surges", "/api/sessions", "/api/sessions/7/positions",
+                    "/api/live/ticks", "/api/oi-tape/days")) {
+                mvc.perform(get(path).with(user("other"))).andExpect(status().isOk());
+            }
         }
 
         @Test

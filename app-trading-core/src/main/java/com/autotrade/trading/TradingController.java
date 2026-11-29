@@ -42,7 +42,7 @@ class TradingController {
         this(runner, auth, MemberView.fixed(false));
     }
 
-    /** @param memberView the owner's switch: with it on, a member reads the whole status (28 Nov 2026) */
+    /** @param memberView the owner's switch, per trader: a member it is on for reads the strategy states too (28/29 Nov 2026) */
     @org.springframework.beans.factory.annotation.Autowired
     TradingController(SessionRunner runner, AuthProperties auth, MemberView memberView) {
         this.runner = runner;
@@ -64,7 +64,7 @@ class TradingController {
         }
         status.put("schedule", runner.schedule());
         if (auth.member(principal)) {
-            status.keySet().retainAll(memberView.fullView() ? MEMBER_FULL_VIEW_STATUS : MEMBER_STATUS);
+            status.keySet().retainAll(memberView.fullView(auth, principal) ? MEMBER_FULL_VIEW_STATUS : MEMBER_STATUS);
         }
         return ResponseEntity.ok(status);
     }

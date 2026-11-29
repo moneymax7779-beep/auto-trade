@@ -11,7 +11,7 @@ import org.springframework.web.bind.annotation.RestController;
  * {@code GET /api/me}: who the UI is signed in as. With {@code autotrade.auth.mode=none} it is the single configured
  * execution user and the system controls are open (as before); with {@code oidc} it is the Keycloak user, and
  * {@code operator} says whether they hold the realm role for the PAPER system controls (kill, stop, exit-all), and
- * {@code fullView} whether they see the index pages with all their panels ({@link MemberView}).
+ * {@code fullView} whether they see the index pages with all their panels (their own {@link MemberView} setting).
  */
 @RestController
 class MeController {
@@ -33,8 +33,9 @@ class MeController {
             return Map.of("mode", "none", "user", defaultUser, "operator", true, "fullView", true, "logout", false);
         }
         boolean operator = !auth.member(principal);
-        // fullView: the index pages with all their panels (the owner always; a member while the owner switch is on, 28 Nov 2026)
-        boolean fullView = operator || memberView.getIfAvailable(() -> MemberView.fixed(false)).fullView();
+        // fullView: the index pages with all their panels (the owner always; a member while the owner has turned their own
+        // switch on, 28 Nov 2026, per trader since 29 Nov 2026)
+        boolean fullView = memberView.getIfAvailable(() -> MemberView.fixed(false)).fullView(auth, principal);
         return Map.of("mode", "oidc", "user", principal == null ? "" : principal.getName(), "operator", operator,
                 "fullView", fullView, "logout", true);
     }

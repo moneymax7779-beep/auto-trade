@@ -281,8 +281,8 @@ interface Me {
   user: string;
   operator: boolean;
   /**
-   * the index pages with all their panels: the owner, and a member while the owner's switch is on (28 Nov 2026); the
-   * member's menu stays the same
+   * the index pages with all their panels: the owner, and a member while the owner's switch for that member is on
+   * (28 Nov 2026, per trader since 29 Nov); the member's menu stays the same
    */
   fullView?: boolean;
   logout: boolean;

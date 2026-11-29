@@ -73,7 +73,7 @@ class SurgeController {
         this(db, properties, auth, MemberView.fixed(false));
     }
 
-    /** @param memberView the owner's switch: with it on, a member reads the whole chart data (28 Nov 2026) */
+    /** @param memberView the owner's switch, per trader: a member it is on for reads the whole chart data (28/29 Nov 2026) */
     @org.springframework.beans.factory.annotation.Autowired
     SurgeController(ChartDb db, TradingProperties properties, AuthProperties auth, MemberView memberView) {
         this.memberView = memberView;
