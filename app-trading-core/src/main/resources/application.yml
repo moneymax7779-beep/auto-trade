@@ -118,7 +118,9 @@ autotrade:
       # sbr-v21 (break-retest of session lines, A-453) at 10 % of equity, low priority under paper-risk v43 (an entry only
       # while 50 % of the capital stays free), closed to make room when another strategy's entry is refused for capital
       # (risk v44, A-476). Last in the list. PAPER-1 only: no account subscribes to session-break-retest.
-      - config/strategy/session-break-retest.v27.yaml
+      # 2026-11-29 (user: "Replace sbr-v27 with sbr-v28"): sbr-v28 = sbr-v27 + setup.swing_min_touches 2 (a one-touch session
+      # swing line's break is not traded; A-703, A-704 set replay +23,592 on 41 tick days). Same id, budget and priority.
+      - config/strategy/session-break-retest.v28.yaml
       # 2026-11-22 (A-562, user: "lets go with H8"): ma-cross-open v8 replaces v7. A code review found v7's hold judged a
       # minute late (A-561: on the fixed code v7 failed vs mco-v2). mco-v8 = mac-v34's EMA9/EMA20 cross on 3-minute bars with
       # the averages, ATR and swings carried over from the previous session, entries 09:30-10:21, no cross in the opening

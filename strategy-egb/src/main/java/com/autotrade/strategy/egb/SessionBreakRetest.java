@@ -136,6 +136,8 @@ final class SessionBreakRetest extends SetupStrategy {
      * touches 5+ minutes apart, ended by a minute close beyond) with at least this many touches at entry; 0 = off.
      */
     private final int zoneMinTouches;
+    /** A-703 sbr-v28 (setup.swing_min_touches, default 1 = off): a non-fixed swing line with fewer touches breaks untraded. */
+    private final int swingMinTouches;
     private final List<double[]> zoneBars = new ArrayList<>();        // {minute of day, high, low, close}
     /** A-440 sbr-v13: the 15-minute opening range high / low become fixed, tradeable lines once the range is complete. */
     private final boolean orLines;
@@ -302,6 +304,7 @@ final class SessionBreakRetest extends SetupStrategy {
         freshTargets = c.has("exits.fresh_targets") && c.getBoolean("exits.fresh_targets");
         extraLevels = c.has("setup.extra_levels") && c.getBoolean("setup.extra_levels");
         zoneMinTouches = c.has("setup.zone_min_touches") ? c.getInt("setup.zone_min_touches") : 0;
+        swingMinTouches = c.has("setup.swing_min_touches") ? c.getInt("setup.swing_min_touches") : 1;
         orLines = c.has("setup.or_lines") && c.getBoolean("setup.or_lines");
         levelLines = c.has("setup.level_lines") && c.getBoolean("setup.level_lines");
         levelLinesPriorOnly = c.has("setup.level_lines_set") && "prior".equals(c.getString("setup.level_lines_set"));
@@ -584,6 +587,11 @@ final class SessionBreakRetest extends SetupStrategy {
                 int d = l.resistance ? 1 : -1;
                 if (d * (bar.c() - l.price) > buf) {
                     l.broken = true;
+                    if (!l.fixed && l.touchPrices.size() < swingMinTouches) {   // A-703 sbr-v28: untested swing, not traded
+                        dbg("BREAK %s of %.1f not traded: swing line with %d touch(es) < %d", d > 0 ? "up" : "down", l.price,
+                                l.touchPrices.size(), swingMinTouches);
+                        continue;
+                    }
                     breaks.add(new Break(l, d, minute));
                     dbg("BREAK %s of %.1f (touches %d, major %s, fixed %s): close %.1f, buffer %.1f", d > 0 ? "up" : "down",
                             l.price, l.touchPrices.size(), l.major, l.fixed, bar.c(), buf);
