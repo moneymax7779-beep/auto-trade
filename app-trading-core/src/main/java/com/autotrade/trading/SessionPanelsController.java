@@ -36,9 +36,10 @@ import com.autotrade.features.indicators.SwingTracker;
 /**
  * The session page's analysis panels (4 Nov 2026; display only, nothing here feeds a strategy):
  * <ul>
- *   <li>structure: the index in 3-minute bars aligned to 09:15, EMA9 / EMA20 of their closes and the swing pivots
- *       (strength 2), built with the features' own {@link Ema} and {@link SwingTracker} as ma-cross sees them; each
- *       ma-cross trade's swing stop and target recomputed from those bars at its entry minute;</li>
+ *   <li>structure: the index in 3-minute bars aligned to 09:15 (and its 1-minute bars), EMA9 / EMA20 of their closes
+ *       and the swing pivots (strength 2), built with the features' own {@link Ema} and {@link SwingTracker} as
+ *       ma-cross sees them; each ma-cross trade's swing stop and target recomputed from those bars at its entry
+ *       minute;</li>
  *   <li>premium: one traded option's minute bars that day, its entry and exit, and the best and worst premium while it
  *       was held (MFE / MAE);</li>
  *   <li>day context: India VIX by minute and its one-year percentile, the ATM straddle and the volatility it implies,
@@ -83,7 +84,7 @@ class SessionPanelsController {
             Map<String, Object> out = new LinkedHashMap<>();
             out.put("trades", maCrossStops(id, u, structureOf(session.day(), u, out)));
             return out;
-        });
+        }, SessionPanelsController::hasMinutes);
     }
 
     /**
@@ -99,7 +100,15 @@ class SessionPanelsController {
             structureOf(day, u, out);
             out.put("trades", List.of());
             return out;
-        });
+        }, SessionPanelsController::hasMinutes);
+    }
+
+    /**
+     * A finished day's structure is kept for good only with its minute bars (review 30 Nov 2026: a day read before the Mac's
+     * sync had loaded its ticks stayed empty until a restart); without them it is read again after the TTL.
+     */
+    static boolean hasMinutes(Map<String, Object> structure) {
+        return structure.get("minutes") instanceof List<?> minutes && !minutes.isEmpty();
     }
 
     /** The day's 3-minute candles, EMAs and swings, put into {@code out}; the structure for the trades' stops. */
@@ -109,6 +118,10 @@ class SessionPanelsController {
         Structure s = structure(day, three);
         out.put("source", minutes.fromBars() ? "bars" : "ticks");
         out.put("candles", three.stream().map(b -> List.of(b.t().toString(), b.open(), b.high(), b.low(), b.close())).toList());
+        // the minute bars themselves (30 Nov 2026, the index chart's 1 / 5 / 15-minute candles), 09:15 to the close; a day
+        // not yet finished keeps its last minute, which may still be forming (the chart draws it as it moves)
+        out.put("minutes", minutes.bars().stream().filter(b -> !b.t().isBefore(OPEN) && b.t().isBefore(CLOSE))
+                .map(b -> List.of(b.t().toString(), b.open(), b.high(), b.low(), b.close())).toList());
         out.put("ema9", s.ema9());
         out.put("ema20", s.ema20());
         out.put("swings", s.swings());
@@ -665,6 +678,12 @@ class SessionPanelsController {
 
     /** A finished answer is kept (bounded); one still changing for {@code ttlMs}. */
     private Map<String, Object> cached(String key, boolean keep, long ttlMs, java.util.function.Supplier<Map<String, Object>> compute) {
+        return cached(key, keep, ttlMs, compute, v -> true);
+    }
+
+    /** As above; a finished answer is kept for good only when {@code complete} says so, else for {@code ttlMs}. */
+    private Map<String, Object> cached(String key, boolean keep, long ttlMs, java.util.function.Supplier<Map<String, Object>> compute,
+                                       java.util.function.Predicate<Map<String, Object>> complete) {
         long now = System.currentTimeMillis();
         Cached hit = cache.get(key);
         if (hit != null && (hit.kept() || now - hit.at() < ttlMs)) {
@@ -674,7 +693,7 @@ class SessionPanelsController {
         if (cache.size() > 500) {
             cache.clear();
         }
-        cache.put(key, new Cached(now, keep, value));
+        cache.put(key, new Cached(now, keep && complete.test(value), value));
         return value;
     }
 

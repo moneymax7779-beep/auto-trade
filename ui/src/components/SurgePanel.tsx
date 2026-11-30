@@ -1,5 +1,5 @@
 import { PhoneFold } from "./PhoneFold";
-import { Fragment, useEffect, useId, useMemo, useRef, useState, type PointerEvent, type ReactNode } from "react";
+import { Fragment, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { get, type SessionStructure } from "../api";
 import { ErrorNote, Loading, Panel } from "./ui";
@@ -15,6 +15,7 @@ import { strategyShort } from "./strategies";
 import {
   EMA9_COLOR, EMA20_3M_COLOR, STOP_COLOR, StructureTogglesBar, TARGET_COLOR, useStructure, useStructureToggles, NO_STRUCTURE, type StructureToggles,
 } from "./structure";
+import { candleAt, candlesFor, minuteBars, TIMEFRAMES, useTimeframe } from "./chartCandles";
 
 /** One option side's flow around a surge: ATM ± 2 total OI change and the ATM mid before / after. */
 interface SideFlow { oi: number; pct: number; mid0: number; mid1: number; bid: number; ask: number; label: string; score: number }
@@ -155,7 +156,8 @@ function cutLevels(l: LevelsData | undefined, until: string): LevelsData | undef
 function cutStructure(s: SessionStructure | undefined, until: string): SessionStructure | undefined {
   if (!s) return s;
   const end = secsOf(until), known = (t: string) => secsOf(t) <= end;
-  return { ...s, candles: s.candles.filter(([t]) => secsOf(t) + 180 <= end), ema9: s.ema9.filter(([t]) => known(t)),
+  return { ...s, candles: s.candles.filter(([t]) => secsOf(t) + 180 <= end), minutes: s.minutes?.filter(([t]) => secsOf(t) + 60 <= end),
+    ema9: s.ema9.filter(([t]) => known(t)),
     ema20: s.ema20.filter(([t]) => known(t)), swings: s.swings.filter((w) => known(w.at)),
     trades: s.trades.filter((tr) => known(tr.at)).map((tr) => (tr.exit && !known(tr.exit) ? { ...tr, exit: null } : tr)) };
 }
@@ -291,7 +293,7 @@ function UnderlyingSurgesPanel({ date, data: polled, live, until, sessionId, fil
       <Toolbar filters={filters} onFilters={onFilters} data={data} />
       <div className="mb-2 flex flex-wrap items-center gap-3">
         <LevelTogglesBar toggles={toggles} onChange={setToggles} />
-        <StructureTogglesBar toggles={structureToggles} onChange={setStructureToggles} stops={sessionId != null} />
+        <StructureTogglesBar toggles={structureToggles} onChange={setStructureToggles} stops={sessionId != null} candles={false} />
       </div>
       <HitRate surges={data.surges} />
       </PhoneFold></div>
@@ -301,7 +303,8 @@ function UnderlyingSurgesPanel({ date, data: polled, live, until, sessionId, fil
       {desk}
       <SurgeChart date={date} live={live} until={until} nav={nav} waiting={waiting} data={data} shown={shown} groups={groups} selected={selected} percent={percent}
         onSelect={setSelected} levels={levels.data} toggles={toggles} trades={shownTrades} onPickTrade={sessionId != null ? setPicked : undefined}
-        structure={structure} structureToggles={structureToggles} drawing={shownDrawing} />
+        structure={structure} structureToggles={structureToggles} onStructureToggles={setStructureToggles} drawing={shownDrawing}
+        liveBars={pushed.bars} liveVersion={pushed.version} />
       {picked && sessionId != null && (
         <div className="mt-3">
           {pickedContext
@@ -465,7 +468,7 @@ export function layout(boxWidth: number | null, oneToOne = false) {
 const X0 = minutes("09:15"), X1 = minutes("15:30");
 const FULL: View = { a: X0, b: X1 };
 const X_CAP = 30;                                     // the volume pane tops out at 30 × normal
-const MIN_SPAN = 10;                                  // zoomed in no further than 10 minutes
+const MIN_SPAN = 15;                                  // zoomed in no further than 15 minutes
 const SIZES = { S: { price: 200, prem: 70, vol: 70 }, M: { price: 320, prem: 100, vol: 90 }, L: { price: 480, prem: 140, vol: 110 } } as const;
 type Size = keyof typeof SIZES;
 const SIZE_KEY = "surge-chart-size";
@@ -476,7 +479,15 @@ const PRESETS: { label: string; span: number | null }[] = [{ label: "day", span:
 interface YRange { lo: number; hi: number }           // a stretched price axis; null = fit the visible minutes
 interface Drag { kind: "pan" | "yscale" | "xscale" | "line"; x: number; y: number; view: View; yr: YRange; manualY: boolean; moved: boolean; id: number;
   /** kind "line": the drawn line held */
-  key?: string }
+  key?: string;
+  /**
+   * kind "line": the pointer's screen position at the press and chart units per screen pixel then. A held line follows
+   * the pointer's own movement on screen (review 30 Nov 2026: the legend row above the chart re-wrapped when the hover was
+   * cleared, the chart shifted under a still pointer and the line was sent moved by the shift)
+   */
+  cx?: number; cy?: number; k?: number;
+  /** kind "pan": the pointer's latest positions (chart units) and times, for the glide after it is let go */
+  samples?: { x: number; t: number }[] }
 
 /** One horizontal line drawn on the price pane by the trader (a chart order's entry, stop or target). */
 export interface DrawnLine { key: string; price: number; color: string; label: string; dashed?: boolean; draggable?: boolean }
@@ -499,6 +510,8 @@ const minutesAt = (t: string) => { const [h, m, sec] = t.split(":").map(Number);
 /** A drawn price: to half a point (the index's own tick is 0.05; lines are levels, not ticks). */
 const linePrice = (v: number) => Math.round(v * 2) / 2;
 interface Pinch { dist: number; mid: number; view: View }
+/** The glide after a pan is let go: chart units per ms, slowed by half about every 225 ms (as pro charts do). */
+const GLIDE_MIN = 0.25, GLIDE_STOP = 0.02, GLIDE_DECAY_MS = 325;
 interface Premium { strike: number; expiry: string; CE: [string, number, number][]; PE: [string, number, number][] }
 const PREMIUM_KEY = "surge-chart-premium";
 const TRADE_UP = "#16a34a", TRADE_DOWN = "#dc2626", TRADE_STRADDLE = "#2563eb";   // as on the session chart
@@ -516,6 +529,30 @@ function clampView(a: number, b: number): View {
   if (a < X0) return { a: X0, b: X0 + span };
   if (a + span > X1) return { a: X1 - span, b: X1 };
   return { a, b: a + span };
+}
+
+/**
+ * The window zoomed by {@code f} (below 1 zooms in) about minute {@code m}, which stays where it was on screen; the span
+ * held between 15 minutes and the whole session (at a limit the window does not creep sideways).
+ */
+export function zoomView(v: View, f: number, m: number): View {
+  const span = v.b - v.a, next = Math.min(X1 - X0, Math.max(MIN_SPAN, span * f));
+  if (Math.abs(next - span) < 1e-9) return v;
+  const a = m - (m - v.a) * (next / span);
+  return clampView(a, a + next);
+}
+
+/** The window moved by {@code minutes} (negative: earlier), its span kept, inside the session. */
+export function panView(v: View, minutes: number): View {
+  return clampView(v.a + minutes, v.b + minutes);
+}
+
+/** The window holding the latest minute {@code last}, its span kept, the minute a little in from the right edge. */
+export function latestView(v: View, last: number): View {
+  const span = v.b - v.a;
+  if (span >= X1 - X0 - 0.5) return { a: X0, b: X1 };
+  const pad = Math.min(5, span / 4);
+  return clampView(last + pad - span, last + pad);
 }
 
 /*
@@ -558,13 +595,17 @@ function loadSize(): Size {
 }
 
 function SurgeChart({ date, live, until, nav, waiting, data, shown, groups, selected, onSelect, levels, toggles, trades, onPickTrade,
-  structure, structureToggles, plain = false, percent = plain, drawing }:
+  structure, structureToggles, onStructureToggles, plain = false, percent = plain, drawing, liveBars, liveVersion = 0 }:
   { date: string; live?: boolean; until?: string; nav?: DayNav; waiting?: string; data: UnderlyingSurges; shown: Surge[]; groups: Burst[]; selected: string | null;
     onSelect: (t: string | null) => void; levels?: LevelsData; toggles: LevelToggles; trades: ChartTrade[];
     /** a click on a trade's entry arrow or exit square (its data opens under the chart) */
     onPickTrade?: (t: ChartTrade) => void;
     /** ma-cross's 3-minute candles, EMA9 / EMA20 and its trades' stops and targets, each drawn when toggled on */
     structure?: SessionStructure; structureToggles: StructureToggles;
+    /** the candles / line choice in the chart's toolbar (absent on a member's plain chart: a line only) */
+    onStructureToggles?: (t: StructureToggles) => void;
+    /** the pushed price's minute ranges (live and paced replays): the newest minutes' high / low; changes with {@code liveVersion} */
+    liveBars?: Map<string, { h: number; l: number }>; liveVersion?: number;
     /** a member's chart: no premium pane */
     plain?: boolean;
     /** each trade's result as % of premium, not the model account's rupees (a member's chart) */
@@ -599,7 +640,7 @@ function SurgeChart({ date, live, until, nav, waiting, data, shown, groups, sele
   // kept per index outside the component: a day step remounts the chart (the page keys it by day) and stays expanded
   const [full, setFullState] = useState(() => EXPANDED.has(data.underlying));
   const setFull = (on: boolean) => { if (on) EXPANDED.add(data.underlying); else EXPANDED.delete(data.underlying); setFullState(on); };
-  const fullRef = useRef(false);
+  const fullRef = useRef(full);
   fullRef.current = full;
   const [viewportH, setViewportH] = useState(() => window.innerHeight);
   const { W, L, R, PW, narrow } = layout(boxWidth, full);
@@ -647,21 +688,59 @@ function SurgeChart({ date, live, until, nav, waiting, data, shown, groups, sele
     CE: new Map((prem?.CE ?? []).map(([t, mid]) => [minutes(t), mid])),
     PE: new Map((prem?.PE ?? []).map(([t, mid]) => [minutes(t), mid])),
   }), [prem]);
+  // the candles' timeframe (3 minutes by default, ma-cross's own); the minute bars for the legend's open / high / low
+  const [tf, setTf] = useTimeframe();
+  const candlesOn = structureToggles.candles;
+  const minuteSeries = useMemo(() => (plain ? null : minuteBars(structure, pts, liveBars)),
+    [plain, structure, pts, liveBars, liveVersion]);   // eslint-disable-line react-hooks/exhaustive-deps
+  const allCandles = useMemo(() => (candlesOn ? candlesFor(tf, structure, pts, liveBars) : { candles: [], approx: false }),
+    [candlesOn, tf, structure, pts, liveBars, liveVersion]);   // eslint-disable-line react-hooks/exhaustive-deps
 
   const setSize = (s: Size) => { setSizeState(s); try { localStorage.setItem(SIZE_KEY, s); } catch { /* not kept */ } };
-  const reset = () => { setView({ a: X0, b: X1 }); setManualY(null); };
+  // the glide after a pan is let go (inertia): a frame loop moving the window, stopped by any new gesture and by every
+  // other move of the window (a preset, reset, a picked surge), which it would otherwise carry on from
+  const glide = useRef<number | null>(null);
+  const stopGlide = () => { if (glide.current != null) cancelAnimationFrame(glide.current); glide.current = null; };
+  useEffect(() => stopGlide, []);
+  /** {@code v}: chart units per ms the pointer was moving (right: positive) when let go. */
+  const startGlide = (v0: number) => {
+    stopGlide();
+    let v = v0, last = performance.now();
+    const step = (now: number) => {
+      // a frame's own time can be a little before the glide began: never a step backwards (review 30 Nov 2026)
+      const dt = Math.max(0, Math.min(48, now - last)), g = geo.current;
+      last = Math.max(last, now);
+      let stuck = false;
+      if (dt > 0) setView((cur) => { const next = panView(cur, (-v * dt / g.PW) * (cur.b - cur.a)); stuck = next.a === cur.a; return next; });
+      v *= Math.exp(-dt / GLIDE_DECAY_MS);
+      glide.current = Math.abs(v) < GLIDE_STOP || stuck ? null : requestAnimationFrame(step);
+    };
+    glide.current = requestAnimationFrame(step);
+  };
+  const reset = () => { stopGlide(); setView({ a: X0, b: X1 }); setManualY(null); };
   const preset = (span: number | null) => {
+    stopGlide();
     setManualY(null);
     setView(span == null ? { a: X0, b: X1 } : clampView(Math.min(lastMinute, X1) - span + 5, Math.min(lastMinute, X1) + 5));
   };
-  const zoomX = (f: number, at?: number) => setView((v) => {
-    const m = at ?? (v.a + v.b) / 2;
-    return clampView(m - (m - v.a) * f, m + (v.b - m) * f);
-  });
+  /**
+   * Zoom by {@code f} about minute {@code at}; without one (the − / + buttons and keys) about the latest minute while it
+   * is in view (the live edge stays put), else the middle.
+   */
+  const zoomX = (f: number, at?: number) => {
+    stopGlide();
+    setView((v) => zoomView(v, f, at ?? (lastMinute >= v.a && lastMinute <= v.b ? lastMinute : (v.a + v.b) / 2)));
+  };
+  const goLatest = () => {
+    stopGlide();
+    setView((v) => latestView(v, lastMinute));
+    if (lastSpot != null) setManualY((r) => (r ? keepInRange(r, lastSpot) : r));
+  };
 
   // a surge picked in the table is brought into view
   useEffect(() => {
     if (!selected) return;
+    stopGlide();
     const m = minutes(selected);
     setView((v) => (m >= v.a && m <= v.b ? v : clampView(m - (v.b - v.a) / 2, m + (v.b - v.a) / 2)));
   }, [selected]);
@@ -671,7 +750,7 @@ function SurgeChart({ date, live, until, nav, waiting, data, shown, groups, sele
   const followedLast = useRef(lastMinute);
   useEffect(() => {
     if (!live && !until) { followedLast.current = lastMinute; return; }
-    if (drag.current || pinch.current) return;
+    if (drag.current || pinch.current || glide.current != null) return;
     const next = followLive(view, followedLast.current, lastMinute);
     followedLast.current = lastMinute;
     if (next.a !== view.a || next.b !== view.b) setView(next);
@@ -680,7 +759,7 @@ function SurgeChart({ date, live, until, nav, waiting, data, shown, groups, sele
   // a hand-set price axis moves with the latest price while that minute is on the chart (keepInRange)
   const lastShownInView = lastMinute >= view.a && lastMinute <= view.b;
   useEffect(() => {
-    if ((!live && !until) || lastSpot == null || !lastShownInView || drag.current || pinch.current) return;
+    if ((!live && !until) || lastSpot == null || !lastShownInView || drag.current || pinch.current || glide.current != null) return;
     setManualY((r) => (r ? keepInRange(r, lastSpot) : r));
   }, [lastSpot, lastShownInView]);   // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -700,38 +779,75 @@ function SurgeChart({ date, live, until, nav, waiting, data, shown, groups, sele
     };
   }, [full]);
 
-  // pinch (trackpad) or ⌘/ctrl + scroll zooms (expanded: a plain scroll too); a sideways scroll pans; on the page a plain
-  // scroll still scrolls the page
+  /*
+   * The mouse wheel over the chart (30 Nov 2026, user: "zoom in zoom out, move left, move right, I want a professional
+   * chart"): a plain wheel or two-finger scroll zooms time about the pointer, a trackpad pinch (ctrl + wheel) too; over the
+   * price axis it stretches prices about the pointer's price; a sideways swipe or shift + wheel pans. Steps arriving in
+   * one frame are applied together (smooth on a trackpad's stream of small steps). Nothing moves while a chart order's
+   * line is held: its price is read from the axis as it stands.
+   */
+  const wheelRef = useRef({ zoom: 0, at: 0, pan: 0, yZoom: 0, yAt: 0, frame: 0 });
+  const apply = useRef({ setView, setManualY });
+  apply.current = { setView, setManualY };
   useEffect(() => {
     const svg = svgRef.current;
     if (!svg) return;
+    const flush = () => {
+      const w = wheelRef.current, { setView: sv, setManualY: sy } = apply.current;
+      w.frame = 0;
+      // a line grabbed after these steps arrived: they are dropped (its price is read on the axis the trader sees)
+      if (drag.current?.kind === "line") { w.zoom = 0; w.pan = 0; w.yZoom = 0; return; }
+      if (w.zoom) { const f = Math.exp(w.zoom), at = w.at; sv((v) => zoomView(v, f, at)); }
+      if (w.pan) { const by = w.pan; sv((v) => panView(v, by)); }
+      if (w.yZoom) {
+        const f = Math.exp(w.yZoom), v = w.yAt, g = geo.current;
+        sy({ lo: v - (v - g.y0) * f, hi: v + (g.y1 - v) * f });
+      }
+      w.zoom = 0; w.pan = 0; w.yZoom = 0;
+    };
     const onWheel = (e: WheelEvent) => {
+      // the whole session shown and the wheel zooming out (not over the price axis, not expanded): nothing to zoom,
+      // so the page scrolls on (review 30 Nov 2026: a tall chart otherwise trapped the page's scrolling)
+      const g0 = geo.current, b0 = svg.getBoundingClientRect();
+      const k0 = g0.W / b0.width;
+      const overPriceAxis = (e.clientX - b0.left) * k0 < g0.L && (e.clientY - b0.top) * k0 <= T + g0.priceH;
+      if (!e.ctrlKey && !e.metaKey && !e.shiftKey && e.deltaY > 0 && Math.abs(e.deltaY) >= Math.abs(e.deltaX) && !fullRef.current
+        && !overPriceAxis && g0.view.b - g0.view.a >= X1 - X0 - 0.5 && drag.current?.kind !== "line") return;
+      e.preventDefault();
+      if (drag.current?.kind === "line") return;
+      stopGlide();
       const box = svg.getBoundingClientRect();
       const g = geo.current;
-      const { W, L, PW } = g;
-      const k = W / box.width;                          // the viewBox scales uniformly
+      const k = g.W / box.width;                        // the viewBox scales uniformly
       const x = (e.clientX - box.left) * k, y = (e.clientY - box.top) * k;
-      if (e.ctrlKey || e.metaKey || (fullRef.current && Math.abs(e.deltaY) >= Math.abs(e.deltaX))) {
-        e.preventDefault();
-        // a pinch / cmd-ctrl scroll sends small steps; a mouse wheel's plain scroll (expanded) sends ~100 a notch: gentler there
-        const pinchLike = e.ctrlKey || e.metaKey;
-        const f = Math.exp(pinchLike ? Math.max(-1, Math.min(1, e.deltaY * 0.01)) : Math.max(-0.2, Math.min(0.2, e.deltaY * 0.0015)));
-        if (x < L && y <= T + g.priceH) {
-          const v = g.y1 - ((y - T) / g.priceH) * (g.y1 - g.y0);
-          setManualY({ lo: v - (v - g.y0) * f, hi: v + (g.y1 - v) * f });
+      // lines (Firefox's mouse wheel) and pages in pixels
+      const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? box.height : 1;
+      const dx = e.deltaX * unit, dy = e.deltaY * unit;
+      const w = wheelRef.current, span = g.view.b - g.view.a;
+      const pinchLike = e.ctrlKey || e.metaKey;
+      if (!pinchLike && (e.shiftKey || Math.abs(dx) > Math.abs(dy))) {
+        // a sideways swipe (or shift + wheel): pan, the content following the fingers (screen pixels in chart units)
+        w.pan += (((e.shiftKey && Math.abs(dy) > Math.abs(dx) ? dy : dx) * k) / g.PW) * span;
+      } else {
+        // a pinch sends small steps; a mouse wheel ~100 a notch (×1.28), a trackpad scroll a stream of small ones
+        const step = pinchLike ? Math.max(-1, Math.min(1, dy * 0.01)) : Math.max(-0.25, Math.min(0.25, dy * 0.0025));
+        if (x < g.L && y <= T + g.priceH) {
+          w.yZoom += step;
+          w.yAt = g.y1 - ((y - T) / g.priceH) * (g.y1 - g.y0);
         } else {
-          const m = g.view.a + ((x - L) / PW) * (g.view.b - g.view.a);
-          zoomX(f, Math.max(X0, Math.min(X1, m)));
+          w.zoom += step;
+          w.at = Math.max(X0, Math.min(X1, g.view.a + ((x - g.L) / g.PW) * span));
         }
-      } else if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
-        e.preventDefault();
-        const shift = (e.deltaX / PW) * (g.view.b - g.view.a);
-        setView((v) => clampView(v.a + shift, v.b + shift));
       }
+      if (!w.frame) w.frame = requestAnimationFrame(flush);
     };
     svg.addEventListener("wheel", onWheel, { passive: false });
-    return () => svg.removeEventListener("wheel", onWheel);
-  }, [hasChart]);
+    return () => {
+      svg.removeEventListener("wheel", onWheel);
+      if (wheelRef.current.frame) cancelAnimationFrame(wheelRef.current.frame);
+      wheelRef.current.frame = 0;
+    };
+  }, [hasChart]);   // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     const box = boxRef.current;
@@ -746,8 +862,9 @@ function SurgeChart({ date, live, until, nav, waiting, data, shown, groups, sele
       : `No index data for ${date}: neither auto-trade's own capture (from 28 Sep 2026) nor zt-tiger-v2 has this day's ticks.`}</p>;
   }
 
-  // expanded: premium and volume a little taller, the price pane takes the rest of the screen
-  const sized = full ? { prem: 130, vol: 120, price: Math.max(240, viewportH - 105 - (showPremium ? 130 : 0) - 120) } : SIZES[size];
+  // expanded: premium and volume a little taller, the price pane takes the rest of the screen (less the toolbar and the
+  // legend row)
+  const sized = full ? { prem: 130, vol: 120, price: Math.max(240, viewportH - 160 - (showPremium ? 130 : 0) - 120) } : SIZES[size];
   const { price: PRICE_H, prem: PREM_SIZE, vol: VOL_H } = sized;
   const PREM_H = showPremium ? PREM_SIZE : 0;
   const PY0 = T + PRICE_H + GAP;                       // premium pane top
@@ -763,7 +880,7 @@ function SurgeChart({ date, live, until, nav, waiting, data, shown, groups, sele
   const zs = levels ? visibleZones(levels.zones, toggles).filter((z) => minutes(z.from) <= b && (!z.until || minutes(z.until) >= a)) : [];
   // ma-cross's structure, as toggled: 3-minute candles (stamped with their first minute), its EMAs, each trade's stop and
   // target from its entry decision to its exit (to the latest minute while open)
-  const candles = structureToggles.candles ? (structure?.candles ?? []).filter(([t]) => minutes(t) + 3 >= a && minutes(t) <= b) : [];
+  const candles = allCandles.candles.filter(([t]) => minutes(t) + tf >= a && minutes(t) <= b);
   const emaLines = structureToggles.emas && structure ? [
     { key: "ema9-3m", name: "EMA9 3m", tag: "EMA9", color: EMA9_COLOR, points: structure.ema9 },
     { key: "ema20-3m", name: "EMA20 3m", tag: "EMA20 3m", color: EMA20_3M_COLOR, points: structure.ema20 },
@@ -822,7 +939,8 @@ function SurgeChart({ date, live, until, nav, waiting, data, shown, groups, sele
   const pmPad = Math.max((pmHi - pmLo) * 0.08, 0.5);
   const PYv = (v: number) => PY0 + ((pmHi + pmPad - v) / (pmHi - pmLo + 2 * pmPad)) * PREM_H;
   const premAt = (k: "CE" | "PE", m: number) => { const map = premMaps[k]; for (let i = m; i >= m - 5; i--) { const v = map.get(i); if (v != null) return v; } return null; };
-  const tStep = [1, 2, 5, 10, 15, 30, 60, 120].find((s) => span / s <= (narrow ? 4 : 8)) ?? 120;
+  // as many time labels as fit (about one per 52 units; a phone's ~4): 1-minute labels at the closest zoom
+  const tStep = [1, 2, 5, 10, 15, 30, 60, 120].find((s) => span / s <= Math.max(3, Math.floor(PW / (narrow ? 60 : 52)))) ?? 120;
   const tOffset = tStep >= 60 ? minutes("09:30") % tStep : 0;   // hourly ticks on the half hour: 09:30, 10:30 …
   const ticks: number[] = [];
   for (let m = Math.ceil((a - tOffset) / tStep) * tStep + tOffset; m <= b; m += tStep) ticks.push(m);
@@ -834,6 +952,9 @@ function SurgeChart({ date, live, until, nav, waiting, data, shown, groups, sele
     const box = svgRef.current!.getBoundingClientRect();
     return { x: ((e.clientX - box.left) / box.width) * W, y: ((e.clientY - box.top) / box.height) * H };
   };
+  /** A held line's point: where it was pressed plus the pointer's movement on screen since (never the page's layout). */
+  const held = (d: Drag, e: { clientX: number; clientY: number }) =>
+    ({ x: d.x + (e.clientX - (d.cx ?? e.clientX)) * (d.k ?? 1), y: d.y + (e.clientY - (d.cy ?? e.clientY)) * (d.k ?? 1) });
   /** The index price at a height of the price pane. */
   const priceAtY = (y: number) => y1 - ((y - T) / PRICE_H) * (y1 - y0);
   /** The shown price of a drawn line (the pointer's while it is dragged). */
@@ -844,45 +965,62 @@ function SurgeChart({ date, live, until, nav, waiting, data, shown, groups, sele
     return drawing.lines.filter((l) => l.draggable && Math.abs(Y(shownPrice(l)) - y) <= 7)
       .sort((p, q) => Math.abs(Y(shownPrice(p)) - y) - Math.abs(Y(shownPrice(q)) - y))[0];
   };
+  /** Pointer capture, if the browser still knows the pointer (a pointer already gone throws; the gesture goes on). */
+  const capture = (id: number) => { try { svgRef.current?.setPointerCapture(id); } catch { /* not captured */ } };
   const onPointerDown = (e: PointerEvent<SVGSVGElement>) => {
     if (e.button !== 0) return;
+    stopGlide();                                        // a touch stops the glide where it is
     const p = toSvg(e);
     pointers.current.set(e.pointerId, p.x);
+    if (pointers.current.size > 2) return;              // a third finger during a pinch: ignored (never grabs a line)
     if (pointers.current.size === 2) {                  // two fingers: pinch to zoom time
       const [x1, x2] = [...pointers.current.values()];
       pinch.current = { dist: Math.max(10, Math.abs(x2 - x1)), mid: a + (((x1 + x2) / 2 - L) / PW) * span, view };
+      // a line drag in progress is dropped, never sent; the price axis it held is given back
+      if (drag.current?.kind === "line" && !drag.current.manualY) setManualY(null);
       drag.current = null;
-      setLineDrag(null);                                // a line drag in progress is dropped, never sent
+      setLineDrag(null);
       return;
     }
     const held = drawnLineAt(p.x, p.y);
     if (held) {                                         // a chart order's line: drag it up or down
-      drag.current = { kind: "line", key: held.key, x: p.x, y: p.y, view, yr: { lo: y0, hi: y1 }, manualY: manualY != null, moved: false, id: e.pointerId };
+      // wheel steps still waiting for their frame are dropped: the axis stays as the trader sees it
+      const w = wheelRef.current;
+      if (w.frame) { cancelAnimationFrame(w.frame); w.frame = 0; }
+      w.zoom = 0; w.pan = 0; w.yZoom = 0;
+      const box = svgRef.current!.getBoundingClientRect();
+      drag.current = { kind: "line", key: held.key, x: p.x, y: p.y, view, yr: { lo: y0, hi: y1 }, manualY: manualY != null, moved: false, id: e.pointerId,
+        cx: e.clientX, cy: e.clientY, k: W / box.width };
       // review 16 Nov 2026: the price axis holds still while a line is dragged (a live rescale moved the price under a
       // still pointer); given back on release
       if (manualY == null) setManualY({ lo: y0, hi: y1 });
-      svgRef.current?.setPointerCapture(e.pointerId);
+      capture(e.pointerId);
       return;
     }
     const kind = p.x < L && p.y <= T + PRICE_H ? "yscale" : p.y > VY0 + VOL_H ? "xscale" : "pan";
-    drag.current = { kind, x: p.x, y: p.y, view, yr: { lo: y0, hi: y1 }, manualY: manualY != null, moved: false, id: e.pointerId };
+    drag.current = { kind, x: p.x, y: p.y, view, yr: { lo: y0, hi: y1 }, manualY: manualY != null, moved: false, id: e.pointerId,
+      samples: [{ x: p.x, t: e.timeStamp }] };
   };
   const onPointerMove = (e: PointerEvent<SVGSVGElement>) => {
     const p = toSvg(e);
     if (pointers.current.has(e.pointerId)) pointers.current.set(e.pointerId, p.x);
     const pz = pinch.current;
     if (pz && pointers.current.size === 2) {
+      // two fingers: the minute first between them stays between them as they spread (zoom) and move together (pan)
       const [x1, x2] = [...pointers.current.values()];
-      const f = pz.dist / Math.max(10, Math.abs(x2 - x1));
-      setView(clampView(pz.mid - (pz.mid - pz.view.a) * f, pz.mid + (pz.view.b - pz.mid) * f));
+      const s0 = pz.view.b - pz.view.a;
+      const s1 = Math.min(X1 - X0, Math.max(MIN_SPAN, s0 * (pz.dist / Math.max(10, Math.abs(x2 - x1)))));
+      const a1 = pz.mid - (((x1 + x2) / 2 - L) / PW) * s1;
+      setView(clampView(a1, a1 + s1));
       setHover(null);
       return;
     }
     const d = drag.current;
     if (d && d.kind === "line" && d.key) {
       // review 16 Nov 2026: a move only after 5 units, mostly up or down (2 units let a sideways pan drift a line)
-      if (!d.moved && Math.abs(p.y - d.y) > 5 && Math.abs(p.y - d.y) > Math.abs(p.x - d.x)) d.moved = true;
-      if (d.moved) setLineDrag({ key: d.key, price: linePrice(priceAtY(p.y)) });
+      const q = held(d, e);
+      if (!d.moved && Math.abs(q.y - d.y) > 5 && Math.abs(q.y - d.y) > Math.abs(q.x - d.x)) d.moved = true;
+      if (d.moved) setLineDrag({ key: d.key, price: linePrice(priceAtY(q.y)) });
       setHover(null);
       return;
     }
@@ -890,10 +1028,14 @@ function SurgeChart({ date, live, until, nav, waiting, data, shown, groups, sele
       const dx = p.x - d.x, dy = p.y - d.y;
       if (!d.moved && Math.abs(dx) + Math.abs(dy) > 3) {
         d.moved = true;
-        svgRef.current?.setPointerCapture(d.id);         // only once it is a drag, so clicks still reach the markers
+        capture(d.id);                                   // only once it is a drag, so clicks still reach the markers
       }
       if (d.moved) {
         const s0 = d.view.b - d.view.a, r0 = d.yr.hi - d.yr.lo;
+        if (d.samples) {                                 // the last 100 ms of the pointer's path, for the glide
+          d.samples.push({ x: p.x, t: e.timeStamp });
+          while (d.samples.length > 2 && e.timeStamp - d.samples[0].t > 100) d.samples.shift();
+        }
         if (d.kind === "pan") {
           const shift = (-dx / PW) * s0;
           setView(clampView(d.view.a + shift, d.view.b + shift));
@@ -905,8 +1047,7 @@ function SurgeChart({ date, live, until, nav, waiting, data, shown, groups, sele
           const r = r0 * Math.exp(dy / 120), mid = (d.yr.lo + d.yr.hi) / 2;
           setManualY({ lo: mid - r / 2, hi: mid + r / 2 });
         } else {                                         // drag right zooms in about the middle
-          const s = s0 * Math.exp(-dx / 200), mid = (d.view.a + d.view.b) / 2;
-          setView(clampView(mid - s / 2, mid + s / 2));
+          setView(zoomView(d.view, Math.exp(-dx / 200), (d.view.a + d.view.b) / 2));
         }
         setHover(null);
         return;
@@ -915,14 +1056,31 @@ function SurgeChart({ date, live, until, nav, waiting, data, shown, groups, sele
     const m = Math.round(a + ((p.x - L) / PW) * span);
     setHover(p.x >= L && p.x <= W - R && m >= X0 && m <= X1 ? { m, y: p.y } : null);
   };
+  /** A pan let go while moving glides on: the pointer's speed over its last 100 ms (none if it had stopped). */
+  const glideAfter = (d: Drag, e: PointerEvent<SVGSVGElement>) => {
+    const sm = d.samples;
+    if (d.kind !== "pan" || !sm || sm.length < 2 || pointers.current.size > 0) return;
+    const first = sm[0], last = sm[sm.length - 1];
+    if (e.timeStamp - last.t > 60 || last.t - first.t < 8) return;   // held still before letting go: no glide
+    const v = (last.x - first.x) / (last.t - first.t);
+    if (Math.abs(v) >= GLIDE_MIN) startGlide(v);
+  };
+  /** A pinch continues from the two fingers still down and the window as it is (a third finger was lifted). */
+  const repinch = () => {
+    if (pointers.current.size !== 2 || !pinch.current) return;
+    const [x1, x2] = [...pointers.current.values()];
+    pinch.current = { dist: Math.max(10, Math.abs(x2 - x1)), mid: a + (((x1 + x2) / 2 - L) / PW) * span, view };
+  };
   const onPointerUp = (e: PointerEvent<SVGSVGElement>) => {
     pointers.current.delete(e.pointerId);
     if (pointers.current.size < 2) pinch.current = null;
+    repinch();
     const d = drag.current;
     drag.current = null;
+    if (d && d.moved && d.kind === "pan") glideAfter(d, e);
     if (d && d.kind === "line") {
       // the price where the pointer was let go (the last render's may lag a move behind), on the held axis
-      if (d.moved && d.key && drawing) drawing.onDrag(d.key, linePrice(priceAtY(toSvg(e).y)));
+      if (d.moved && d.key && drawing) drawing.onDrag(d.key, linePrice(priceAtY(held(d, e).y)));
       setLineDrag(null);
       if (!d.manualY) setManualY(null);
       return;
@@ -948,10 +1106,41 @@ function SurgeChart({ date, live, until, nav, waiting, data, shown, groups, sele
   const onPointerCancel = (e: PointerEvent<SVGSVGElement>) => {
     pointers.current.delete(e.pointerId);
     if (pointers.current.size < 2) pinch.current = null;
+    repinch();
     const d = drag.current;
     drag.current = null;
     setLineDrag(null);
     if (d?.kind === "line" && !d.manualY) setManualY(null);
+  };
+
+  /**
+   * A double-click resets what it is on: the price axis its auto-scale, the time axis the whole session, the plot both. On a
+   * chart order's line it does nothing (its two clicks are a held line let go unmoved: nothing is sent).
+   */
+  const onDoubleClick = (e: { clientX: number; clientY: number }) => {
+    const p = toSvg(e);
+    if (drawnLineAt(p.x, p.y)) return;
+    stopGlide();
+    if (p.x < L && p.y >= T && p.y <= T + PRICE_H) setManualY(null);
+    else if (p.y > VY0 + VOL_H) setView(FULL);
+    else reset();
+  };
+
+  /** Keys while the chart has focus: ← → pan (shift: half a window), + − zoom, Home the open, End the latest, 0 resets. */
+  const onKeyDown = (e: ReactKeyboardEvent<SVGSVGElement>) => {
+    if (e.altKey || e.ctrlKey || e.metaKey || drag.current) return;   // a held line or a drag: keys wait
+    const by = span * (e.shiftKey ? 0.5 : 0.1);
+    switch (e.key) {
+      case "ArrowLeft": stopGlide(); setView((v) => panView(v, -by)); break;
+      case "ArrowRight": stopGlide(); setView((v) => panView(v, by)); break;
+      case "+": case "=": zoomX(1 / 1.25); break;
+      case "-": case "_": zoomX(1.25); break;
+      case "Home": stopGlide(); setView((v) => clampView(X0, X0 + (v.b - v.a))); break;
+      case "End": goLatest(); break;
+      case "0": stopGlide(); reset(); break;
+      default: return;
+    }
+    e.preventDefault();
   };
 
   const tip = hover == null ? null : (() => {
@@ -971,13 +1160,35 @@ function SurgeChart({ date, live, until, nav, waiting, data, shown, groups, sele
     const split = whole?.surges.reduce((a, x) => (x.aggressor ? { b: a.b + x.aggressor.bought, s: a.s + x.aggressor.sold } : a), { b: 0, s: 0 });
     const burstSplit = whole && split && split.b + split.s > 0
       ? { start: whole.start, end: whole.end, pct: Math.round((100 * split.b) / (split.b + split.s)) } : null;
-    return { m: hover.m, price, vol: vols.get(hover.m), surge: byMinute.get(hover.m), inside, up, down, flips: burst?.flips ?? [], burstSplit,
-      vwap: lineMaps.vwap.get(hover.m), ema: lineMaps.ema20.get(hover.m), maxPain: mpAt(hover.m),
-      emas: emaLines.map((e) => ({ name: e.name, v: emaAt(e.points, hover.m) })).filter((e) => e.v != null),
-      auction: hover.m >= minutes("15:10") ? auAt(hover.m + 59 / 60) : undefined,
-      ce: prem ? premAt("CE", hover.m) : null, pe: prem ? premAt("PE", hover.m) : null };
+    // the volume, VWAP / EMAs and premium are the legend row's
+    return { m: hover.m, price, surge: byMinute.get(hover.m), inside, up, down, flips: burst?.flips ?? [], burstSplit,
+      maxPain: mpAt(hover.m), auction: hover.m >= minutes("15:10") ? auAt(hover.m + 59 / 60) : undefined };
   })();
+  // the floating box keeps what the legend row does not show: the auction, max pain, the levels around, a surge, flips
+  const tipMore = tip != null && ((tip.auction != null && (tip.auction[1] != null || tip.auction[2] != null)) || (tip.maxPain != null && tip.price != null)
+    || (tip.price != null && (tip.up != null || tip.down != null || tip.inside.length > 0)) || tip.surge != null || tip.flips.length > 0);
   const tipLeft = hover == null ? 0 : (X(hover.m) / W) * 100;
+  /*
+   * The legend row over the chart (as pro charts have): the hovered minute, else the latest one shown; its candle's open,
+   * high, low and close at the chosen timeframe (the minute's own bar on the line), the change, the EMAs, VWAP, the futures
+   * volume and the premium pane's call and put.
+   */
+  const legend = (() => {
+    const m = hover?.m ?? minutes(lastShown[0]);
+    const candle = candlesOn ? candleAt(allCandles.candles, tf, m) : undefined;
+    const bar = !candle && minuteSeries && !minuteSeries.approx ? candleAt(minuteSeries.bars, 1, m) : undefined;
+    const ohlc = candle ?? bar;
+    const close = ohlc ? ohlc[4] : at(m);
+    return { m, ohlc, span: candle ? tf : 1, close, prevClose: levels?.levels.find((l) => l.name === "Prev close")?.price,
+      emas: emaLines.map((e) => ({ key: e.key, tag: e.tag, color: e.color, v: emaAt(e.points, m) })).filter((e) => e.v != null),
+      // as the old tooltip: VWAP and the 1-minute EMA20 whether or not their lines are drawn
+      vwap: lineMaps.vwap.get(m), ema20: lineMaps.ema20.get(m),
+      vol: vols.get(m), ce: prem ? premAt("CE", m) : null, pe: prem ? premAt("PE", m) : null };
+  })();
+  // distances from the hovered minute's own price (with 5 / 15-minute candles the candle's close is a later minute's)
+  const legendPrice = at(legend.m);
+  const gap = (v: number | undefined) => (v == null || legendPrice == null ? "" : ` (${signed(legendPrice - v, 0)})`);
+  const latestOut = lastMinute > b + 0.5 || lastMinute < a - 0.5;
   const crossY = hover && hover.y >= T && hover.y <= T + PRICE_H ? hover.y : null;
   const zoomed = span < X1 - X0 || manualY != null;
   // to the previous day's close / the next day's open, keeping the zoom, so the two days read as one strip
@@ -990,7 +1201,7 @@ function SurgeChart({ date, live, until, nav, waiting, data, shown, groups, sele
 
   const btn = (on: boolean) => `rounded px-2 py-0.5 ${on ? "bg-panel-2 font-semibold" : "text-muted hover:text-text"}`;
   return (
-    <div className={full ? "fixed inset-0 z-50 overflow-auto bg-panel p-3" : undefined}>
+    <div data-chart className={full ? "fixed inset-0 z-50 overflow-auto bg-panel p-3" : undefined}>
       <div className="mb-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
         {full && <span className="text-sm font-semibold">{data.underlying} · {shortDay(date)}</span>}
         <div className="flex items-center gap-0.5" role="group" aria-label="Time zoom">
@@ -1001,8 +1212,20 @@ function SurgeChart({ date, live, until, nav, waiting, data, shown, groups, sele
               onClick={() => preset(p.span)} title={p.span ? `the last ${p.label} of data` : "the whole session"}>{p.label}</button>
           ))}
         </div>
-        <button type="button" className={btn(manualY == null)} aria-pressed={manualY == null} onClick={() => setManualY(null)}
-          title="fit the price axis to the visible minutes">price auto</button>
+        {onStructureToggles && (
+          <div className="flex items-center gap-0.5" role="group" aria-label="Candles">
+            <button type="button" className={btn(!candlesOn)} aria-pressed={!candlesOn} title="the index as a line of minute closes"
+              onClick={() => onStructureToggles({ ...structureToggles, candles: false })}>line</button>
+            {TIMEFRAMES.map((f) => (
+              <button key={f} type="button" className={btn(candlesOn && tf === f)} aria-pressed={candlesOn && tf === f}
+                title={f === 3 ? "3-minute candles: ma-cross's own (its EMAs are of their closes)" : `${f}-minute candles`}
+                onClick={() => { setTf(f); if (!candlesOn) onStructureToggles({ ...structureToggles, candles: true }); }}>{f}m</button>
+            ))}
+          </div>
+        )}
+        <button type="button" className={btn(manualY == null)} aria-pressed={manualY == null}
+          onClick={() => setManualY(manualY == null ? { lo: y0, hi: y1 } : null)}
+          title={manualY == null ? "the price axis fits the visible minutes (click to hold it where it is)" : "fit the price axis to the visible minutes again"}>auto-scale</button>
         {!full && <div className="flex items-center gap-0.5" role="group" aria-label="Chart height">
           <span className="text-muted">height</span>
           {(Object.keys(SIZES) as Size[]).map((s) => (
@@ -1025,7 +1248,9 @@ function SurgeChart({ date, live, until, nav, waiting, data, shown, groups, sele
         </div>}
         <button type="button" className={btn(linked)} aria-pressed={linked} onClick={() => setLinked(!linked)}
           title="NIFTY and SENSEX show the same minutes">link time</button>
-        {zoomed && <button type="button" className="text-accent hover:underline" onClick={reset}>reset</button>}
+        {/* always in the row (hidden when there is nothing to reset): it appearing as a line is grabbed must not move the chart */}
+        <button type="button" className={`text-accent hover:underline ${zoomed ? "" : "invisible"}`} onClick={reset}
+          tabIndex={zoomed ? 0 : -1} aria-hidden={!zoomed}>reset</button>
         {nav && (nav.prev || nav.next) && (
           <div className="flex items-center gap-0.5" role="group" aria-label="Day">
             <button type="button" className={btn(false)} disabled={!nav.prev} onClick={() => stepDay("prev")}
@@ -1035,11 +1260,38 @@ function SurgeChart({ date, live, until, nav, waiting, data, shown, groups, sele
               title="the next day, at the same zoom (its open when zoomed in)">{nav.next ? shortDay(nav.next) : ""} ›</button>
           </div>
         )}
-        <span className="ml-auto hidden text-muted sm:inline">{full ? "scroll or pinch to zoom · drag to pan · drag the price or time axis to stretch · double-click resets · Esc closes"
-          : "pinch or ⌘/ctrl + scroll to zoom · drag to pan · drag the price or time axis to stretch · double-click resets"}</span>
+        <span className="ml-auto hidden text-muted sm:inline">scroll or pinch to zoom · drag or swipe to pan · ← → + − keys · drag an axis to stretch it · double-click an axis to reset it{full ? " · Esc closes" : ""}</span>
         <span className="text-muted sm:hidden">pinch to zoom · drag to pan · double-tap resets</span>
         <button type="button" onClick={() => setFull(!full)} title={full ? "back to the page (Esc)" : "full screen: a plain scroll zooms there"}
           className="ml-auto rounded border border-line px-2 py-0.5 font-medium hover:border-accent sm:ml-0">{full ? "✕ Close" : "⤢ Expand"}</button>
+      </div>
+      {/* a fixed height (three lines on a phone, two on a wider screen; the least needed items last, clipped if they do not
+          fit): the chart never moves under a pointer or finger as the
+          legend's content changes */}
+      <div className="num flex h-[3.4rem] flex-wrap content-start items-baseline gap-x-3 gap-y-0.5 overflow-hidden px-1 pb-1 text-[11px] text-muted sm:h-[2.3rem]" aria-live="off" data-testid="chart-legend">
+        <span className="font-semibold text-text">{legend.span > 1 && legend.ohlc
+          ? `${legend.ohlc[0]}–${hhmm(minutes(legend.ohlc[0]) + legend.span - 1)} · ${legend.span}m` : hhmm(legend.m)}</span>
+        {legend.ohlc ? (() => {
+          const [, o, h, l, c] = legend.ohlc, ch = c - o, col = ch >= 0 ? "var(--color-up)" : "var(--color-down)";
+          return (
+            <span>O <b className="font-medium" style={{ color: col }}>{nf(o, 2)}</b> H <b className="font-medium" style={{ color: col }}>{nf(h, 2)}</b>
+              {" "}L <b className="font-medium" style={{ color: col }}>{nf(l, 2)}</b> C <b className="font-medium" style={{ color: col }}>{nf(c, 2)}</b>
+              {" "}<span style={{ color: col }}>{signed(ch, 2)}</span></span>
+          );
+        })() : <span>{nf(legend.close, 2)}</span>}
+        {legendPrice != null && legend.prevClose != null && (
+          <span title="the minute's price against the previous session's close" className={tone(legendPrice - legend.prevClose)}>
+            day {signed(legendPrice - legend.prevClose, 1)} ({signed((100 * (legendPrice - legend.prevClose)) / legend.prevClose, 2)} %)</span>
+        )}
+        {/* each line's value and the price's distance from it (as the tooltip had) */}
+        {legend.emas.map((e) => <span key={e.key} style={{ color: e.color }}>{e.tag} {nf(e.v, 1)}{gap(e.v)}</span>)}
+        {legend.vwap != null && <span style={{ color: LEVEL_COLORS.vwap }}>VWAP {nf(legend.vwap, 1)}{gap(legend.vwap)}</span>}
+        {legend.ema20 != null && <span style={{ color: LEVEL_COLORS.ema20 }}>EMA20 {nf(legend.ema20, 1)}{gap(legend.ema20)}</span>}
+        {legend.vol && <span>fut vol {nf(legend.vol.v)}{legend.vol.n ? ` · ${nf(legend.vol.v / legend.vol.n, 1)}×` : ""}</span>}
+        {prem && (legend.ce != null || legend.pe != null) && (
+          <span>{nf(prem.strike)} <span style={{ color: PREMIUM_COLORS.CE }}>CE {nf(legend.ce, 1)}</span> <span style={{ color: PREMIUM_COLORS.PE }}>PE {nf(legend.pe, 1)}</span></span>
+        )}
+        {candlesOn && allCandles.approx && <span className="text-warn" title="the server sent no 1-minute open / high / low (an older server): the candles are drawn from minute closes">candles from closes</span>}
       </div>
       <div ref={boxRef} className="relative overflow-hidden rounded border border-line">
         {/* panned to the open (close): the previous (next) day is one click away */}
@@ -1053,12 +1305,13 @@ function SurgeChart({ date, live, until, nav, waiting, data, shown, groups, sele
             className="absolute right-1 top-1/3 z-10 rounded border border-line bg-panel/90 px-1.5 py-1 text-xs shadow hover:border-accent"
             title={`${shortDay(nav.next)}: its open, at this zoom`}>{shortDay(nav.next)} ›</button>
         )}
-        <svg ref={svgRef} viewBox={`0 0 ${W} ${H}`} className="block w-full select-none" role="img"
+        <svg ref={svgRef} viewBox={`0 0 ${W} ${H}`} className="block w-full select-none outline-none focus-visible:ring-2 focus-visible:ring-accent"
+          tabIndex={0} role="application" aria-roledescription="chart" onKeyDown={onKeyDown}
           style={{ touchAction: "pan-y", cursor: lineDrag || (hover && drawnLineAt(X(hover.m), hover.y)) ? "ns-resize"
             : drag.current?.moved ? "grabbing" : drawing?.placing ? "copy" : "crosshair" }}
-          aria-label={`${data.underlying} index and futures volume by minute with surges`}
+          aria-label={`${data.underlying} index and futures volume by minute with surges. Arrow keys pan, plus and minus zoom, Home and End go to the open and the latest minute, 0 resets.`}
           onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerUp} onPointerCancel={onPointerCancel}
-          onPointerLeave={() => { if (!drag.current?.moved) setHover(null); }} onDoubleClick={reset}>
+          onPointerLeave={() => { if (!drag.current?.moved) setHover(null); }} onDoubleClick={onDoubleClick}>
           <defs>
             <clipPath id={clipId}><rect x={L} y={T} width={PW} height={VY0 + VOL_H - T} /></clipPath>
             <clipPath id={`${clipId}-price`}><rect x={L} y={T} width={PW} height={PRICE_H} /></clipPath>
@@ -1134,7 +1387,9 @@ function SurgeChart({ date, live, until, nav, waiting, data, shown, groups, sele
             )}
             {/* ma-cross's 3-minute candles, EMAs and its trades' stop / target */}
             {candles.map(([t, o, hi, lo, c]) => {
-              const m = minutes(t), x = X(m + 1.5), w = Math.max(1.5, (PW / span) * 3 * 0.7);
+              // a candle of tf minutes sits over its minutes' points (each minute drawn at its own time, as the line and
+              // the volume bars are): a 1-minute candle on its minute, a 3-minute one centred on its middle minute
+              const m = minutes(t), x = X(m + (tf - 1) / 2), w = Math.max(1, (PW / span) * tf * 0.7);
               const col = c >= o ? "var(--color-up)" : "var(--color-down)";
               return (
                 <g key={`c-${t}`} opacity={0.8}>
@@ -1188,7 +1443,7 @@ function SurgeChart({ date, live, until, nav, waiting, data, shown, groups, sele
             {(drawing?.lines ?? []).filter((l) => l.draggable).map((l) => {
               const y = Y(shownPrice(l));
               return (
-                <rect key={`touch-${l.key}`} x={L} y={y - 7} width={W - R - L} height={14} fill="transparent"
+                <rect key={`touch-${l.key}`} data-line={l.key} x={L} y={y - 7} width={W - R - L} height={14} fill="transparent"
                   pointerEvents="all" style={{ touchAction: "none", cursor: "ns-resize" }} />
               );
             })}
@@ -1369,6 +1624,12 @@ function SurgeChart({ date, live, until, nav, waiting, data, shown, groups, sele
             <line x1={X(cursor)} x2={X(cursor)} y1={T} y2={VY0 + VOL_H} stroke="var(--color-accent)" strokeOpacity={0.6}
               strokeDasharray="4 3" pointerEvents="none" />
           )}
+          {hover != null && (
+            <g pointerEvents="none">
+              <rect x={X(hover.m) - 21} y={VY0 + VOL_H + 3} width={42} height={16} rx={2} fill="var(--color-text)" />
+              <text x={X(hover.m)} y={VY0 + VOL_H + 15} textAnchor="middle" fontSize="10.5" fill="var(--color-panel)" className="num">{hhmm(hover.m)}</text>
+            </g>
+          )}
           {crossY != null && (
             <g pointerEvents="none">
               <line x1={L} x2={W - R} y1={crossY} y2={crossY} stroke="var(--color-text)" strokeOpacity={0.25} strokeDasharray="3 3" />
@@ -1379,25 +1640,16 @@ function SurgeChart({ date, live, until, nav, waiting, data, shown, groups, sele
             </g>
           )}
         </svg>
-        {tip && (
+        {latestOut && (
+          <button type="button" onClick={goLatest} title="go to the latest minute (End)" aria-label="Go to the latest minute"
+            className="absolute z-10 rounded border border-line bg-panel/90 px-1.5 py-0.5 text-xs shadow hover:border-accent"
+            style={{ right: `calc(${(R / W) * 100}% + 6px)`, top: `calc(${((T + PRICE_H) / H) * 100}% - 1.75rem)` }}>latest ⇥</button>
+        )}
+        {tip && tipMore && (
           <div className="pointer-events-none absolute top-2 z-10 w-72 rounded border border-line bg-panel px-3 py-2 text-xs shadow-lg"
             style={{ left: `calc(${tipLeft}% + ${tipLeft > 55 ? "-18.5rem" : "0.75rem"})` }}>
+            {/* the time, price, volume, VWAP / EMAs and premium are in the legend row above the chart */}
             <div className="num font-semibold">{hhmm(tip.m)} · {nf(tip.price, 2)}</div>
-            {tip.vol && (
-              <div className="num text-muted">futures {nf(tip.vol.v)}{tip.vol.n ? ` · ${nf(tip.vol.v / tip.vol.n, 1)}× normal` : ""}</div>
-            )}
-            {(tip.vwap != null || tip.ema != null) && tip.price != null && (
-              <div className="num text-muted">
-                {tip.vwap != null && <>VWAP {nf(tip.vwap, 0)} ({signed(tip.price - tip.vwap, 0)})</>}
-                {tip.vwap != null && tip.ema != null && " · "}
-                {tip.ema != null && <>EMA20 {nf(tip.ema, 0)} ({signed(tip.price - tip.ema, 0)})</>}
-              </div>
-            )}
-            {tip.emas.length > 0 && tip.price != null && (
-              <div className="num text-muted">
-                {tip.emas.map((e) => `${e.name} ${nf(e.v, 0)} (${signed(tip.price! - e.v!, 0)})`).join(" · ")}
-              </div>
-            )}
             {tip.auction && (tip.auction[1] != null || tip.auction[2] != null) && (
               <div className="num text-muted">
                 {tip.auction[0]}{tip.auction[1] != null && <> · synthetic {nf(tip.auction[1], 1)}</>}
@@ -1407,9 +1659,6 @@ function SurgeChart({ date, live, until, nav, waiting, data, shown, groups, sele
             )}
             {tip.maxPain != null && tip.price != null && (
               <div className="num text-muted">max pain {nf(tip.maxPain, 0)} ({signed(tip.price - tip.maxPain, 0)}) · expiry {maxPain.data?.expiry}</div>
-            )}
-            {(tip.ce != null || tip.pe != null) && prem && (
-              <div className="num text-muted">{nf(prem.strike)} CE {nf(tip.ce, 1)} · PE {nf(tip.pe, 1)}</div>
             )}
             {tip.price != null && (tip.up || tip.down || tip.inside.length > 0) && (
               <div className="num text-muted">

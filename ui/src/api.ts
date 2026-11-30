@@ -962,6 +962,8 @@ export interface CredentialProfile {
 export interface SessionStructure {
   source: "ticks" | "bars";
   candles: [string, number, number, number, number][];
+  /** the day's 1-minute bars [t, open, high, low, close] (30 Nov 2026; absent from an older server) */
+  minutes?: [string, number, number, number, number][];
   ema9: [string, number][];
   ema20: [string, number][];
   swings: { t: string; at: string; price: number; high: boolean }[];

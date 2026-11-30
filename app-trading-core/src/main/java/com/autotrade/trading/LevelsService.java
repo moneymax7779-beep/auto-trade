@@ -86,7 +86,10 @@ class LevelsService {
         boolean today = day.equals(LocalDate.now(MarketTime.IST));
         Cached hit = cache.get(key);
         long now = System.currentTimeMillis();
-        if (hit != null && (!today || now - hit.at() < 30_000)) {
+        // a past day is kept for good only once complete (a day read before its data was there is read again: after 30 s,
+        // or 5 minutes for a day with no index data at all, such as a weekend's date, so it is not recomputed all evening)
+        long ttl = !today && Integer.valueOf(0).equals(hit == null ? null : hit.value().get("indexMinutes")) ? 300_000 : 30_000;
+        if (hit != null && ((!today && complete(hit.value(), day)) || now - hit.at() < ttl)) {
             return hit.value();
         }
         Map<String, Object> value = compute(day, underlying);
@@ -157,8 +160,15 @@ class LevelsService {
         out.put("underlying", underlying);
         out.put("levels", levels);
         out.put("source", fromBars ? "bars" : "ticks");
+        out.put("indexMinutes", bars.size());
+        out.put("indexLast", bars.isEmpty() ? null : bars.getLast().t().toString());
         Map<String, Object> lines = new LinkedHashMap<>();
+        // the live session's own VWAP feature; else the own capture's futures ticks (the same exchange VWAP the live
+        // engine reads, 30 Nov 2026: the Mac has no live features since 1 Oct); else the stored futures bars
         List<Object> vwap = vwap(day, underlying);
+        if (vwap.isEmpty()) {
+            vwap = tickVwap(day, underlying);
+        }
         lines.put("vwap", vwap.isEmpty() ? candleVwap(day, underlying) : vwap);
         lines.put("ema20", ema(bars, 20));
         out.put("lines", lines);
@@ -383,6 +393,64 @@ class LevelsService {
                     basis.add(parse(rs.getString(3)));
                 }, day, underlying, day, underlying);
         return smoothVwap(times, proxy, basis, BASIS_WINDOW);
+    }
+
+    /**
+     * The chart VWAP from the own capture's futures ticks: the nearest future's session VWAP as the exchange sends it
+     * (each tick's average traded price, what the live engine's {@code structure.vwapSpotProxy} starts from) at each
+     * minute's last tick, less the futures-index basis averaged over the trailing {@link #BASIS_WINDOW} minutes.
+     */
+    private List<Object> tickVwap(LocalDate day, String underlying) {
+        List<String> times = new ArrayList<>();
+        List<Double> proxy = new ArrayList<>();
+        List<Double> basis = new ArrayList<>();
+        java.sql.Timestamp from = ts(day, LocalTime.of(9, 15)), to = ts(day, LocalTime.of(15, 30));
+        String minute = "(date_trunc('minute', recv_ts) at time zone '" + IST + "')::time";
+        // every part bounded by recv_ts: the tick tables are chunked by it (session_date alone scanned every chunk)
+        jdbc.query("with near as (select min(expiry) e from md.future_tick where underlying = ? and session_date = ? and expiry >= ? "
+                        + "and recv_ts >= ? and recv_ts < ?), "
+                        + "fut as (select " + minute + " m, (array_agg(price order by recv_ts desc, src_seq desc))[1] px, "
+                        + "(array_agg(session_vwap order by recv_ts desc, src_seq desc) filter (where session_vwap > 0))[1] vw "
+                        + "from md.future_tick where underlying = ? and session_date = ? and expiry = (select e from near) "
+                        + "and recv_ts >= ? and recv_ts < ? group by 1), "
+                        + "idx as (select " + minute + " m, (array_agg(price order by recv_ts desc, src_seq desc))[1] px "
+                        + "from md.index_tick where underlying = ? and session_date = ? and recv_ts >= ? and recv_ts < ? group by 1) "
+                        + "select to_char(f.m, 'HH24:MI'), f.vw, f.px - i.px from fut f join idx i on i.m = f.m "
+                        + "where f.vw is not null order by f.m",
+                rs -> {
+                    double b = rs.getDouble(3);
+                    times.add(rs.getString(1));
+                    proxy.add(rs.getDouble(2) - b);
+                    basis.add(b);
+                }, underlying, day, day, from, to, underlying, day, from, to, underlying, day, from, to);
+        return smoothVwap(times, proxy, basis, BASIS_WINDOW);
+    }
+
+    /**
+     * Whether a past day's levels can be kept for good: computed with the day's index minutes, and (for a day of the last
+     * week) with a VWAP line reaching to within 15 minutes of the index's last minute. The Mac's daily sync loads a day's
+     * index ticks about half a minute before its futures ticks, and a day read in between, or before the sync (30 Nov
+     * 2026: NIFTY's levels were kept at 17:50 with no index data at all), would otherwise be kept without them; it is read
+     * again instead.
+     */
+    static boolean complete(Map<String, Object> value, LocalDate day) {
+        if (!(value.get("indexMinutes") instanceof Number n) || n.intValue() == 0) {
+            return false;
+        }
+        if (day.isBefore(LocalDate.now(MarketTime.IST).minusDays(7))) {
+            return true;                                 // as it will stay
+        }
+        if (!(value.get("lines") instanceof Map<?, ?> lines) || !(lines.get("vwap") instanceof List<?> vwap)) {
+            return true;
+        }
+        if (vwap.isEmpty()) {
+            return false;
+        }
+        // the VWAP reaching to within 15 minutes of the index's last minute (a day read while its futures were loading has
+        // a line that stops early)
+        Object last = ((List<?>) vwap.getLast()).getFirst();
+        return !(value.get("indexLast") instanceof String indexLast)
+                || LocalTime.parse((String) last).plusMinutes(15).compareTo(LocalTime.parse(indexLast)) >= 0;
     }
 
     /**

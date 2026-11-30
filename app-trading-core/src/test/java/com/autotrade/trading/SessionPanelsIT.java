@@ -98,6 +98,12 @@ class SessionPanelsIT {
         Map<String, Object> structure = panels.structure(session, "nifty");
         assertThat(structure).containsEntry("source", "bars");
         assertThat((List<?>) structure.get("candles")).hasSize(30);
+        // the minute bars under them, for the index chart's 1 / 5 / 15-minute candles
+        assertThat((List<?>) structure.get("minutes")).hasSize(90);
+        assertThat(((List<?>) structure.get("minutes")).getFirst()).isEqualTo(List.of("09:15", 25000.0, 25001.0, 24999.0, 25000.0));
+        // a finished day is kept for good only with its minute bars (one read before the ticks were loaded is read again)
+        assertThat(SessionPanelsController.hasMinutes(structure)).isTrue();
+        assertThat(SessionPanelsController.hasMinutes(Map.of("minutes", List.of(), "candles", List.of()))).isFalse();
         @SuppressWarnings("unchecked")
         Map<String, Object> trade = ((List<Map<String, Object>>) structure.get("trades")).getFirst();
         // the 09:45 slot's low (24,899) is a swing once the 09:51 slot closes (09:54); target 2 x the 181-point risk
@@ -117,7 +123,7 @@ class SessionPanelsIT {
         // the index page's day structure: the session's candles, EMAs and swings, no trades
         Map<String, Object> day = panels.dayStructure(DAY.toString(), "nifty");
         assertThat(day).containsEntry("source", "bars").containsEntry("trades", List.of());
-        for (String key : List.of("candles", "ema9", "ema20", "swings")) {
+        for (String key : List.of("candles", "minutes", "ema9", "ema20", "swings")) {
             assertThat(day.get(key)).as(key).isEqualTo(structure.get(key));
         }
 

@@ -34,12 +34,14 @@ export function useStructureToggles(page: "index" | "session" = "index"): [Struc
 }
 
 /** The ma-cross toggle row; {@code stops} off where no trades' stops are known (a viewer, or no session). */
-export function StructureTogglesBar({ toggles, onChange, stops = true }:
-  { toggles: StructureToggles; onChange: (t: StructureToggles) => void; stops?: boolean }) {
+export function StructureTogglesBar({ toggles, onChange, stops = true, candles = true }:
+  { toggles: StructureToggles; onChange: (t: StructureToggles) => void; stops?: boolean;
+    /** false: no candles chip (the index chart picks candles and their timeframe in its own toolbar) */
+    candles?: boolean }) {
   const items = [
     ["emas", <><i className="mr-1.5 inline-block h-0.5 w-3 align-middle" style={{ background: EMA9_COLOR }} />EMA9
       <i className="mx-1.5 inline-block h-0.5 w-3 align-middle" style={{ background: EMA20_3M_COLOR }} />EMA20 3m</>],
-    ["candles", "3-min candles"],
+    ...(candles ? [["candles", "3-min candles"]] : []),
     ...(stops ? [["stops", <><span style={{ color: STOP_COLOR }}>stop</span> / <span style={{ color: TARGET_COLOR }}>target</span></>]] : []),
   ] as [keyof StructureToggles, ReactNode][];
   return (
