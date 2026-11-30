@@ -122,7 +122,7 @@ class KiteLoginIT {
     void aLoginStoresTheTokenInAnOwnerOnlyFileAndActivatesTheAccount() throws Exception {
         String state = state(login.start(owner, account));
 
-        KiteLogin.Result r = login.callback("req-1", "success", state);
+        KiteLogin.Result r = login.callback("req-1", "success", state, "local-owner");
 
         assertThat(r.ok()).as(r.message()).isTrue();
         assertThat(r.message()).contains("SIM001").contains("250,000");
@@ -139,7 +139,7 @@ class KiteLoginIT {
         assertThat(jdbc.queryForMap("select connection_status, external_broker_user_id from acct.broker_account where id = ?",
                 account)).containsEntry("connection_status", "ACTIVE").containsEntry("external_broker_user_id", "SIM001");
 
-        assertThat(login.callback("req-2", "success", state).ok()).as("a state is single-use").isFalse();
+        assertThat(login.callback("req-2", "success", state, "local-owner").ok()).as("a state is single-use").isFalse();
 
         // the worker's reads find the day's session (key from the secret store, token from the file); none elsewhere
         KiteSessionSource sessions = new KiteSessionSource(dataSource, props, new BrokerLoginProperties(null, null, null, null, null));
@@ -159,7 +159,7 @@ class KiteLoginIT {
                 .contains("ZERODHA-1 (owner, ZERODHA DRY_RUN, 0 strategies, session until");
 
         // a second login replaces the session: one ACTIVE row
-        assertThat(login.callback("req-3", "success", state(login.start(owner, account))).ok()).isTrue();
+        assertThat(login.callback("req-3", "success", state(login.start(owner, account)), "local-owner").ok()).isTrue();
         assertThat(jdbc.queryForList("select status from acct.broker_session where broker_account_id = ? order by id",
                 String.class, account)).containsExactly("EXPIRED", "ACTIVE");
 
@@ -186,15 +186,46 @@ class KiteLoginIT {
 
     @Test
     void theWrongZerodhaClientOrAFailedLoginStoresNothing() {
-        KiteLogin.Result wrong = login.callback("req-9", "success", state(login.start(owner, wrongClientAccount)));
+        KiteLogin.Result wrong = login.callback("req-9", "success", state(login.start(owner, wrongClientAccount)), "local-owner");
         assertThat(wrong.ok()).isFalse();
         assertThat(wrong.message()).contains("SIM001").contains("AB1234");
         assertThat(Files.exists(dir.resolve("sessions").resolve("kite-" + wrongClientAccount + ".token"))).isFalse();
         assertThat(jdbc.queryForObject("select count(*) from acct.broker_session where broker_account_id = ?", Long.class,
                 wrongClientAccount)).isZero();
 
-        assertThat(login.callback("req-10", "cancelled", state(login.start(owner, account))).ok()).isFalse();
-        assertThat(login.callback("req-11", "success", "forged-state").ok()).isFalse();
+        assertThat(login.callback("req-10", "cancelled", state(login.start(owner, account)), "local-owner").ok()).isFalse();
+        assertThat(login.callback("req-11", "success", "forged-state", "local-owner").ok()).isFalse();
+    }
+
+    @Test
+    void theRedirectMustComeBackAsTheUserWhoStartedTheLoginAndSurvivesARestart() {
+        String state = state(login.start(owner, account));
+        assertThat(jdbc.queryForObject("select count(*) from acct.broker_login_state where state_hash = ?", Long.class,
+                LoginStates.hash(state))).as("pending in the database, as a hash only").isOne();
+        assertThat(jdbc.queryForObject("select count(*) from acct.broker_login_state where state_hash = ?", Long.class,
+                state)).isZero();
+
+        KiteLogin.Result other = login.callback("req-20", "success", state, "kc-viewer");
+        assertThat(other.ok()).isFalse();
+        assertThat(other.message()).contains("started by another user").doesNotContain("local-owner");
+        assertThat(jdbc.queryForObject("select count(*) from exec.audit_log where broker_account_id = ? "
+                + "and action = 'SESSION_LOGIN_WRONG_SIGN_IN'", Long.class, account)).isOne();
+        assertThat(login.callback("req-21", "success", state, "local-owner").ok()).as("used up by the refused attempt")
+                .isFalse();
+        assertThat(login.callback("req-22", "success", state(login.start(owner, account)), null).ok())
+                .as("no signed-in user").isFalse();
+
+        // a restart: a new KiteLogin (nothing in memory) finishes a login the old one started
+        String started = state(login.start(owner, account));
+        KiteLogin restarted = new KiteLogin(dataSource, new TransactionTemplate(new DataSourceTransactionManager(dataSource)),
+                props, new TelegramNotifier(props), new TradingDays(EXCHANGE));
+        KiteLogin.Result r = restarted.callback("req-23", "success", started, "local-owner");
+        assertThat(r.ok()).as(r.message()).isTrue();
+
+        String old = state(login.start(owner, account));
+        jdbc.update("update acct.broker_login_state set created_at = now() - interval '11 minutes' where state_hash = ?",
+                LoginStates.hash(old));
+        assertThat(login.callback("req-24", "success", old, "local-owner").message()).contains("expired");
     }
 
     @Test

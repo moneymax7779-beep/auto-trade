@@ -41,6 +41,8 @@ const SessionDetailPage = page(() => import("./pages/SessionsPage"), "SessionDet
 const SessionsPage = page(() => import("./pages/SessionsPage"), "SessionsPage");
 const SettingsPage = page(() => import("./pages/SettingsPage"), "SettingsPage");
 const TodayPage = page(() => import("./pages/TodayPage"), "TodayPage");
+const DayPage = page(() => import("./pages/DayPage"), "DayPage");
+const DayLinkEnded = page(() => import("./pages/DayPage"), "DayLinkEnded");
 // mobile phase 1: the phone's trading screens (also reachable on the desktop by their address)
 const HomeScreen = page(() => import("./mobile/HomeScreen"), "HomeScreen");
 const PositionsScreen = page(() => import("./mobile/PositionsScreen"), "PositionsScreen");
@@ -79,6 +81,7 @@ const MEMBER_NAV: readonly NavItem[] = [
   ["/index/NIFTY", "NIFTY"],          // the index charts, read-only: the chart and the trades only (10 Nov 2026)
   ["/index/SENSEX", "SENSEX"],
   ["/index/BANKNIFTY", "BANKNIFTY"],
+  ["/day", "Today's plan"],           // trader day link (30 Nov 2026): broker login, capital, loss limit, strategies
   ["/today", "Today"],
   ["/brokers", "Brokers"],
   ["/accounts", "My accounts"],
@@ -101,6 +104,7 @@ const MORE_NAV = NAV.filter(([to]) => !BAR_KEEP.has(to));
 // "User activity" is the Activity panel on the Family page (23 Nov 2026: "why I am unable to see the Users login sessions":
 // it was there, below the workspaces, and easy to miss)
 const ADMIN_NAV: readonly NavItem[] = [["/admin/positions", "Open positions"], ["/admin/desk", "Desk"],
+  ["/day", "Members' day plans"],     // trader day link (30 Nov 2026): each member account's plan and the admin's ceilings
   ["/household#activity", "User activity"]];
 
 /**
@@ -180,10 +184,37 @@ export function App() {
   // off, the extra panels would otherwise show refusals until the next read)
   const me = useQuery({ queryKey: ["me"], queryFn: () => get<Me>("/api/me"), staleTime: 15_000, refetchInterval: 15_000 });
   const execMe = useQuery({ queryKey: ["exec-me"], queryFn: () => get<ExecMe>("/api/execution/me"), staleTime: 30_000,
-    retry: false });
+    retry: false, enabled: me.data != null && !me.data.dayLink });     // not on a day-link session's list
   const location = useLocation();
   // offline, React Query pauses the call (it never fails): show the shell then, and let each page say it is offline
   if (me.isPending && me.fetchStatus !== "paused") return null;
+  // a Telegram day-link session (30 Nov 2026): today's page only, whatever the address (the server refuses the rest);
+  // remembered in the tab so that its end shows "send /day" instead of a Keycloak sign-in (main.tsx)
+  let wasDayLink = false;
+  try {
+    if (me.data?.dayLink) sessionStorage.setItem("autotrade.dayLink", "1");
+    else if (me.data) sessionStorage.removeItem("autotrade.dayLink");
+    wasDayLink = sessionStorage.getItem("autotrade.dayLink") === "1";
+  } catch { wasDayLink = !!me.data?.dayLink; }
+  if (!me.data && me.error && wasDayLink) {
+    return <main className="px-4 pt-10"><Suspense fallback={null}><DayLinkEnded /></Suspense></main>;
+  }
+  if (me.data?.dayLink) {
+    return (
+      <div className="min-h-full">
+        <header className="sticky top-0 z-10 border-b border-line bg-bg/90 pt-[env(safe-area-inset-top)] backdrop-blur">
+          <div className="mx-auto flex max-w-5xl items-center justify-between gap-3 px-4 py-2.5">
+            <span className="font-semibold">auto-trade · today</span>
+            <span className="text-sm text-muted">{me.data.user}</span>
+          </div>
+        </header>
+        <main className="mx-auto max-w-5xl px-4 pb-10 pt-4">
+          {location.pathname !== "/day" && <Navigate to="/day" replace />}
+          <Suspense fallback={<p className="text-sm text-muted">Loading…</p>}><DayPage /></Suspense>
+        </main>
+      </div>
+    );
+  }
   // fails closed: if /api/me cannot be read, the member's menu (the server refuses the rest anyway)
   const member = !me.data || (me.data.mode === "oidc" && !me.data.operator);
   // the exit desk is the platform admin's (the server refuses everyone else too)
@@ -233,6 +264,7 @@ export function App() {
             <Route path="/notifications" element={<NotificationsScreen />} />
             <Route path="/live" element={<Navigate to="/index/NIFTY" replace />} />
             <Route path="/index/:underlying" element={<IndexPage />} />
+            <Route path="/day" element={<DayPage />} />
             <Route path="/today" element={<TodayPage />} />
             <Route path="/brokers" element={<BrokersPage />} />
             <Route path="/brokers/add" element={<BrokerWizard />} />
@@ -258,6 +290,7 @@ export function App() {
           <Route path="/config" element={<ConfigPage />} />
           <Route path="/accounts" element={<AccountsPage />} />
           <Route path="/household" element={<HouseholdPage />} />
+          <Route path="/day" element={<DayPage />} />
           <Route path="/today" element={<TodayPage />} />
           <Route path="/brokers" element={<BrokersPage />} />
             <Route path="/brokers/add" element={<BrokerWizard />} />
@@ -286,6 +319,9 @@ interface Me {
    */
   fullView?: boolean;
   logout: boolean;
+  /** signed in from a Telegram day link (30 Nov 2026): today's page only, until dayLinkEndsAt */
+  dayLink?: boolean;
+  dayLinkEndsAt?: string;
 }
 
 /** Who is signed in (Keycloak, autotrade.auth.mode=oidc) and a sign-out; nothing with mode none. */

@@ -84,4 +84,45 @@ class SignedUserFilterTest {
         sign(huge, "satyacp99", big);
         assertThat(run(filter, huge)).containsExactly("401", null);
     }
+
+    /** Trader day link (plan 2026-11-30 P1a): the link session is inside the signature and keeps to its list. */
+    @Test
+    void aLinkSessionIsSignedWithTheUserAndReachesOnlyItsList() throws Exception {
+        SignedUserFilter filter = new SignedUserFilter(SECRET, CLOCK);
+        long now = CLOCK.instant().getEpochSecond();
+        String body = "{\"capital\":100000}";
+        String path = "/api/execution/accounts/7/day-plan";
+
+        MockHttpServletRequest ok = new MockHttpServletRequest("POST", path);
+        ok.setContent(body.getBytes(StandardCharsets.UTF_8));
+        ok.addHeader(Access.HEADER, "ravi");
+        ok.addHeader(UserSignature.LINK, "42");
+        ok.addHeader(UserSignature.TS, String.valueOf(now));
+        ok.addHeader(UserSignature.SIG, UserSignature.sign(SECRET, UserSignature.signedName("ravi", "42"), now, "POST", path,
+                body.getBytes(StandardCharsets.UTF_8)));
+        assertThat(run(filter, ok)[0]).isEqualTo("200");
+        assertThat(ok.getAttribute(Access.LINK_ATTRIBUTE)).isEqualTo("42");
+
+        MockHttpServletRequest stripped = new MockHttpServletRequest("POST", path);
+        stripped.setContent(body.getBytes(StandardCharsets.UTF_8));
+        stripped.addHeader(Access.HEADER, "ravi");
+        stripped.addHeader(UserSignature.TS, String.valueOf(now));
+        stripped.addHeader(UserSignature.SIG, UserSignature.sign(SECRET, UserSignature.signedName("ravi", "42"), now, "POST",
+                path, body.getBytes(StandardCharsets.UTF_8)));
+        assertThat(run(filter, stripped)[0]).as("the link header stripped: the signature no longer matches").isEqualTo("401");
+
+        MockHttpServletRequest added = new MockHttpServletRequest("POST", path);
+        added.setContent(body.getBytes(StandardCharsets.UTF_8));
+        added.addHeader(Access.HEADER, "ravi");
+        added.addHeader(UserSignature.LINK, "43");
+        added.addHeader(UserSignature.TS, String.valueOf(now));
+        added.addHeader(UserSignature.SIG, UserSignature.sign(SECRET, "ravi", now, "POST", path,
+                body.getBytes(StandardCharsets.UTF_8)));
+        assertThat(run(filter, added)[0]).as("a link header added to a full sign-in's request").isEqualTo("401");
+
+        MockHttpServletRequest settings = post("ravi", "{\"enabled\":false}");
+        settings.addHeader(UserSignature.LINK, "42");
+        sign(settings, UserSignature.signedName("ravi", "42"), "{\"enabled\":false}");
+        assertThat(run(filter, settings)).as("account settings need a full sign-in").containsExactly("403", null);
+    }
 }

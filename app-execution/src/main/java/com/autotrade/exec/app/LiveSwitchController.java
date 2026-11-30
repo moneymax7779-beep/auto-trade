@@ -175,6 +175,10 @@ class LiveSwitchController {
                 a.displayName() + " is not a broker follower account");
         boolean reset = Boolean.TRUE.equals(body.reset());
         require(reset || body.strategies() != null, "strategies: the list to trade LIVE (or reset: true)");
+        // the trader day-link rule here too (review 30 Nov 2026): after 09:15, nothing added to today's plan's LIVE list
+        String refused = DayRules.live(jdbc, tradingDays, java.time.Clock.systemUTC(), user, a,
+                reset ? null : body.strategies());
+        require(refused == null, refused);
         FollowerRisk risk = risk(a);
         LiveStrategies live = new LiveStrategies(jdbc.getDataSource());
         java.util.List<String> before = live.effective(a.id(), risk);
@@ -411,6 +415,14 @@ class LiveSwitchController {
         out.put("accounts", rows);
         out.put("canEdit", user.admin());
         return out;
+    }
+
+    /** The exchange calendar for the after-09:15 rule (absent in some tests: weekdays then). */
+    private TradingDays tradingDays;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void tradingDays(TradingDays tradingDays) {
+        this.tradingDays = tradingDays;
     }
 
     private static FollowerRisk risk(BrokerAccount a) {

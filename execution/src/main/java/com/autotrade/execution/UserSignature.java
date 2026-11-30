@@ -24,6 +24,11 @@ public final class UserSignature {
     public static final String TS = "X-Autotrade-Ts";
     public static final String SIG = "X-Autotrade-Sig";
     public static final long MAX_SKEW_SECONDS = 60;
+    /**
+     * Trader day link (plan 2026-11-30 P1a): the id of the link session the user came through, when they did. It is part
+     * of what is signed ({@link #signedName}), so it can be neither added to nor stripped from a signed request.
+     */
+    public static final String LINK = "X-Autotrade-Link";
 
     private UserSignature() {
     }
@@ -41,6 +46,14 @@ public final class UserSignature {
         } catch (GeneralSecurityException e) {
             throw new IllegalStateException("HMAC-SHA256 is not available", e);
         }
+    }
+
+    /**
+     * The name the signature covers: the user alone, or the user and the link session they came through (a user name never
+     * holds a line break, so the two can never be confused).
+     */
+    public static String signedName(String user, String link) {
+        return link == null || link.isBlank() ? user : user + "\nlink=" + link.trim();
     }
 
     /** Null when the request's signature is good; else why it is refused. */

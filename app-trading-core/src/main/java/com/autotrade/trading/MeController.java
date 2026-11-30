@@ -36,7 +36,12 @@ class MeController {
         // fullView: the index pages with all their panels (the owner always; a member while the owner has turned their own
         // switch on, 28 Nov 2026, per trader since 29 Nov 2026)
         boolean fullView = memberView.getIfAvailable(() -> MemberView.fixed(false)).fullView(auth, principal);
+        if (principal instanceof DayLinkAuthentication link) {
+            // a Telegram day-link session (plan 2026-11-30 P1a): today's page only, never the operator, until its end
+            return Map.of("mode", "oidc", "user", link.getName(), "operator", false, "fullView", false, "logout", true,
+                    "dayLink", true, "dayLinkEndsAt", link.endsAt().toString());
+        }
         return Map.of("mode", "oidc", "user", principal == null ? "" : principal.getName(), "operator", operator,
-                "fullView", fullView, "logout", true);
+                "fullView", fullView, "logout", true, "dayLink", false);
     }
 }

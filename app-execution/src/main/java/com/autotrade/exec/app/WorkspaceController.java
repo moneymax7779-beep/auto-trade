@@ -181,6 +181,9 @@ class WorkspaceController {
             }
             if (wanted == TradingDay.Mode.LIVE) {
                 String why = liveRefusal(tenant, now.brokerAccountId());
+                if (why == null) {
+                    why = dayRefusal(user, now.brokerAccountId());          // trader day link plan, 30 Nov 2026
+                }
                 if (why != null) {
                     return why;
                 }
@@ -280,6 +283,35 @@ class WorkspaceController {
                     + "): one broker live at a time";
         }
         return canaryRefusal(a);                                        // 23 Nov 2026: the latest canary passed
+    }
+
+    /**
+     * Trader day link (plan 2026-11-30, decisions 2 and 3): the day's broker goes LIVE only with today's plan for it, with at
+     * least one LIVE strategy; from a Telegram link session only after a broker login made in that session (a link
+     * forwarded before use must not be enough to put real money on an account already logged in). Null when it may.
+     */
+    String dayRefusal(Access.User user, long accountId) {
+        BrokerAccount a = accounts.byId(accountId).orElse(null);
+        String name = a == null ? "the day's broker" : a.displayName();
+        DayPlanController.Plan plan = DayPlanController.plan(jdbc, accountId, TradingDay.today());
+        if (plan == null) {
+            return "no plan for today on " + name + ": confirm today's capital, loss limit and strategies first (it "
+                    + "stays PAPER until you do)";
+        }
+        if (plan.live().isEmpty()) {
+            return "today's plan for " + name + " has no LIVE strategy: it trades PAPER";
+        }
+        if (user.viaLink()) {
+            // a login started in this very link session (review 30 Nov 2026: not any login made after the link was used)
+            Boolean fresh = jdbc.queryForObject("select exists (select 1 from acct.broker_session where broker_account_id = ? "
+                    + "and status = 'ACTIVE' and expires_at > now() and day_link_id = ?)", Boolean.class, accountId,
+                    user.linkId());
+            if (!Boolean.TRUE.equals(fresh)) {
+                return "signed in from a Telegram link: log in to " + name + "'s broker from today's page first (a "
+                        + "login made in this session), then switch LIVE";
+            }
+        }
+        return null;
     }
 
     record Limits(Double dailyLossLimit, Boolean clear) {

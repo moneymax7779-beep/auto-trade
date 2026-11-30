@@ -88,7 +88,7 @@ class GrowwLogin {
             Instant now = Instant.now();
             Instant expires = expiry(t.path("expiry").asString(""), now);
             sessions.activate(account, app, "groww", user.subject(), Map.of("ucc", ucc, "accessToken", token), now, expires,
-                    detail);
+                    detail, user.linkId());
             return new KiteLogin.Result(true, account.displayName(), "Logged in as Groww client " + ucc + ", " + funds + ".");
         } catch (RuntimeException e) {         // never a 500: the page says why (code review 7 Nov 2026)
             sessions.failed(account, app, user.subject(), e.getMessage());

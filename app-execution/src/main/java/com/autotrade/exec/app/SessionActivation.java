@@ -101,6 +101,12 @@ class SessionActivation {
      */
     void activate(BrokerAccount account, App app, String tokenFile, String actor, Map<String, Object> file,
                   Instant acquired, Instant expires, Map<String, Object> detail) {
+        activate(account, app, tokenFile, actor, file, acquired, expires, detail, null);
+    }
+
+    /** As above, from the day-link session {@code dayLinkId} (null: a full sign-in), recorded on the session row. */
+    void activate(BrokerAccount account, App app, String tokenFile, String actor, Map<String, Object> file,
+                  Instant acquired, Instant expires, Map<String, Object> detail, Long dayLinkId) {
         Map<String, Object> content = new LinkedHashMap<>(file);
         content.put("accountId", account.id());
         content.put("expiresAt", expires.toString());
@@ -111,7 +117,7 @@ class SessionActivation {
                     + ")");
         }
         try {
-            record(account, app, tokenFile, acquired, expires);
+            record(account, app, tokenFile, acquired, expires, dayLinkId);
         } catch (RuntimeException e) {
             // no session row: the token file must not stay behind (code review 7 Nov 2026)
             try {
@@ -129,13 +135,15 @@ class SessionActivation {
         tradingDay.sessionStarted(account, actor);         // a LIVE day there needs a new switch in the new session
     }
 
-    private void record(BrokerAccount account, App app, String tokenFile, Instant acquired, Instant expires) {
+    private void record(BrokerAccount account, App app, String tokenFile, Instant acquired, Instant expires,
+                        Long dayLinkId) {
         tx.executeWithoutResult(t -> {
             jdbc.update("update acct.broker_session set status = 'EXPIRED' where broker_account_id = ? and status = 'ACTIVE'",
                     account.id());
             jdbc.update("insert into acct.broker_session (broker_account_id, token_ref, acquired_at, expires_at, "
-                    + "last_validated_at, status) values (?, ?, ?, ?, now(), 'ACTIVE')", account.id(),
-                    BrokerSecrets.tokenRef(tokenFile, account.id()), Timestamp.from(acquired), Timestamp.from(expires));
+                    + "last_validated_at, status, day_link_id) values (?, ?, ?, ?, now(), 'ACTIVE', ?)", account.id(),
+                    BrokerSecrets.tokenRef(tokenFile, account.id()), Timestamp.from(acquired), Timestamp.from(expires),
+                    dayLinkId);
             accounts.setConnectionStatus(account.id(), "ACTIVE");
             jdbc.update("update acct.broker_credential_profile set verified_at = now(), last_check_error = null, "
                     + "updated_at = now() where id = ?", app.profileId());

@@ -31,11 +31,29 @@ class Access {
     static final String HEADER = "X-Autotrade-User";
 
     /**
+     * The request attribute {@link SignedUserFilter} sets to the link session id the proxy named inside its signature
+     * (trader day link, plan 2026-11-30 P1a).
+     */
+    static final String LINK_ATTRIBUTE = "autotrade.link";
+
+    /**
      * @param id        acct.app_user id
      * @param granted   tenants where this user is SUPPORT with an active grant
      * @param ownerless tenants where this user is SUPPORT and no active OWNER exists
+     * @param linkId    the day-link session the user came through (plan 2026-11-30 P1a), null for a full sign-in
+     * @param linkSince when that link was used (the session's start), null for a full sign-in
      */
-    record User(long id, String subject, Map<Long, String> roles, Set<Long> granted, Set<Long> ownerless) {
+    record User(long id, String subject, Map<Long, String> roles, Set<Long> granted, Set<Long> ownerless, Long linkId,
+                java.time.Instant linkSince) {
+
+        User(long id, String subject, Map<Long, String> roles, Set<Long> granted, Set<Long> ownerless) {
+            this(id, subject, roles, granted, ownerless, null, null);
+        }
+
+        /** Signed in through a Telegram day link (a limited session), not a full Keycloak sign-in. */
+        boolean viaLink() {
+            return linkId != null;
+        }
 
         boolean sees(long tenantId) {
             return roles.containsKey(tenantId);
@@ -46,9 +64,12 @@ class Access {
             return "SUPPORT".equals(roles.get(tenantId));
         }
 
-        /** SUPPORT working with the member's grant, or in a workspace without an active OWNER. */
+        /**
+         * SUPPORT working with the member's grant, or in a workspace without an active OWNER. Never from a Telegram day-link
+         * session (review 30 Nov 2026): the platform admin's reach needs a full sign-in.
+         */
         boolean helping(long tenantId) {
-            return support(tenantId) && (granted.contains(tenantId) || ownerless.contains(tenantId));
+            return !viaLink() && support(tenantId) && (granted.contains(tenantId) || ownerless.contains(tenantId));
         }
 
         boolean mayAct(long tenantId) {
@@ -69,7 +90,8 @@ class Access {
 
         /** The platform admin: ADMIN of a tenant (their own). */
         boolean admin() {
-            return roles.containsValue("ADMIN");
+            // review 30 Nov 2026: never from a Telegram day-link session (whoever holds the owner's Telegram is not the admin)
+            return !viaLink() && roles.containsValue("ADMIN");
         }
 
         /**
@@ -132,7 +154,38 @@ class Access {
             jdbc.update("update acct.invite set status = 'ACCEPTED', accepted_at = now() where username = ? "
                     + "and status = 'PENDING'", subject);
         }
-        return new User(id, subject, roles, granted, ownerless);
+        Long linkId = null;
+        java.time.Instant linkSince = null;
+        String link = currentLink();
+        if (link != null) {
+            // a day-link session (plan 2026-11-30 P1a): it must be this user's, used, not revoked and not over
+            long linkRow;
+            try {
+                linkRow = Long.parseLong(link);
+            } catch (NumberFormatException e) {
+                throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "bad link session");
+            }
+            List<java.sql.Timestamp> since = jdbc.queryForList("select used_at from acct.day_link where id = ? and "
+                    + "app_user_id = ? and used_at is not null and revoked_at is null and session_ends_at > now()",
+                    java.sql.Timestamp.class, linkRow, id);
+            if (since.isEmpty()) {
+                throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "the link session has ended: ask the bot for "
+                        + "a new link (/day) or sign in");
+            }
+            linkId = linkRow;
+            linkSince = since.getFirst().toInstant();
+        }
+        return new User(id, subject, roles, granted, ownerless, linkId, linkSince);
+    }
+
+    /** The link session the current request came through, when it did ({@link SignedUserFilter}). */
+    private static String currentLink() {
+        if (org.springframework.web.context.request.RequestContextHolder.getRequestAttributes()
+                instanceof org.springframework.web.context.request.ServletRequestAttributes a) {
+            Object link = a.getRequest().getAttribute(LINK_ATTRIBUTE);
+            return link == null ? null : link.toString();
+        }
+        return null;
     }
 
     static void require(boolean allowed, String what) {

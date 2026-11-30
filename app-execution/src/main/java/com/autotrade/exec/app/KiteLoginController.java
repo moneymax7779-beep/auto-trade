@@ -46,10 +46,12 @@ class KiteLoginController {
     }
 
     @GetMapping("/api/execution/kite/callback")
-    ResponseEntity<String> callback(@RequestParam(value = "request_token", required = false) String requestToken,
+    ResponseEntity<String> callback(@RequestHeader(value = Access.HEADER, required = false) String subject,
+                                    @RequestParam(value = "request_token", required = false) String requestToken,
                                     @RequestParam(value = "status", required = false) String status,
                                     @RequestParam(value = "state", required = false) String state) {
-        KiteLogin.Result r = login.callback(requestToken, status, state);
+        // the user the browser is signed in as must be the one who started the login (P0, 30 Nov 2026)
+        KiteLogin.Result r = login.callback(requestToken, status, state, subject);
         return BrokerLoginPage.result("Kite", r.ok(), r.ok() ? "Kite session active" : "Kite login failed", r.account(),
                 r.message());
     }

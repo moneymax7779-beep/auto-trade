@@ -3,14 +3,10 @@ package com.autotrade.exec.app;
 import java.net.URI;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
-import java.security.SecureRandom;
-import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalTime;
-import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
 
 import javax.sql.DataSource;
 
@@ -39,18 +35,13 @@ import tools.jackson.databind.JsonNode;
 @Component
 class UpstoxLogin {
 
-    private static final Duration STATE_LIFETIME = Duration.ofMinutes(10);
     static final LocalTime EXPIRY = LocalTime.of(3, 30);
-
-    private record Pending(long accountId, String subject, Instant created) {
-    }
 
     private final SessionActivation sessions;
     private final AccountStore accounts;
     private final BrokerLoginProperties props;
     private final BrokerHttp.PerAccount https;
-    private final Map<String, Pending> pending = new ConcurrentHashMap<>();
-    private final SecureRandom random = new SecureRandom();
+    private final LoginStates states;                      // P0 (30 Nov 2026): pending logins in the database
     private final UpstoxDenyList denied;
 
     /** Tests: no Upstox key or user denied. */
@@ -71,6 +62,7 @@ class UpstoxLogin {
         this.sessions = sessions;
         this.accounts = new AccountStore(dataSource);
         this.props = props;
+        this.states = new LoginStates(dataSource);
     }
 
     /** Upstox's login page for this account (the caller must be allowed to act on it). */
@@ -84,25 +76,28 @@ class UpstoxLogin {
         if (app.redirectUri() == null) {
             throw new IllegalArgumentException("the Upstox app has no redirect URL");
         }
-        Instant cutoff = Instant.now().minus(STATE_LIFETIME);
-        pending.values().removeIf(p -> p.created().isBefore(cutoff));
-        byte[] bytes = new byte[16];
-        random.nextBytes(bytes);
-        String state = HexFormat.of().formatHex(bytes);
-        pending.put(state, new Pending(accountId, user.subject(), Instant.now()));
+        String state = states.start("UPSTOX", accountId, user.subject(), user.linkId());
         return URI.create(props.upstoxApi() + "/v2/login/authorization/dialog?response_type=code&client_id="
                 + enc(sessions.secrets.read(app.keyRef())) + "&redirect_uri=" + enc(app.redirectUri()) + "&state=" + state);
     }
 
-    /** Upstox's redirect: exchange, check, store. Never throws to the browser. */
-    KiteLogin.Result callback(String code, String state) {
-        Pending p = state == null ? null : pending.remove(state);
-        if (p == null || p.created().plus(STATE_LIFETIME).isBefore(Instant.now())) {
-            return new KiteLogin.Result(false, null, "This login link has expired or was already used. Start the login again.");
+    /**
+     * Upstox's redirect, arriving signed in as {@code subject}: exchange, check, store. Never throws to the browser. The
+     * login must have been started by the same user (P0, 30 Nov 2026).
+     */
+    KiteLogin.Result callback(String code, String state, String subject) {
+        LoginStates.Taken taken = states.take("UPSTOX", state, subject);
+        LoginStates.Pending p = taken.pending();
+        if (p == null) {
+            return new KiteLogin.Result(false, null, taken.refusal());
         }
         BrokerAccount account = accounts.byId(p.accountId()).orElse(null);
         if (account == null) {
             return new KiteLogin.Result(false, null, "The account no longer exists.");
+        }
+        if (taken.refusal() != null) {
+            sessions.failed(account, null, String.valueOf(subject), "signed in as another user than the one who started it");
+            return new KiteLogin.Result(false, account.displayName(), taken.refusal());
         }
         if (code == null || code.isBlank()) {
             sessions.failed(account, null, p.subject(), "Upstox returned no code");
@@ -153,7 +148,7 @@ class UpstoxLogin {
             Instant now = Instant.now();
             Instant expires = SessionActivation.next(now, EXPIRY);
             sessions.activate(account, app, "upstox", p.subject(), Map.of("userId", user, "accessToken", access), now,
-                    expires, detail);
+                    expires, detail, p.dayLinkId());
             return new KiteLogin.Result(true, account.displayName(), "Logged in as Upstox client " + user + ", " + funds
                     + ". Session valid until 03:30 IST.");
         } catch (RuntimeException e) {         // never a 500: the page says why (code review 7 Nov 2026)

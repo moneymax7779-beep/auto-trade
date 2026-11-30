@@ -128,7 +128,8 @@ class SecurityConfig {
     SecurityFilterChain securityChain(HttpSecurity http, AuthProperties auth,
                                       org.springframework.beans.factory.ObjectProvider<ActivityWeb> activityWeb,
                                       org.springframework.beans.factory.ObjectProvider<MemberView> memberView,
-                                      org.springframework.beans.factory.ObjectProvider<MemberSessions> memberSessions) throws Exception {
+                                      org.springframework.beans.factory.ObjectProvider<MemberSessions> memberSessions,
+                                      org.springframework.beans.factory.ObjectProvider<DayLinkSessions> dayLinks) throws Exception {
         // user activity (23 Nov 2026); off where no recorder is configured (the web slice tests)
         ActivityWeb activity = activityWeb.getIfAvailable(() -> new ActivityWeb(ActivityRecorder.disabled(),
                 new com.autotrade.trading.activity.ClientAddress(null)));
@@ -156,6 +157,9 @@ class SecurityConfig {
                         // mobile phase 4: the browser fetches these without the session (manifest, worker, icons): static,
                         // nothing about anyone; the worker itself passes every /api/** call through to this chain
                         .requestMatchers(HttpMethod.GET, PWA_FILES).permitAll()
+                        // the Telegram day link (plan 2026-11-30 P1a): its page (uses nothing) and its Continue button
+                        .requestMatchers(HttpMethod.GET, "/day-link").permitAll()
+                        .requestMatchers(HttpMethod.POST, "/day-link").permitAll()
                         .requestMatchers(HttpMethod.POST, OPERATOR_POSTS).hasAuthority(auth.operatorAuthority())
                         .requestMatchers(MEMBER_APIS).authenticated()
                         .requestMatchers(HttpMethod.GET, MEMBER_CHART_GETS).authenticated()
@@ -173,6 +177,8 @@ class SecurityConfig {
                                 activity.ended(authentication, ActivityRecorder.EndReason.LOGOUT))
                         .logoutSuccessHandler(logout))
                 .exceptionHandling(e -> e.defaultAuthenticationEntryPointFor(signInAgain, scripts))
+                // a day-link session: ended when revoked or over, and kept to DayLinkScope (plan 2026-11-30 P1a)
+                .addFilterBefore(new DayLinkGuard(dayLinks.getIfAvailable()), AuthorizationFilter.class)
                 .addFilterBefore(new MaxSessionAge(auth.maxSession(), Clock.systemUTC(),
                         a -> activity.ended(a, ActivityRecorder.EndReason.MAX_AGE)), AuthorizationFilter.class)
                 .addFilterAfter(activity.seenFilter(), AuthorizationFilter.class)

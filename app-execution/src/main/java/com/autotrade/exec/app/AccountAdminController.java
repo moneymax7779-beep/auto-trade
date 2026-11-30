@@ -447,6 +447,27 @@ class AccountAdminController {
         Access.require(user.manages(a.tenantId()), user.support(a.tenantId())
                 ? "SUPPORT needs the member's grant (their Settings page) to change settings"
                 : "only an OWNER or ADMIN may change an account's settings");
+        // the trader day-link rules here too (review 30 Nov 2026): the admin's ceilings, only tighter after 09:15
+        String refused = DayRules.money(jdbc, tradingDays, java.time.Clock.systemUTC(), user, a, body.allocation(),
+                body.dailyLossLimit(), Boolean.TRUE.equals(body.clearDailyLossLimit()));
+        require(refused == null, refused);
+        return applySettings(user, subject, a, body);
+    }
+
+    /** The exchange calendar for the after-09:15 rule (absent in some tests: weekdays then). */
+    private TradingDays tradingDays;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void tradingDays(TradingDays tradingDays) {
+        this.tradingDays = tradingDays;
+    }
+
+    /**
+     * The settings change itself, once the caller's right to it is checked: by {@link #settings} (OWNER / ADMIN) and by
+     * today's plan ({@link DayPlanController}, within the platform admin's ceilings).
+     */
+    Map<String, Object> applySettings(Access.User user, String subject, BrokerAccount a, Settings body) {
+        long id = a.id();
         require(a.role().name().equals("FOLLOWER_TRADE"), a.displayName() + " is not a follower account");
         require(a.paperOf() == null, a.displayName() + " is a paper twin: change its broker account, the twin follows");
         boolean daily = dailySwitch(a.tenantId());

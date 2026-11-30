@@ -17,7 +17,10 @@ const nativeFetch = window.fetch.bind(window);
 let signingIn = false;
 window.fetch = async (input, init) => {
   const response = await nativeFetch(input, init);
-  if (response.status === 401 && response.headers.get("X-Autotrade-Sign-In") && !signingIn) {
+  // a Telegram day-link session that ended shows its own message (DayPage), not a Keycloak sign-in it may not have
+  let dayLink = false;
+  try { dayLink = sessionStorage.getItem("autotrade.dayLink") === "1"; } catch { dayLink = false; }
+  if (response.status === 401 && response.headers.get("X-Autotrade-Sign-In") && !signingIn && !dayLink) {
     signingIn = true;
     let last = 0;
     try {

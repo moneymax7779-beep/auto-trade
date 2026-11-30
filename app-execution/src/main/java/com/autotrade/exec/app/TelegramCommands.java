@@ -165,6 +165,23 @@ class TelegramCommands {
         return bot;
     }
 
+    /** The Telegram day link (plan 2026-11-30 P1a; null in tests that do not need it). */
+    private DayLinks dayLinks;
+
+    @Autowired(required = false)
+    void dayLinks(DayLinks dayLinks) {
+        this.dayLinks = dayLinks;
+    }
+
+    /** /day: a new one-time link to today's page, signed in (sent by {@link DayLinks} to this, the caller's own chat). */
+    private String day(Caller c) {
+        if (dayLinks == null) {
+            return "Day links are not set up on this server.";
+        }
+        DayLinks.Issued sent = dayLinks.send(c.appUserId(), "Your trading page for today.");
+        return sent == null ? "No link sent (no public address set, or this chat is not a private chat)." : "DAY";
+    }
+
     /** The admin exits' audit detail and member message (null: none in tests that do not need them). */
     private AdminExits adminExits;
 
@@ -303,6 +320,10 @@ class TelegramCommands {
             case "/orders" -> reply(caller, orders(caller), "ORDERS");
             case "/pnl" -> reply(caller, pnl(caller), "PNL");
             case "/login" -> reply(caller, login(caller), "LOGIN");
+            case "/day" -> {
+                String r = day(caller);
+                yield "DAY".equals(r) ? "DAY" : reply(caller, r, "DAY_NOT_SENT");   // the link is its own message
+            }
             case "/unlink" -> unlink(caller);
             case "/kill" -> kill(updateId, caller, arg);
             case "/killall" -> killAll(updateId, caller);
@@ -359,6 +380,7 @@ class TelegramCommands {
                 /positions   open positions
                 /orders   today's orders
                 /pnl   today's result per account (booked + open at the bid)
+                /day   a one-time link to today's page (signed in): broker login, capital, loss limit, strategies
                 /login   accounts that still need today's broker login, with the link
                 /exit [ID [LOTS]]   sell one open position now (pick it), or LOTS of it
                 /flatten [ACCOUNT]   kill switch on + sell every open position
@@ -503,6 +525,9 @@ class TelegramCommands {
     /** This chat stops being the caller's (plan C1): no command from it runs any more; the web links it again. */
     private String unlink(Caller c) {
         jdbc.update("update acct.app_user set telegram_chat_id = null where id = ?", c.appUserId());
+        // the chat's day links and link sessions end with it (review 30 Nov 2026: a lost phone)
+        jdbc.update("update acct.day_link set revoked_at = now(), revoked_by = 'telegram-unlinked' where app_user_id = ? "
+                + "and revoked_at is null", c.appUserId());
         for (long tenant : c.user().tenants()) {
             kills.audit(tenant, null, c.actor(), "TELEGRAM_UNLINKED", Map.of("chat", c.chat()));
         }

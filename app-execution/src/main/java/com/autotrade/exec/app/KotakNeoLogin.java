@@ -110,7 +110,7 @@ class KotakNeoLogin {
             Instant now = Instant.now();
             Instant expires = SessionActivation.next(now, LocalTime.of(23, 59, 59));
             sessions.activate(account, app, "kotak", user.subject(), Map.of("ucc", ucc, "token", token, "sid", sid,
-                    "baseUrl", base), now, expires, detail);
+                    "baseUrl", base), now, expires, detail, user.linkId());
             return new KiteLogin.Result(true, account.displayName(), "Logged in as Kotak client " + ucc + ", " + funds
                     + ". Session kept until the end of today.");
         } catch (RuntimeException e) {         // never a 500: the page says why (code review 7 Nov 2026)

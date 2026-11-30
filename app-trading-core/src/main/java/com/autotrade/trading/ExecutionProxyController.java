@@ -56,6 +56,8 @@ class ExecutionProxyController {
     ResponseEntity<byte[]> forward(HttpServletRequest request, @RequestBody(required = false) byte[] body,
                                    Principal principal) {
         String user = signedIn ? (principal == null ? null : principal.getName()) : defaultUser;
+        // a Telegram day-link session (plan 2026-11-30 P1a): the workers are told which, inside the signature
+        String link = signedIn && principal instanceof DayLinkAuthentication d ? Long.toString(d.linkId()) : null;
         if (user == null || user.isBlank()) {
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED).contentType(MediaType.APPLICATION_JSON)
                     .body("{\"error\":\"sign in first\"}".getBytes(StandardCharsets.UTF_8));  // the chain should have refused it
@@ -70,12 +72,16 @@ class ExecutionProxyController {
         HttpRequest.Builder out = HttpRequest.newBuilder(URI.create(target + pathAndQuery))
                 .timeout(Duration.ofSeconds(150))                  // a flatten works orders to their end
                 .header(USER, user);                                // never the caller's own header
+        if (link != null) {
+            out.header(com.autotrade.execution.UserSignature.LINK, link);
+        }
         if (secret != null) {
             long now = java.time.Instant.now().getEpochSecond();
             byte[] signed = "POST".equals(request.getMethod()) && body != null ? body : new byte[0];
             out.header(com.autotrade.execution.UserSignature.TS, String.valueOf(now))
-                    .header(com.autotrade.execution.UserSignature.SIG, com.autotrade.execution.UserSignature.sign(secret, user,
-                            now, request.getMethod(), pathAndQuery, signed));
+                    .header(com.autotrade.execution.UserSignature.SIG, com.autotrade.execution.UserSignature.sign(secret,
+                            com.autotrade.execution.UserSignature.signedName(user, link), now, request.getMethod(),
+                            pathAndQuery, signed));
         }
         if ("POST".equals(request.getMethod())) {
             out.header("Content-Type", MediaType.APPLICATION_JSON_VALUE)

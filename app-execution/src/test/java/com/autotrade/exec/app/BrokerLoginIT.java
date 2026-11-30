@@ -377,10 +377,14 @@ class BrokerLoginIT {
         assertThat(url.toString()).startsWith(kotakBase + "/v2/login/authorization/dialog?response_type=code&client_id="
                 + "up-key-mala&redirect_uri=https%3A%2F%2Fapp.example%2Fapi%2Fexecution%2Fupstox%2Fcallback&state=");
         String state = url.getQuery().replaceAll(".*state=", "");
-        assertThat(upstox.callback("bad", state).ok()).isFalse();
-        assertThat(upstox.callback("good", state).message()).as("a state is used once").contains("expired or was already used");
+        assertThat(upstox.callback("bad", state, "mala").ok()).isFalse();
+        assertThat(upstox.callback("good", state, "mala").message()).as("a state is used once").contains("expired or was already used");
+        // P0 (30 Nov 2026): the redirect must come back as the user who started the login
         state = upstox.start(mala, acc).getQuery().replaceAll(".*state=", "");
-        KiteLogin.Result r = upstox.callback("good", state);
+        assertThat(upstox.callback("good", state, "someone-else").message()).contains("started by another user")
+                .contains("Nothing was stored");
+        state = upstox.start(mala, acc).getQuery().replaceAll(".*state=", "");
+        KiteLogin.Result r = upstox.callback("good", state, "mala");
         assertThat(r.ok()).isTrue();
         assertThat(r.message()).contains("Upstox client 7AB12C").contains("125,001");
         assertThat(jdbc.queryForObject("select connection_status from acct.broker_account where id = ?", String.class, acc))
@@ -393,7 +397,7 @@ class BrokerLoginIT {
         // another client's login is refused and stores nothing
         upstoxUser = "ZZ9999";
         state = upstox.start(mala, acc).getQuery().replaceAll(".*state=", "");
-        assertThat(upstox.callback("good", state).message()).contains("ZZ9999").contains("Nothing was stored");
+        assertThat(upstox.callback("good", state, "mala").message()).contains("ZZ9999").contains("Nothing was stored");
         upstoxUser = "7AB12C";
         // logout: the session ends here, the token file goes, and a LIVE day there would go back to PAPER
         jdbc.update("insert into acct.trading_day_event (tenant_id, broker_account_id, mode, reason) values (?, ?, 'LIVE', "
@@ -435,7 +439,7 @@ class BrokerLoginIT {
         // the app is the member's own, but Upstox answers as a denied user: nothing is stored
         apps.keys("zara", id, new BrokerAppController.Keys("own-app-key-9", "up-secret", null));
         String state = denyingLogin.start(zara, acc).getQuery().replaceAll(".*state=", "");
-        KiteLogin.Result r = denyingLogin.callback("good", state);   // the stand-in answers as 7AB12C
+        KiteLogin.Result r = denyingLogin.callback("good", state, "zara");   // the stand-in answers as 7AB12C
         assertThat(r.ok()).isFalse();
         assertThat(r.message()).contains("market data service").contains("Nothing was stored");
         assertThat(dir.resolve("sessions").resolve("upstox-" + acc + ".token")).doesNotExist();

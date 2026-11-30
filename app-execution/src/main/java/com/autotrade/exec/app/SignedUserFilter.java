@@ -60,7 +60,20 @@ class SignedUserFilter extends OncePerRequestFilter {
     protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain chain)
             throws ServletException, IOException {
         String user = request.getHeader(Access.HEADER);
+        String link = request.getHeader(UserSignature.LINK);
+        if (user != null && link != null && !link.isBlank()
+                && !com.autotrade.execution.DayLinkScope.allowed(request.getMethod(), request.getRequestURI())) {
+            // a Telegram day-link session (plan 2026-11-30 P1a) reaches only its own list; the UI's server refuses first
+            response.setStatus(HttpServletResponse.SC_FORBIDDEN);
+            response.setContentType("application/json");
+            response.getOutputStream().write("{\"error\":\"sign in fully for this (a day-link session reaches today's page, the broker logins and the stop controls only)\"}".getBytes(StandardCharsets.UTF_8));
+            return;
+        }
         if (secret == null || user == null) {
+            // no secret (a local or single-user setup): the headers are trusted as sent, the link with them
+            if (user != null && link != null && !link.isBlank()) {
+                request.setAttribute(Access.LINK_ATTRIBUTE, link.trim());
+            }
             chain.doFilter(request, response);
             return;
         }
@@ -75,12 +88,16 @@ class SignedUserFilter extends OncePerRequestFilter {
             return;
         }
         String query = request.getQueryString();
-        String refused = UserSignature.refusal(secret, user, request.getHeader(UserSignature.TS),
+        // the link session (plan 2026-11-30 P1a) is inside the signature: it can be neither added nor stripped
+        String refused = UserSignature.refusal(secret, UserSignature.signedName(user, link), request.getHeader(UserSignature.TS),
                 request.getHeader(UserSignature.SIG), request.getMethod(),
                 request.getRequestURI() + (query == null ? "" : "?" + query), body, clock.instant().getEpochSecond());
         if (refused != null) {
             refuse(request, response, user, refused);
             return;
+        }
+        if (link != null && !link.isBlank()) {
+            request.setAttribute(Access.LINK_ATTRIBUTE, link.trim());
         }
         chain.doFilter(new CachedBody(request, body), response);
     }

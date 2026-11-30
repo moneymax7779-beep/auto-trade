@@ -2,7 +2,6 @@ package com.autotrade.exec.app;
 
 import java.net.URI;
 import java.nio.file.Path;
-import java.security.SecureRandom;
 import java.sql.Timestamp;
 import java.time.Duration;
 import java.time.Instant;
@@ -10,7 +9,6 @@ import java.time.LocalTime;
 import java.time.ZoneId;
 import java.time.ZonedDateTime;
 import java.util.HashMap;
-import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -59,15 +57,11 @@ class KiteLogin {
 
     private static final Logger log = LoggerFactory.getLogger(KiteLogin.class);
     private static final ZoneId IST = ZoneId.of("Asia/Kolkata");
-    private static final Duration STATE_LIFETIME = Duration.ofMinutes(10);
     private static final LocalTime TOKEN_FLUSH = LocalTime.of(6, 0);
     private static final JsonMapper JSON = JsonMapper.builder().build();
 
     /** What a login attempt ended with, for the page the browser lands on. */
     record Result(boolean ok, String account, String message) {
-    }
-
-    private record Pending(long accountId, String subject, Instant created) {
     }
 
     private record Profile(long id, String apiKeyRef, String apiSecretRef, String externalUserId) {
@@ -79,9 +73,8 @@ class KiteLogin {
     private final KillSwitches audit;
     private final BrokerSecrets secrets;
     private final KiteLoginProperties props;
-    private final Map<String, Pending> pending = new ConcurrentHashMap<>();
+    private final LoginStates states;                      // P0 (30 Nov 2026): pending logins in the database
     private final Map<Long, Object> accountLocks = new ConcurrentHashMap<>();
-    private final SecureRandom random = new SecureRandom();
     private final TelegramNotifier telegram;
     private final TradingDays tradingDays;
     private final com.autotrade.execution.AccountEgress egress;
@@ -116,6 +109,7 @@ class KiteLogin {
         this.secrets = new BrokerSecrets(Path.of(props.secretsDir()), Path.of(props.sessionsDir()),
                 Path.of(brokers.storeDir()));
         this.props = props;
+        this.states = new LoginStates(dataSource);
     }
 
     /** The Zerodha login page for this account (the caller must be allowed to act on it). */
@@ -131,23 +125,27 @@ class KiteLogin {
             throw new IllegalArgumentException(account.displayName() + " has no Zerodha client id: set it first "
                     + "(bin/autotrade kite-profile ... --account " + account.displayName() + " --client-id XX0000)");
         }
-        sweepPending();
-        byte[] bytes = new byte[16];
-        random.nextBytes(bytes);
-        String state = HexFormat.of().formatHex(bytes);
-        pending.put(state, new Pending(accountId, user.subject(), Instant.now()));
+        String state = states.start("ZERODHA", accountId, user.subject(), user.linkId());
         return new KiteAuth(config(secrets.read(profile.apiKeyRef())), null).loginUrl(state);
     }
 
-    /** Kite's redirect: exchange, check, store. Never throws to the browser; the result says what happened. */
-    Result callback(String requestToken, String status, String state) {
-        Pending p = state == null ? null : pending.remove(state);
-        if (p == null || p.created().plus(STATE_LIFETIME).isBefore(Instant.now())) {
-            return new Result(false, null, "This login link has expired or was already used. Start the login again.");
+    /**
+     * Kite's redirect, arriving signed in as {@code subject}: exchange, check, store. Never throws to the browser; the
+     * result says what happened. The login must have been started by the same user (P0, 30 Nov 2026).
+     */
+    Result callback(String requestToken, String status, String state, String subject) {
+        LoginStates.Taken taken = states.take("ZERODHA", state, subject);
+        LoginStates.Pending p = taken.pending();
+        if (p == null) {
+            return new Result(false, null, taken.refusal());
         }
         BrokerAccount account = accounts.byId(p.accountId()).orElse(null);
         if (account == null) {
             return new Result(false, null, "The account no longer exists.");
+        }
+        if (taken.refusal() != null) {
+            safeAudit(account, String.valueOf(subject), "SESSION_LOGIN_WRONG_SIGN_IN", Map.of("startedBy", p.subject()));
+            return new Result(false, account.displayName(), taken.refusal());
         }
         if (!"success".equals(status) || requestToken == null || requestToken.isBlank()) {
             safeAudit(account, p.subject(), "SESSION_LOGIN_FAILED", Map.of("status", String.valueOf(status)));
@@ -188,8 +186,9 @@ class KiteLogin {
                     jdbc.update("update acct.broker_session set status = 'EXPIRED' where broker_account_id = ? "
                             + "and status = 'ACTIVE'", account.id());
                     jdbc.update("insert into acct.broker_session (broker_account_id, token_ref, acquired_at, expires_at, "
-                            + "last_validated_at, status) values (?, ?, ?, ?, now(), 'ACTIVE')", account.id(),
-                            BrokerSecrets.tokenRef(account.id()), Timestamp.from(session.loginTime()), Timestamp.from(expires));
+                            + "last_validated_at, status, day_link_id) values (?, ?, ?, ?, now(), 'ACTIVE', ?)", account.id(),
+                            BrokerSecrets.tokenRef(account.id()), Timestamp.from(session.loginTime()), Timestamp.from(expires),
+                            p.dayLinkId());
                     accounts.setConnectionStatus(account.id(), "ACTIVE");
                     // the Brokers page's last check of the app (trader workspaces, V29)
                     jdbc.update("update acct.broker_credential_profile set verified_at = now(), last_check_error = null "
@@ -265,9 +264,9 @@ class KiteLogin {
     }
 
     /**
-     * 08:30 IST, trading days: the login link of every enabled ZERODHA DRY_RUN / LIVE account without a session. In a
-     * family member's workspace (DAILY_SWITCH, V29) only the day's broker, when it is LIVE-eligible, and the link goes to
-     * the member's own chat (they may log in any time; until they do and switch LIVE, the day trades PAPER).
+     * 08:30 IST, trading days: the login link of every enabled ZERODHA DRY_RUN / LIVE account without a session, to the
+     * owner's chat. A member workspace (DAILY_SWITCH, V29) gets its members' Telegram day link instead ({@link DayLinks},
+     * plan 2026-11-30 P2: every broker, signed in, with today's plan), not this bare Kite link.
      */
     @Scheduled(cron = "0 30 8 * * MON-FRI", zone = "Asia/Kolkata")
     void morningLinks() {
@@ -278,8 +277,8 @@ class KiteLogin {
                 + "t.trading_control = 'DAILY_SWITCH' daily from acct.broker_account a join acct.tenant t on t.id = a.tenant_id "
                 + "where a.broker_type = 'ZERODHA' and a.enabled and a.trade_mode in ('DRY_RUN', 'LIVE') "
                 + "and a.credential_profile_id is not null and not exists (select 1 from acct.broker_session s "
-                + "where s.broker_account_id = a.id and s.status = 'ACTIVE') and (t.trading_control <> 'DAILY_SWITCH' "
-                + "or a.id = (select broker_account_id from acct.trading_state(a.tenant_id, now()))) order by a.id")) {
+                + "where s.broker_account_id = a.id and s.status = 'ACTIVE') and t.trading_control <> 'DAILY_SWITCH' "
+                + "order by a.id")) {
             long id = ((Number) row.get("id")).longValue();
             String name = (String) row.get("display_name");
             if (props.publicBaseUrl() == null) {
@@ -335,10 +334,5 @@ class KiteLogin {
         ZonedDateTime t = ZonedDateTime.ofInstant(now, IST);
         ZonedDateTime flush = t.toLocalDate().atTime(TOKEN_FLUSH).atZone(IST);
         return (flush.isAfter(t) ? flush : flush.plusDays(1)).toInstant();
-    }
-
-    private void sweepPending() {
-        Instant cutoff = Instant.now().minus(STATE_LIFETIME);
-        pending.values().removeIf(p -> p.created().isBefore(cutoff));
     }
 }

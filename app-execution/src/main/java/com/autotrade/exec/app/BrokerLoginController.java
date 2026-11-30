@@ -70,9 +70,11 @@ class BrokerLoginController {
     }
 
     @GetMapping("/api/execution/upstox/callback")
-    ResponseEntity<String> upstoxCallback(@RequestParam(value = "code", required = false) String code,
+    ResponseEntity<String> upstoxCallback(@RequestHeader(value = Access.HEADER, required = false) String subject,
+                                          @RequestParam(value = "code", required = false) String code,
                                           @RequestParam(value = "state", required = false) String state) {
-        KiteLogin.Result r = upstox.callback(code, state);
+        // the user the browser is signed in as must be the one who started the login (P0, 30 Nov 2026)
+        KiteLogin.Result r = upstox.callback(code, state, subject);
         return BrokerLoginPage.result("Upstox", r.ok(), r.ok() ? "Upstox session active" : "Upstox login failed", r.account(),
                 r.message());
     }

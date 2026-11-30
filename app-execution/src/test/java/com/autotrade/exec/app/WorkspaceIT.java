@@ -131,6 +131,15 @@ class WorkspaceIT {
         jdbc.update("insert into acct.broker_session (broker_account_id, token_ref, acquired_at, expires_at, status) values "
                 + "(?, 'file:kite-x.token', now(), now() + interval '6 hours', 'ACTIVE')", account);
         jdbc.update("update acct.broker_account set connection_status = 'ACTIVE' where id = ?", account);
+        planToday(account);
+    }
+
+    /** Today's plan with a LIVE strategy (trader day link, 30 Nov 2026: a member's day goes LIVE only with one). */
+    static void planToday(long account) {
+        jdbc.update("insert into acct.account_day_plan (broker_account_id, trade_date, capital, daily_loss_limit, "
+                + "live_strategies, paper_strategies, app_user_id) select id, (now() at time zone 'Asia/Kolkata')::date, "
+                + "300000, 30000, array['ma-cross'], array[]::text[], app_user_id from acct.broker_account where id = ?",
+                account);
     }
 
     @Test

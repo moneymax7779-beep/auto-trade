@@ -441,6 +441,9 @@ class MembersController {
     Map<String, Object> unlinkTelegram(@RequestHeader(value = Access.HEADER, required = false) String subject) {
         Access.User user = access.user(subject);
         jdbc.update("update acct.app_user set telegram_chat_id = null where id = ?", user.id());
+        // the chat's day links and link sessions end with it (review 30 Nov 2026: a lost phone)
+        jdbc.update("update acct.day_link set revoked_at = now(), revoked_by = 'telegram-unlinked' where app_user_id = ? "
+                + "and revoked_at is null", user.id());
         for (long tenant : user.tenants()) {
             audit.audit(tenant, null, user.subject(), "TELEGRAM_UNLINKED", Map.of("username", user.subject()));
         }
