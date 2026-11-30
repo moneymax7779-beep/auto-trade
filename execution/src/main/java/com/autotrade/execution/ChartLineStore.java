@@ -34,6 +34,18 @@ public final class ChartLineStore {
     /** A line still to be watched: waiting for its entry, or fired with a session's position perhaps open. */
     public static final Set<String> WORKING = Set.of("ARMED", "FIRED");
 
+    /**
+     * Waiting lines one index may hold at once (user, 29 Nov 2026: "I can have multiple line strategies"; chose "Bracket:
+     * first fill cancels rest"): while one line of the index is in a trade (FIRED) the others wait, and the first whose
+     * buy fills cancels them ({@link #cancelSiblings}); a refused or unfilled buy leaves them waiting. The index still has
+     * one trade at a time (the order manager keys a strategy's position by index; V62 keeps one FIRED line per day and
+     * index).
+     */
+    public static final int MAX_WAITING = 3;
+
+    /** {@link #claim}'s answer when another line of the index is FIRED: nothing written, the line keeps waiting. */
+    public static final String BLOCKED = "BLOCKED";
+
     /** A leg still holding (or buying, or selling) a position. */
     public static final Set<String> LEG_WORKING = Set.of("TRIGGERED", "OPEN", "EXITING");
 
@@ -106,7 +118,7 @@ public final class ChartLineStore {
 
     // ---- the owner's writes (the API) ----
 
-    /** Arms a PAPER line; IllegalStateException when the index already has a working line. */
+    /** Arms a PAPER line; IllegalStateException when the index has a line in a trade or {@link #MAX_WAITING} waiting. */
     public Line arm(LocalDate day, String by, String underlying, Kind kind, Lines lines, int lots, LocalTime validUntil,
                     double index) {
         return arm(day, by, underlying, kind, lines, lots, validUntil, index, "PAPER", null);
@@ -114,8 +126,8 @@ public final class ChartLineStore {
 
     /**
      * Arms a line of {@code mode} PAPER or LIVE (D2); a LIVE line records who confirmed it (the typed LIVE) and the rupee
-     * risk they were shown ({@code confirmedRisk}, null when unknown). IllegalStateException when the index already has a
-     * working line.
+     * risk they were shown ({@code confirmedRisk}, null when unknown). IllegalStateException when a line of the index is
+     * in a trade (FIRED) or it already has {@link #MAX_WAITING} waiting lines (checked under a lock per day and index).
      */
     public Line arm(LocalDate day, String by, String underlying, Kind kind, Lines lines, int lots, LocalTime validUntil,
                     double index, String mode, Double confirmedRisk) {
@@ -123,19 +135,29 @@ public final class ChartLineStore {
             throw new IllegalArgumentException("mode: PAPER or LIVE");
         }
         boolean live = "LIVE".equals(mode);
-        Long id;
-        try {
-            id = jdbc.queryForObject("insert into exec.chart_line (session_date, created_by, underlying, option_side, "
+        Long id = tx.execute(st -> {
+            lockIndex(day, underlying);
+            List<java.util.Map<String, Object>> working = jdbc.queryForList("select id, status from exec.chart_line "
+                    + "where session_date = ? and underlying = ? and status in ('ARMED', 'FIRED') order by id",
+                    Date.valueOf(day), underlying);
+            for (java.util.Map<String, Object> w : working) {
+                if ("FIRED".equals(w.get("status"))) {
+                    throw new IllegalStateException("chart line #" + w.get("id") + " on " + underlying + " is in a trade: "
+                            + "wait for it to finish, or Exit now, before arming another line");
+                }
+            }
+            if (working.size() >= MAX_WAITING) {
+                throw new IllegalStateException("at most " + MAX_WAITING + " waiting chart lines on " + underlying
+                        + ": cancel one first");
+            }
+            return jdbc.queryForObject("insert into exec.chart_line (session_date, created_by, underlying, option_side, "
                     + "entry_kind, entry_price, stop_price, target_price, buffer_points, no_chase_points, lots, valid_until, "
                     + "line_mode, live_confirmed_by, live_confirmed_at, confirmed_risk, status) values (?, ?, ?, ?, ?, ?, ?, ?, "
                     + "?, ?, ?, ?, ?, ?, case when ? then now() end, ?, 'ARMED') returning id", Long.class,
                     Date.valueOf(day), by, underlying, lines.side(), kind.name(), lines.entry(), lines.stop(), lines.target(),
                     lines.buffer(), lines.noChase(), lots, Time.valueOf(validUntil), mode, live ? by : null, live,
                     live ? confirmedRisk : null);
-        } catch (DuplicateKeyException e) {
-            throw new IllegalStateException("one working chart line at a time on " + underlying
-                    + ": cancel or exit the working one first");
-        }
+        });
         event(id, "ARMED", by, index, kind.name().toLowerCase(java.util.Locale.ROOT) + ", " + lots + " lot(s) on the model, "
                 + "until " + validUntil + ", " + mode + (live && confirmedRisk != null
                         ? String.format(java.util.Locale.ROOT, " (confirmed, risk shown %.0f)", confirmedRisk) : ""));
@@ -195,10 +217,21 @@ public final class ChartLineStore {
      * Accepted from ARMED, from FIRED (the other session fired it on the same tick: this one takes its own leg) and
      * from DONE without an Exit now (the other session's buy was refused and ended it first). Refused when this session
      * already has a leg of the line (never a second buy), when Exit now was asked, or when the owner ended it (cancelled,
-     * void, expired). Returns the line's status before the claim, null when refused.
+     * void, expired). Returns the line's status before the claim, null when refused, {@link #BLOCKED} when another line
+     * of its index is FIRED (V62: nothing written, the line keeps waiting). Taken under the same lock per day and index as
+     * {@link #arm}, so a line armed meanwhile always sees this one FIRED.
      */
     public String claim(long id, long sessionId, String label, double index) {
-        String before = jdbc.query("with f as (update exec.chart_line l set status = 'FIRED', status_reason = null, "
+        String before;
+        try {
+            before = tx.execute(st -> {
+                jdbc.query("select session_date, underlying from exec.chart_line where id = ?", rs -> {
+                    if (rs.next()) {
+                        lockIndex(rs.getDate(1).toLocalDate(), rs.getString(2));
+                    }
+                    return null;
+                }, id);
+                return jdbc.query("with f as (update exec.chart_line l set status = 'FIRED', status_reason = null, "
                 + "version = l.version + 1, updated_at = now() from exec.chart_line o where l.id = ? and o.id = l.id "
                 + "and l.status in ('ARMED', 'FIRED', 'DONE') and l.exit_requested_at is null "
                 + "and not exists (select 1 from exec.chart_line_leg g where g.chart_line_id = l.id and g.session_id = ?) "
@@ -207,6 +240,10 @@ public final class ChartLineStore {
                 + "select id, ?, ?, 'TRIGGERED' from f returning chart_line_id) "
                 + "select f.before from f join g on g.chart_line_id = f.id",
                 rs -> rs.next() ? rs.getString(1) : null, id, sessionId, sessionId, label);
+            });
+        } catch (DuplicateKeyException e) {          // thrown out of the transaction, so it is rolled back, not committed
+            return BLOCKED;                          // chart_line_one_fired: another line of the index is in a trade
+        }
         if (before != null) {
             event(id, switch (before) {
                 case "ARMED" -> "FIRED";
@@ -215,6 +252,25 @@ public final class ChartLineStore {
             }, label, index, "");
         }
         return before;
+    }
+
+    /**
+     * The bracket's other half (29 Nov 2026): line {@code id}'s buy filled, so every other waiting line of its day and
+     * index is cancelled. Idempotent (both sessions call it when their buy fills); returns the lines cancelled.
+     */
+    public int cancelSiblings(long id, String actor, double index) {
+        String reason = "chart line #" + id + " was bought first: one trade per index (bracket)";
+        List<Long> cancelled = jdbc.queryForList("update exec.chart_line s set status = 'CANCELLED', status_reason = ?, "
+                + "version = s.version + 1, updated_at = now() from exec.chart_line l where l.id = ? "
+                + "and s.session_date = l.session_date and s.underlying = l.underlying and s.status = 'ARMED' and s.id <> l.id "
+                + "returning s.id", Long.class, reason, id);
+        cancelled.forEach(other -> event(other, "CANCELLED", actor, index, reason));
+        return cancelled.size();
+    }
+
+    /** One writer at a time per day and index (arm and claim), for the bracket's limits; held to the transaction's end. */
+    private void lockIndex(LocalDate day, String underlying) {
+        jdbc.query("select pg_advisory_xact_lock(hashtext(?))", rs -> null, "chart_line|" + day + "|" + underlying);
     }
 
     /** Tests: as {@link #claim} for an actor with no session (the line only: no leg). */

@@ -141,6 +141,31 @@ class ReplayCacheTest {
         assertEquals(List.of(List.of(128L, 130L), List.of(128L, 130L)), seen);   // the key ignores the load order
     }
 
+    /**
+     * 29 Nov 2026, the replay desk: stored first, a run that stops after a few events (a paused, restarted or stopped
+     * desk) still leaves the day's file, and the next run reads it without the database.
+     */
+    @Test
+    void aStoreFirstRunKeepsTheDayEvenWhenItsReplayStopsEarly(@TempDir Path dir) throws Exception {
+        ReplayCache cache = new ReplayCache(dir, (d, ids) -> "c".repeat(64), true);
+        FakeSource src = new FakeSource();
+        List<MarketEvent> seen = new ArrayList<>();
+        assertThrows(IllegalStateException.class, () -> cache.replay(DAY, List.of(5L), src, e -> {
+            seen.add(e);
+            if (seen.size() == 3) {
+                throw new IllegalStateException("the desk restarted");       // stops after 3 delivered events
+            }
+        }));
+        assertEquals(1, src.calls);
+        try (var files = Files.list(dir)) {
+            assertEquals(1, files.filter(f -> f.toString().endsWith(".events.gz")).count(), "the day is kept");
+        }
+        List<MarketEvent> again = new ArrayList<>();
+        assertEquals(events().size(), cache.replay(DAY, List.of(5L), src, again::add));
+        assertEquals(1, src.calls);                                          // from the file, not the database
+        assertEquals(events(), again);
+    }
+
     @Test
     void anUnreadableFileIsRemovedAndTheDatabaseIsUsed(@TempDir Path dir) throws Exception {
         ReplayCache cache = new ReplayCache(dir, (d, ids) -> "a".repeat(64));

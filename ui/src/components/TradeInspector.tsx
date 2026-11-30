@@ -96,9 +96,13 @@ export function ReplayControls({ s }: { s: Status }) {
   const [until, setUntil] = useState("");
   if (s.mode !== "PAPER_REPLAY") return null;
   const why = (e: unknown) => (e instanceof Error ? e.message : String(e)).replace(/^(Error:\s*)?\d{3}:?\s*/, "");
-  const restartButton = (
-    <ConfirmButton tone="neutral" label="↺ Restart" confirmLabel="Start this day over?" disabled={restart.isPending}
-      onConfirm={() => restart.mutate()} />
+  // review 29 Nov 2026: a Restart while the replay is still opening its day (no tick replayed yet) cannot stop it and
+  // failed after 2 minutes, leaving the desk idle; it is offered once the first tick has been replayed
+  const restartButton = (loading = false) => (
+    <span title={loading ? "available once the replay has read its first ticks" : undefined}>
+      <ConfirmButton tone="neutral" label="↺ Restart" confirmLabel="Start this day over?" disabled={restart.isPending || loading}
+        onConfirm={() => restart.mutate()} />
+    </span>
   );
   const restartNote = restart.error ? <span className="text-down">Not restarted: {why(restart.error)}</span> : null;
   const failed = s.replayRestart?.startsWith("FAILED") ?? false;
@@ -107,7 +111,7 @@ export function ReplayControls({ s }: { s: Status }) {
       <div className="flex flex-wrap items-center gap-2 rounded border border-accent/40 bg-accent/5 px-3 py-2 text-xs">
         <span className="font-semibold">Replay {s.date}</span>
         <span className="rounded bg-accent/15 px-1.5 py-0.5 font-semibold text-accent">restarting</span>
-        <span className="text-muted">loading the day again (about a minute); it starts paused at the same time as before</span>
+        <span className="text-muted">loading the day again (a few minutes on this Mac); it starts paused at the same time as before</span>
       </div>
     );
   }
@@ -118,7 +122,7 @@ export function ReplayControls({ s }: { s: Status }) {
         <span className="font-semibold">Replay {s.date}</span>
         <span className="num">{s.lastEvent?.slice(0, 8) ?? "–"}</span>
         <span className="rounded bg-panel px-1.5 py-0.5 font-semibold text-muted">finished · {s.status}</span>
-        {restartButton}
+        {restartButton()}
         {failed && <span className="text-down">Restart {s.replayRestart?.toLowerCase()}</span>}
         {restartNote}
       </div>
@@ -153,7 +157,7 @@ export function ReplayControls({ s }: { s: Status }) {
           value={until} onChange={(e) => setUntil(e.target.value)} />
         <button type="submit" className={btn} disabled={!/^\d{2}:\d{2}(:\d{2})?$/.test(until)}>run until</button>
       </form>
-      <span className="ml-auto">{restartButton}</span>
+      <span className="ml-auto">{restartButton(!r.marketTime)}</span>
       {act.error && <span className="text-down">Not done: {why(act.error)}</span>}
       {restartNote}
     </div>

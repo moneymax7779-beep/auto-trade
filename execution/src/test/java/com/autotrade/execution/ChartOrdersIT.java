@@ -38,8 +38,8 @@ import com.zaxxer.hikari.HikariDataSource;
  * Chart orders end to end on a PAPER follower (14 Nov 2026): the trader arms entry, stop and target lines; the engine,
  * fed index ticks, buys the best ATM through the manual path when the entry line is crossed and sells when the stop or
  * target is; the worker's turn runs both; the engine's sync follows the outcome. Also: the line rules refuse bad
- * arms; one working order per account and index; a line moved after the engine read it wins; the stop first or a
- * gap past the entry voids it; a kill switch refuses the buy; Exit now ends it; valid-until expires it.
+ * arms; one working order per account and index; a line moved after the engine read it wins; the stop line does not
+ * count before the entry (29 Nov 2026), a gap past the entry voids it; a kill switch refuses the buy; Exit now ends it; valid-until expires it.
  */
 @Testcontainers(disabledWithoutDocker = true)
 class ChartOrdersIT {
@@ -349,17 +349,14 @@ class ChartOrdersIT {
     }
 
     @Test
-    void theStopFirstOrAGapPastTheEntryVoidsItAndAMovedLineWins() {
+    void theStopLineWaitsForTheEntryAGapPastTheEntryVoidsItAndAMovedLineWins() {
         Setup s = setup(TradeMode.PAPER);
         try (ExecutionLoop loop = loop("worker-chart-4")) {
             long group = loop.manualGroup(s.account().id());
-            ChartOrders.Order a = orders().arm(s.account(), group, arm("CE", 23_170, 23_120, 23_260), "kc", DAY);
-            ChartOrderEngine engine = engine();
-            tick(engine, 23_120);
-            assertThat(status(a.id())).startsWith("VOID: the index reached the stop line");
-
             ChartOrders.Order b = orders().arm(s.account(), group, arm("CE", 23_170, 23_120, 23_260), "kc", DAY);
-            engine.sync();
+            ChartOrderEngine engine = engine();
+            tick(engine, 23_120);                                         // the stop line before the entry: still waiting
+            assertThat(status(b.id())).isEqualTo("ARMED");
             tick(engine, 23_185);                                         // 15 past: beyond the 8-point no-chase limit
             assertThat(status(b.id())).contains("VOID: the first tick past the entry was 23185.0");
 

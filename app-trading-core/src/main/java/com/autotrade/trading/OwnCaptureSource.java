@@ -35,14 +35,21 @@ final class OwnCaptureSource implements SessionEventSource {
     private final DataSource target;
     /** zt-tiger-v2 (read-only), for the opening minutes the own capture missed; null = no fill. */
     private final DataSource zt;
+    /** A paced replay (the desk): a day not cached yet is stored whole first (ReplayCache#storeFirst). */
+    private final boolean paced;
 
     OwnCaptureSource(DataSource target) {
-        this(target, null);
+        this(target, null, false);
     }
 
     OwnCaptureSource(DataSource target, DataSource zt) {
+        this(target, zt, false);
+    }
+
+    OwnCaptureSource(DataSource target, DataSource zt, boolean paced) {
         this.target = target;
         this.zt = zt;
+        this.paced = paced;
     }
 
     @Override
@@ -60,7 +67,7 @@ final class OwnCaptureSource implements SessionEventSource {
             }
             String dir = System.getenv(HistoryCache.ENV);   // 22 Nov 2026: the day's ordered stream, cached for replays
             com.autotrade.md.store.ReplayCache cache = dir == null || dir.isBlank() ? null
-                    : new com.autotrade.md.store.ReplayCache(java.nio.file.Path.of(dir, "ticks"), reader);
+                    : new com.autotrade.md.store.ReplayCache(java.nio.file.Path.of(dir, "ticks"), reader, paced);
             Consumer<MarketEvent> out = zt == null ? sink : new OpeningFill(OpeningFill.zt(zt), session, underlyings, sink);
             return new StoredSessionSource(reader, cache).replay(session, all, out);
         }

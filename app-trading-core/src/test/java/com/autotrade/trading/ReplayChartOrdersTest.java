@@ -129,6 +129,28 @@ class ReplayChartOrdersTest {
     }
 
     @Test
+    void anIndexThroughTheStopBeforeTheEntryStillBuysAtTheEntryAndOnlyThenTheStopCounts() {
+        // user 29 Nov 2026: "it should enter when it reaches the entry point, not exit when it hit stop loss first"
+        index("10:00:00", 23_080);
+        quote("10:00:00", 99.5, 100, 100);
+        Order o = book.arm("NIFTY", "CE", 23_100.0, 23_070.0, 23_160.0, 1, "14:45");
+        index("10:01:00", 23_050);                          // 20 under the stop line, nothing bought yet
+        assertThat(o.status).isEqualTo("ARMED");
+        index("10:30:00", 23_102);                          // back up through the entry
+        assertThat(o.status).isEqualTo("TRIGGERED");
+        quote("10:30:01", 99.5, 100, 100);
+        index("10:30:01", 23_105);
+        assertThat(o.status).isEqualTo("OPEN");
+        index("10:40:00", 23_067);                          // now the stop counts (3 past the line, buffer 2)
+        assertThat(o.status).isEqualTo("EXITING");
+        quote("10:40:01", 80, 81, 80);
+        quote("10:40:02", 80, 81, 80);
+        book.refresh(false);
+        assertThat(o.status).isEqualTo("CLOSED");
+        assertThat(o.reason).isEqualTo("CHART_STOP");
+    }
+
+    @Test
     void aStopCrossedWhileTheBuyIsStillWorkingCancelsItWithNothingBought() {
         index("10:00:00", 23_080);
         quote("10:00:00", 99.5, 100, 100);
@@ -145,15 +167,13 @@ class ReplayChartOrdersTest {
     }
 
     @Test
-    void theStopFirstOrAGapPastTheEntryVoidsAWaitingOrder() {
+    void aWaitingOrderOutlivesItsStopLineButAGapPastTheEntryVoidsIt() {
+        // user 29 Nov 2026: the stop counts only once bought
         index("10:00:00", 23_080);
-        Order stopFirst = book.arm("NIFTY", "CE", 23_100.0, 23_070.0, 23_160.0, 1, "14:45");
-        index("10:01:00", 23_070);
-        assertThat(stopFirst.status).isEqualTo("VOID");
-
-        index("10:02:00", 23_080);
         Order gap = book.arm("NIFTY", "CE", 23_100.0, 23_070.0, 23_160.0, 1, "14:45");
-        index("10:03:00", 23_109);                          // 9 past, the no-chase limit is 8
+        index("10:01:00", 23_060);                          // past the stop line while waiting
+        assertThat(gap.status).isEqualTo("ARMED");
+        index("10:03:00", 23_109);                          // 9 past the entry, the no-chase limit is 8
         assertThat(gap.status).isEqualTo("VOID");
         assertThat(gap.reason).contains("not chased");
         assertThat(oms.livePositions()).isEmpty();
@@ -220,8 +240,6 @@ class ReplayChartOrdersTest {
         assertThatThrownBy(() -> book.arm("NIFTY", "CE", 23_100.0, 23_070.0, 23_160.0, 1, "09:30"))
                 .hasMessageContaining("is not after the replay's time 10:00");
         Order o = book.arm("NIFTY", "CE", 23_100.0, 23_070.0, 23_160.0, 1, "10:30");
-        assertThatThrownBy(() -> book.arm("NIFTY", "PE", 23_050.0, 23_090.0, 23_000.0, 1, "14:45"))
-                .hasMessageContaining("one chart order at a time on NIFTY");
 
         book.move(o.id, o.version, null, 23_075.0, null);
         assertThat(o.stop).isEqualTo(23_075);
@@ -236,6 +254,52 @@ class ReplayChartOrdersTest {
         book.refresh(true);
         assertThat(last.status).isEqualTo("EXPIRED");
         assertThat(last.reason).isEqualTo("the replay ended");
+    }
+
+    @Test
+    void aBracketKeepsOneTradePerIndexAndTheFirstFillCancelsTheOthers() {
+        // user 29 Nov 2026: up to 3 waiting orders per index, "first fill cancels rest"
+        index("10:00:00", 23_080);
+        quote("10:00:00", 99.5, 100, 100);
+        Order up = book.arm("NIFTY", "CE", 23_100.0, 23_070.0, 23_160.0, 1, "14:45");
+        Order down = book.arm("NIFTY", "PE", 23_050.0, 23_090.0, 23_000.0, 1, "14:45");
+        Order higher = book.arm("NIFTY", "CE", 23_120.0, 23_090.0, 23_180.0, 1, "14:45");
+        assertThatThrownBy(() -> book.arm("NIFTY", "CE", 23_130.0, 23_100.0, 23_190.0, 1, "14:45"))
+                .hasMessageContaining("at most 3 waiting chart orders on NIFTY");
+
+        index("10:02:00", 23_102);
+        assertThat(up.status).isEqualTo("TRIGGERED");
+        assertThat(down.status).as("the others wait while the first buys").isEqualTo("ARMED");
+        index("10:02:00", 23_122);                          // the higher order's entry while the first is still buying
+        assertThat(higher.status).as("one trade per index: it keeps waiting").isEqualTo("ARMED");
+        assertThatThrownBy(() -> book.arm("NIFTY", "PE", 23_050.0, 23_090.0, 23_000.0, 1, "14:45"))
+                .hasMessageContaining("is in a trade");
+
+        quote("10:02:01", 99.5, 100, 100);                  // the buy fills: the others are cancelled
+        index("10:02:01", 23_105);
+        assertThat(up.status).isEqualTo("OPEN");
+        assertThat(down.status).isEqualTo("CANCELLED");
+        assertThat(higher.status).isEqualTo("CANCELLED");
+        assertThat(down.reason).contains("#" + up.id + " was bought first");
+        index("10:10:00", 23_049);                          // the cancelled PE's entry: no put is bought
+        assertThat(oms.livePositions()).noneMatch(p -> p.contract().symbol().endsWith("PE"));
+    }
+
+    @Test
+    void aBracketsUnfilledBuyLeavesTheOthersWaiting() {
+        index("10:00:00", 23_080);
+        quote("10:00:00", 99.5, 100, 100);
+        Order up = book.arm("NIFTY", "CE", 23_100.0, 23_070.0, 23_160.0, 1, "14:45");
+        Order down = book.arm("NIFTY", "PE", 23_050.0, 23_090.0, 23_000.0, 1, "14:45");
+        index("10:02:00", 23_102);
+        assertThat(up.status).isEqualTo("TRIGGERED");
+        index("10:02:00", 23_067);                          // through the stop before the buy filled: it is cancelled
+        quote("10:02:01", 99.5, 100, 100);
+        book.refresh(false);
+        assertThat(up.status).isEqualTo("CANCELLED");
+        assertThat(down.status).as("no trade happened: the PE still waits").isEqualTo("ARMED");
+        index("10:05:00", 23_048);                          // the PE's entry: now it is bought
+        assertThat(down.status).isEqualTo("TRIGGERED");
     }
 
     private void index(String time, double price) {

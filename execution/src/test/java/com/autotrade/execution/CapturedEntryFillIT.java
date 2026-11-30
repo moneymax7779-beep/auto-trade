@@ -35,7 +35,8 @@ class CapturedEntryFillIT {
             DockerImageName.parse("timescale/timescaledb:2.30.1-pg17").asCompatibleSubstituteFor("postgres");
     private static final ZoneId IST = ZoneId.of("Asia/Kolkata");
     private static final LocalDate DAY = LocalDate.of(2026, 11, 23);
-    private static final long PE_25550 = 64476, PE_25500 = 64470, RESTING = 1001, NO_BOOK = 1002, LATE = 1003;
+    private static final long PE_25550 = 64476, PE_25500 = 64470, RESTING = 1001, NO_BOOK = 1002, LATE = 1003,
+            BREAKDOWN = 1004;
 
     private static PostgreSQLContainer postgres;
     private static HikariDataSource dataSource;
@@ -79,6 +80,17 @@ class CapturedEntryFillIT {
         ask(RESTING, "13:00:00.000", 100.00);
         ask(RESTING, "13:00:00.400", 101.00);
         ask(RESTING, "13:00:03.500", 100.10);
+        // 27 Nov 2026 10:30:39, NIFTY 25800 PE (own capture): a chart line's breakdown; the ask ran 178 -> 181 at once
+        ask(BREAKDOWN, "10:30:38.404", 178.00);
+        ask(BREAKDOWN, "10:30:39.988", 179.75);
+        ask(BREAKDOWN, "10:30:41.396", 179.75);
+        ask(BREAKDOWN, "10:30:41.615", 181.00);
+        ask(BREAKDOWN, "10:30:43.390", 181.50);
+        ask(BREAKDOWN, "10:30:45.188", 181.35);
+        ask(BREAKDOWN, "10:30:46.607", 180.60);
+        ask(BREAKDOWN, "10:30:48.394", 181.95);
+        ask(BREAKDOWN, "10:30:49.986", 180.65);
+        ask(BREAKDOWN, "10:30:53.185", 182.80);
         // written late (the live case): only the signal's tick at first
         ask(LATE, "14:00:00.000", 50.00);
     }
@@ -110,6 +122,23 @@ class CapturedEntryFillIT {
         CapturedEntryFill.Outcome o = fill(RESTING, "13:00:00.100", Clock.fixed(at("15:30:00"), ZoneOffset.UTC));
         assertThat(o.filled()).isTrue();
         assertThat(o.price()).isEqualTo(100.20, org.assertj.core.data.Offset.offset(1e-9));   // its limit, not 100.10
+    }
+
+    @Test
+    void aChartLinesEntryFollowsTheAskWithinTwoPercentAndFills() {
+        // user 29 Nov 2026: decided 10:30:39.6 (ask 178.00), arriving 0.5 s later (ask 179.75): the fixed limit 178.20
+        // never fills; following the ask every 2 s it fills at the first step, 10:30:42.1 (ask 181.00, limit raised to
+        // 181.20, under the cap 181.75 = 2 % over 178.20)
+        Clock past = Clock.fixed(at("15:30:00"), ZoneOffset.UTC);
+        CapturedEntryFill.Outcome fixed = new CapturedEntryFill(dataSource, past, ms -> { })
+                .fill(BREAKDOWN, at("10:30:39.600"), rules, latency);
+        assertThat(fixed.kind()).isEqualTo(CapturedEntryFill.Outcome.Kind.NOT_FILLED);
+        CapturedEntryFill.Outcome chased = new CapturedEntryFill(dataSource, past, ms -> { })
+                .fill(BREAKDOWN, at("10:30:39.600"), rules, latency, ChartLines.ENTRY_CHASE);
+        assertThat(chased.filled()).isTrue();
+        assertThat(chased.price()).isEqualTo(181.00);
+        assertThat(chased.limit()).isEqualTo(181.20, org.assertj.core.data.Offset.offset(1e-9));
+        assertThat(ChartLines.ENTRY_CHASE.cap(178.20, 0.05)).isEqualTo(181.75, org.assertj.core.data.Offset.offset(1e-9));
     }
 
     @Test

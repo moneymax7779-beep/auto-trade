@@ -371,6 +371,53 @@ class BrokerVenueIT {
         assertThat(sim.netQuantities()).containsEntry("NIFTY26O2023100PE", 2600L);
     }
 
+    /**
+     * User 29 Nov 2026: a chart line's entry follows the option. The venue's quote is a second stale (ask 100.00, as the
+     * 27 Nov 10:30 NIFTY 25800 PE was when its signal was decided) while the book is at 101.50: the fixed limit 100.20
+     * rests until the timeout; with the chase it is raised to 101.70 at the first step (cap 102.20) and fills at 101.50.
+     */
+    @Test
+    void aChartLinesEntryFollowsTheAskAtTheBrokerWithinItsCap() throws Exception {
+        Setup s = setup(false);
+        decide(s, "09:25:00", SignalDecision.Action.ENTER, 100);
+        long intent = jdbc.queryForObject("select id from exec.trade_intent where broker_account_id = ? and action = 'ENTER'",
+                Long.class, s.broker().id());
+        sim = new KiteSimulator(0, "sim-api-key", "sim-secret", 1_500);
+        sim.list(new KiteSimulator.Listing(47168, "NFO", "NIFTY26O2023100PE", "NIFTY", "2026-10-20", 23100, "PE", LOT, 0.05));
+        KiteConfig config = KiteConfig.simulator(sim.baseUri());
+        http = new KiteHttp(config);
+        http.accessToken("dry-run");
+        gateway = new KiteGateway(config, http, KiteInstruments.load(http));
+        java.util.concurrent.atomic.AtomicBoolean staleOnce = new java.util.concurrent.atomic.AtomicBoolean(true);
+        com.autotrade.broker.BrokerConnection stale = (com.autotrade.broker.BrokerConnection) java.lang.reflect.Proxy.newProxyInstance(
+                getClass().getClassLoader(), new Class<?>[] {com.autotrade.broker.BrokerConnection.class}, (proxy, m, args) -> {
+                    if (m.getName().equals("quote") && staleOnce.getAndSet(false)) {
+                        sim.quote(KEY, 99.8, 1_000_000, 100.0, 1_000_000, 100.0);          // the venue reads 100.00 ...
+                        Object q = m.invoke(gateway, args);
+                        sim.quote(KEY, 101.3, 1_000_000, 101.5, 1_000_000, 101.5);         // ... the order meets 101.50
+                        return q;
+                    }
+                    try {
+                        return m.invoke(gateway, args);
+                    } catch (java.lang.reflect.InvocationTargetException e) {
+                        throw e.getCause();
+                    }
+                });
+        OrderRules rules = new OrderRules(4, 3.5, 4, 1.0, 0.05, 6, 5, 25, 5, 0.05, 50, true);
+        BrokerVenue venue = new BrokerVenue(dataSource, stale, rules, (k, u) -> FREEZE, null);
+
+        FollowerVenue.Fill fixed = venue.execute(new FollowerVenue.OrderSpec(s.broker(), intent, "DRY_RUN", "ENTRY", "BUY",
+                "NIFTY", 3000047168L, KEY, SYMBOL, LOT, LOT, 100, ist("09:25:00"), 1, null));
+        assertThat(fixed.quantity()).as("the fixed limit 100.20 never meets 101.50").isZero();
+
+        staleOnce.set(true);
+        FollowerVenue.Fill chased = venue.execute(new FollowerVenue.OrderSpec(s.broker(), intent, "DRY_RUN", "ENTRY", "BUY",
+                "NIFTY", 3000047168L, KEY, SYMBOL, LOT, LOT, 100, ist("09:25:00"), 2, null, new FollowerVenue.EntryChase(2.0, 1)));
+        assertThat(chased.quantity()).isEqualTo(LOT);
+        assertThat(chased.price()).isEqualTo(101.5);
+        assertThat(new FollowerVenue.EntryChase(2.0, 1).cap(100.20, 0.05)).isEqualTo(102.20, org.assertj.core.data.Offset.offset(1e-9));
+    }
+
     @Test
     void aPartialEntryFillIsThePositionAndItsStopCoversIt() throws Exception {
         Setup s = setup(false);

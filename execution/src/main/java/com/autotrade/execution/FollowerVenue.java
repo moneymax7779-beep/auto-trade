@@ -20,7 +20,15 @@ public interface FollowerVenue {
      */
     record OrderSpec(BrokerAccount account, long intentId, String mode, String role, String side, String underlying,
                      long token, String instrumentKey, String symbol, int lotSize, long quantity, double price,
-                     Instant at, int attempt, Long leaseEpoch) {
+                     Instant at, int attempt, Long leaseEpoch, EntryChase entryChase) {
+
+        /** An order whose entry keeps its first limit (every strategy but chart-line). */
+        public OrderSpec(BrokerAccount account, long intentId, String mode, String role, String side, String underlying,
+                         long token, String instrumentKey, String symbol, int lotSize, long quantity, double price,
+                         Instant at, int attempt, Long leaseEpoch) {
+            this(account, intentId, mode, role, side, underlying, token, instrumentKey, symbol, lotSize, quantity, price, at,
+                    attempt, leaseEpoch, null);
+        }
 
         /** The broker tag (the idempotency key), deterministic, <= 20 alphanumerics: F + intent + role + attempt. */
         public String tag() {
@@ -29,6 +37,19 @@ public interface FollowerVenue {
                 case "EMERGENCY_EXIT" -> 'X';
                 default -> role.charAt(0);
             } + attempt;
+        }
+    }
+
+    /**
+     * An entry that follows the option (user, 29 Nov 2026, chart-line only): every {@code stepSec} seconds within the
+     * entry timeout its limit is raised to the ask then plus the entry buffer, never above {@code driftPct} % over its
+     * first limit. A hand-drawn breakout's option runs away from a fixed limit in the order's first second.
+     */
+    record EntryChase(double driftPct, int stepSec) {
+
+        /** The highest limit this chase may reach from {@code firstLimit}, on the {@code tick} grid (rounded down). */
+        public double cap(double firstLimit, double tick) {
+            return Math.floor(firstLimit * (1 + driftPct / 100) / tick + 1e-9) * tick;
         }
     }
 

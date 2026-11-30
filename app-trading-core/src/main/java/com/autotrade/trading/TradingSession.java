@@ -130,6 +130,11 @@ public final class TradingSession {
     private final Map<String, Double> lastIndexPrice = new HashMap<>();
     private final List<String> recentRejections = new ArrayList<>();
     private final AtomicLong events = new AtomicLong();
+
+    /** Market events replayed (or received) so far; 0 while a replay is still opening its day. */
+    long eventsReplayed() {
+        return events.get();
+    }
     private long sessionId;
     private Instant lastReconcile;
     private Instant lastStaleAlert;
@@ -213,6 +218,9 @@ public final class TradingSession {
         oms = new OrderManager(settings.account(), settings.account() + "-S" + sessionId, primary.id(),
                 settings.session(), broker, risk, settings.costs(), primary.premiumStopPct(), clock,
                 new StoreListener());
+        // user 29 Nov 2026: a chart line's buy follows the option up to entry_slice_max_drift_pct within the entry timeout
+        // (a breakout's option runs away from a fixed limit); the other strategies keep the risk file's entry rule
+        oms.repriceEntriesOf(com.autotrade.strategy.egb.ChartLine.ID);
         status = "RUNNING";
         if (signals != null) {
             signals.start(sessionId, settings.session());

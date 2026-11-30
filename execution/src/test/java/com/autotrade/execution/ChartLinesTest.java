@@ -65,12 +65,13 @@ class ChartLinesTest {
         assertThat(ChartLines.onArmed(CALL, Kind.BREAKOUT, 24_252)).isEqualTo(Event.ENTER);
         assertThat(ChartLines.onArmed(CALL, Kind.BREAKOUT, 24_258)).as("8 past: still in the band").isEqualTo(Event.ENTER);
         assertThat(ChartLines.onArmed(CALL, Kind.BREAKOUT, 24_258.5)).as("a gap past the band").isEqualTo(Event.VOID_CHASE);
-        assertThat(ChartLines.onArmed(CALL, Kind.BREAKOUT, 24_200)).as("the stop came first").isEqualTo(Event.VOID_STOP_FIRST);
+        assertThat(ChartLines.onArmed(CALL, Kind.BREAKOUT, 24_200)).as("the stop line while waiting: still waiting").isEqualTo(Event.NONE);
+        assertThat(ChartLines.onArmed(CALL, Kind.BREAKOUT, 24_150)).as("well past the stop: still waiting").isEqualTo(Event.NONE);
 
         assertThat(ChartLines.onArmed(PUT, Kind.BREAKOUT, 24_249)).isEqualTo(Event.NONE);
         assertThat(ChartLines.onArmed(PUT, Kind.BREAKOUT, 24_248)).isEqualTo(Event.ENTER);
         assertThat(ChartLines.onArmed(PUT, Kind.BREAKOUT, 24_241)).isEqualTo(Event.VOID_CHASE);
-        assertThat(ChartLines.onArmed(PUT, Kind.BREAKOUT, 24_300)).isEqualTo(Event.VOID_STOP_FIRST);
+        assertThat(ChartLines.onArmed(PUT, Kind.BREAKOUT, 24_300)).isEqualTo(Event.NONE);
     }
 
     @Test
@@ -102,7 +103,10 @@ class ChartLinesTest {
         assertThat(ChartLines.onArmed(CALL, Kind.PULLBACK, 24_251)).isEqualTo(Event.NONE);
         assertThat(ChartLines.onArmed(CALL, Kind.PULLBACK, 24_250)).isEqualTo(Event.ENTER);
         assertThat(ChartLines.onArmed(CALL, Kind.PULLBACK, 24_241)).as("a fall through the support").isEqualTo(Event.VOID_CHASE);
-        assertThat(ChartLines.onArmed(CALL, Kind.PULLBACK, 24_199)).isEqualTo(Event.VOID_STOP_FIRST);
+        assertThat(ChartLines.onArmed(CALL, Kind.PULLBACK, 24_199)).as("a gap through entry and stop").isEqualTo(Event.VOID_CHASE);
+        Lines wideBand = new Lines("CE", 24_250, 24_245, 24_300, 2, 8);  // stop 5 under the entry, no-chase 8
+        assertThat(ChartLines.onArmed(wideBand, Kind.PULLBACK, 24_246)).isEqualTo(Event.ENTER);
+        assertThat(ChartLines.onArmed(wideBand, Kind.PULLBACK, 24_245)).as("first tick already at the stop").isEqualTo(Event.VOID_CHASE);
 
         assertThat(ChartLines.onArmed(PUT, Kind.PULLBACK, 24_249)).isEqualTo(Event.NONE);
         assertThat(ChartLines.onArmed(PUT, Kind.PULLBACK, 24_250)).isEqualTo(Event.ENTER);

@@ -160,7 +160,9 @@ function cutStructure(s: SessionStructure | undefined, until: string): SessionSt
     trades: s.trades.filter((tr) => known(tr.at)).map((tr) => (tr.exit && !known(tr.exit) ? { ...tr, exit: null } : tr)) };
 }
 
-export function SurgePanel({ live, date, underlying, nav, trades = NO_TRADES, until, sessionId, plain = false, percent = plain, drawing, desk }: { live?: boolean; date?: string; underlying?: string; nav?: DayNav;
+export function SurgePanel({ live, date, underlying, nav, trades = NO_TRADES, until, sessionId, plain = false, percent = plain, drawing, desk, waiting }: { live?: boolean; date?: string; underlying?: string; nav?: DayNav;
+  /** what the live chart says while it has no index data yet (a replay still reading its day, a session before 09:15) */
+  waiting?: string;
   /** chart orders' lines on this index's price pane (its live day only) */
   drawing?: ChartDrawing;
   /** the chart-order desk (draw buttons, ticket, orders), shown right above this index's chart so it sits by the lines */
@@ -188,12 +190,14 @@ export function SurgePanel({ live, date, underlying, nav, trades = NO_TRADES, un
   });
   const [filters, setFilters] = useState<Filters>(loadFilters);
   const update = (f: Filters) => { setFilters(f); saveFilters(f); };
-  if (q.isLoading) return <Loading what="futures surges" />;
-  if (q.error) return <ErrorNote error={q.error} />;
+  // the desk (a replay's controls, the chart orders) stays on screen while the chart loads or fails: Pause, Restart and
+  // Exit now must never depend on the surge report (review 29 Nov 2026)
+  if (q.isLoading) return <>{desk}<Loading what="futures surges" /></>;
+  if (q.error) return <>{desk}<ErrorNote error={q.error} /></>;
   const r = q.data!;
-  if (!r.date) return null;
+  if (!r.date) return desk ? <>{desk}</> : null;
   if (underlying && !r.underlyings.some((u) => u.underlying === underlying)) {
-    return <Panel title={plain ? `${underlying} · ${r.date}` : `${underlying} · futures surges`}><p className="text-sm text-muted">No {underlying} {plain ? "chart" : "surge"} data for {r.date}.</p></Panel>;
+    return <Panel title={plain ? `${underlying} · ${r.date}` : `${underlying} · futures surges`}>{desk}<p className="text-sm text-muted">No {underlying} {plain ? "chart" : "surge"} data for {r.date}.</p></Panel>;
   }
   return (
     <div className="space-y-4">
@@ -201,15 +205,15 @@ export function SurgePanel({ live, date, underlying, nav, trades = NO_TRADES, un
         <UnderlyingSurgesPanel key={u.underlying} date={r.date!} data={until ? cutDay(u, until) : u} live={live} until={until} sessionId={sessionId}
           filters={filters} onFilters={update} nav={nav} plain={plain} percent={percent}
           trades={u.underlying === underlying ? trades : NO_TRADES} drawing={u.underlying === underlying ? drawing : undefined}
-          desk={u.underlying === underlying ? desk : undefined} />
+          desk={u.underlying === underlying ? desk : undefined} waiting={waiting} />
       ))}
     </div>
   );
 }
 
-function UnderlyingSurgesPanel({ date, data: polled, live, until, sessionId, filters, onFilters, nav, trades, plain, percent, drawing, desk }:
+function UnderlyingSurgesPanel({ date, data: polled, live, until, sessionId, filters, onFilters, nav, trades, plain, percent, drawing, desk, waiting }:
   { date: string; data: UnderlyingSurges; live?: boolean; until?: string; sessionId?: number; filters: Filters; onFilters: (f: Filters) => void;
-    nav?: DayNav; trades: ChartTrade[]; plain: boolean; percent: boolean; drawing?: ChartDrawing; desk?: ReactNode }) {
+    nav?: DayNav; trades: ChartTrade[]; plain: boolean; percent: boolean; drawing?: ChartDrawing; desk?: ReactNode; waiting?: string }) {
   // the pushed price (live and paced replays): the last minute moves as the index does, between the 30-second refreshes
   const pushed = useLiveBars(polled.underlying, date, !!live);
   const data = useMemo(() => (pushed.bars ? { ...polled, index: withLiveCloses(polled.index, pushed.bars, until) } : polled),
@@ -264,7 +268,7 @@ function UnderlyingSurgesPanel({ date, data: polled, live, until, sessionId, fil
           {pushed.streaming ? <><span className="mr-1 inline-block h-1.5 w-1.5 rounded-full bg-up align-middle" />live</> : "updates every 30 s"}
         </span>}</>}>
         <div className="mb-2 flex flex-wrap items-center gap-1 text-xs">{tradesToggle}</div>
-        <SurgeChart date={date} live={live} until={until} nav={nav} data={data} shown={NO_SURGES} groups={NO_BURSTS} selected={null}
+        <SurgeChart date={date} live={live} until={until} nav={nav} waiting={waiting} data={data} shown={NO_SURGES} groups={NO_BURSTS} selected={null}
           onSelect={() => {}} levels={undefined} toggles={NO_LEVELS} trades={shownTrades} structure={undefined}
           structureToggles={NO_STRUCTURE} plain />
       </Panel>
@@ -295,7 +299,7 @@ function UnderlyingSurgesPanel({ date, data: polled, live, until, sessionId, fil
         <p className="mb-2 text-xs text-warn">SENSEX futures trade thinly (hundreds to a few thousand contracts a minute), so its surges rest on small volumes.</p>
       )}
       {desk}
-      <SurgeChart date={date} live={live} until={until} nav={nav} data={data} shown={shown} groups={groups} selected={selected} percent={percent}
+      <SurgeChart date={date} live={live} until={until} nav={nav} waiting={waiting} data={data} shown={shown} groups={groups} selected={selected} percent={percent}
         onSelect={setSelected} levels={levels.data} toggles={toggles} trades={shownTrades} onPickTrade={sessionId != null ? setPicked : undefined}
         structure={structure} structureToggles={structureToggles} drawing={shownDrawing} />
       {picked && sessionId != null && (
@@ -487,7 +491,9 @@ export interface ChartDrawing { lines: DrawnLine[]; placing: string | null; onPl
   boxes?: DrawnBox[] }
 /** A finished chart order as a trade box: entry, stop and target from {@code from} to {@code to} ("HH:mm:ss"). */
 export interface DrawnBox { key: string; from: string; to: string; entry: number; stop: number; target: number; label: string;
-  colors: { entry: string; stop: string; target: string } }
+  colors: { entry: string; stop: string; target: string };
+  /** false: the order never bought anything (cancelled, void, expired, refused, not filled): faint dashed lines, no zones */
+  traded?: boolean }
 /** "HH:mm[:ss]" in minutes of the day, to the second */
 const minutesAt = (t: string) => { const [h, m, sec] = t.split(":").map(Number); return h * 60 + m + (sec || 0) / 60; };
 /** A drawn price: to half a point (the index's own tick is 0.05; lines are levels, not ticks). */
@@ -551,9 +557,9 @@ function loadSize(): Size {
   return "S";
 }
 
-function SurgeChart({ date, live, until, nav, data, shown, groups, selected, onSelect, levels, toggles, trades, onPickTrade,
+function SurgeChart({ date, live, until, nav, waiting, data, shown, groups, selected, onSelect, levels, toggles, trades, onPickTrade,
   structure, structureToggles, plain = false, percent = plain, drawing }:
-  { date: string; live?: boolean; until?: string; nav?: DayNav; data: UnderlyingSurges; shown: Surge[]; groups: Burst[]; selected: string | null;
+  { date: string; live?: boolean; until?: string; nav?: DayNav; waiting?: string; data: UnderlyingSurges; shown: Surge[]; groups: Burst[]; selected: string | null;
     onSelect: (t: string | null) => void; levels?: LevelsData; toggles: LevelToggles; trades: ChartTrade[];
     /** a click on a trade's entry arrow or exit square (its data opens under the chart) */
     onPickTrade?: (t: ChartTrade) => void;
@@ -736,7 +742,7 @@ function SurgeChart({ date, live, until, nav, data, shown, groups, selected, onS
   }, [hasChart]);
 
   if (!hasChart) {
-    return <p className="text-sm text-muted">{live ? "No index data yet."
+    return <p className="text-sm text-muted">{live ? (waiting ?? "No index data yet: the chart starts with the first index tick.")
       : `No index data for ${date}: neither auto-trade's own capture (from 28 Sep 2026) nor zt-tiger-v2 has this day's ticks.`}</p>;
   }
 
@@ -1152,13 +1158,15 @@ function SurgeChart({ date, live, until, nav, data, shown, groups, selected, onS
             {(drawing?.boxes ?? []).filter((bx) => minutesAt(bx.to) >= a && minutesAt(bx.from) <= b).map((bx) => {
               const x0 = X(minutesAt(bx.from)), x1 = Math.max(X(minutesAt(bx.to)), x0 + 3);
               const ye = Y(bx.entry), ys = Y(bx.stop), yt = Y(bx.target);
+              // user 29 Nov 2026: an order that never bought is not a trade: no profit / risk zones, its lines faint and dashed
+              const traded = bx.traded !== false, dash = traded ? undefined : "3 3";
               return (
-                <g key={`box-${bx.key}`} pointerEvents="none">
-                  <rect x={x0} width={x1 - x0} y={Math.min(ye, yt)} height={Math.abs(yt - ye)} fill={bx.colors.target} opacity={0.1} />
-                  <rect x={x0} width={x1 - x0} y={Math.min(ye, ys)} height={Math.abs(ys - ye)} fill={bx.colors.stop} opacity={0.1} />
-                  <line x1={x0} x2={x1} y1={yt} y2={yt} stroke={bx.colors.target} strokeWidth={1.2} />
-                  <line x1={x0} x2={x1} y1={ye} y2={ye} stroke={bx.colors.entry} strokeWidth={1.4} />
-                  <line x1={x0} x2={x1} y1={ys} y2={ys} stroke={bx.colors.stop} strokeWidth={1.2} />
+                <g key={`box-${bx.key}`} pointerEvents="none" opacity={traded ? 1 : 0.45}>
+                  {traded && <rect x={x0} width={x1 - x0} y={Math.min(ye, yt)} height={Math.abs(yt - ye)} fill={bx.colors.target} opacity={0.1} />}
+                  {traded && <rect x={x0} width={x1 - x0} y={Math.min(ye, ys)} height={Math.abs(ys - ye)} fill={bx.colors.stop} opacity={0.1} />}
+                  <line x1={x0} x2={x1} y1={yt} y2={yt} stroke={bx.colors.target} strokeWidth={traded ? 1.2 : 1} strokeDasharray={dash} />
+                  <line x1={x0} x2={x1} y1={ye} y2={ye} stroke={bx.colors.entry} strokeWidth={traded ? 1.4 : 1} strokeDasharray={dash} />
+                  <line x1={x0} x2={x1} y1={ys} y2={ys} stroke={bx.colors.stop} strokeWidth={traded ? 1.2 : 1} strokeDasharray={dash} />
                   {bx.label && <text x={x0 + 3} y={Math.max(ye, ys, yt) + 11} fontSize="10" fill="var(--color-muted)" className="num" {...HALO}>{bx.label}</text>}
                 </g>
               );

@@ -323,6 +323,11 @@ public final class BrokerVenue implements FollowerVenue {
         long start = System.nanoTime();
         double window = entry ? rules.entryTimeoutSec() : rules.exitChaseSec();
         int chases = 0;
+        // a chart line's entry follows the option (FollowerVenue.EntryChase, user 29 Nov 2026): every stepSec within the
+        // entry timeout its limit is raised to the ask plus the buffer, never above the cap over its first limit
+        FollowerVenue.EntryChase chase = entry ? o.entryChase() : null;
+        double cap = chase == null ? limit : Math.max(limit, chase.cap(limit, rules.tick()));
+        double nextChase = chase == null ? Double.MAX_VALUE : chase.stepSec();
         boolean cancelled = false;
         BrokerOrder last = null;
         long absentSince = -1;                                    // the first readable book without the tag
@@ -355,6 +360,26 @@ public final class BrokerVenue implements FollowerVenue {
                 }
             }
             double elapsed = (System.nanoTime() - start) / 1e9;
+            if (chase != null && !cancelled && last != null && elapsed >= nextChase && elapsed < window) {
+                nextChase = elapsed + Math.max(1, chase.stepSec());
+                try {
+                    Quote q = broker.quote(o.instrumentKey());
+                    double raised = q.hasAsk() ? Math.min(cap, Math.round((q.ask() + rules.entryBufferTicks() * rules.tick())
+                            / rules.tick()) * rules.tick()) : limit;
+                    if (raised > limit + 1e-9) {
+                        broker.modify(tag, 0, raised, 0);
+                        log.info("entry {} re-priced {} -> {} (ask {}, cap {})", tag, limit, raised, q.ask(), cap);
+                        limit = raised;
+                    }
+                } catch (com.autotrade.broker.PartlyFilledModifyRefused e) {
+                    chase = null;          // a partly filled order is not re-priced: the rest works at its limit until the timeout
+                } catch (BrokerException e) {
+                    if (e.kind() == Kind.SESSION) {
+                        throw e;
+                    }
+                    log.warn("entry {} re-price failed: {}", tag, e.getMessage());
+                }
+            }
             if (elapsed >= window && last != null) {
                 if (entry || chases > rules.exitChaseMax()) {
                     if (!cancelled) {

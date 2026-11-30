@@ -98,23 +98,31 @@ final class HistoryCache {
      * a replay never runs heavy reads against the live capture. The stored-bar aggregate is remembered the same way, keyed by
      * auto-trade's own start time, statistics reset and {@code hist.candle}'s write counters.
      */
+    /*
+     * v4 (29 Nov 2026, user: "think about not clearing the cache on docker restart"): v3 keyed on the database's start
+     * time, statistics reset and table write counters, all of which change when Postgres restarts (a Docker restart, a
+     * crash) although no row does, so every restart threw the whole history cache away. v4 keeps only what changes with
+     * the data itself. The exact part is the write records: every capture, clone, load and repair is a load_manifest row
+     * with its row counts, every bar fetch a hist.fetch_log row (the only writers of md's ticks and of hist.candle). As a
+     * guard against writes from elsewhere, the md chunks before D by name, range and on-disk size (with their compressed
+     * copies), and hist.candle's size; zt's history tables by database identity and on-disk size (a restore changes both).
+     * Sizes survive restarts and cost a file stat each, but they are coarse: a row that fits in a page's free space, a
+     * delete, or an in-place update leaves them as they were, so an edit by hand outside the loaders is not seen (the
+     * tick cache's v3 has the same accepted gap).
+     */
     static String fingerprint(DataSource target, DataSource zt, String shape, LocalDate session, Path memo)
             throws SQLException, IOException {
-        StringBuilder text = new StringBuilder("v3|").append(shape).append('|').append(session).append('|');
+        StringBuilder text = new StringBuilder("v4|").append(shape).append('|').append(session).append('|');
         for (Class<?> type : CODE) {
             appendClassHash(text, type);
         }
         try (Connection c = target.getConnection()) {
-            String server = one(c, "select pg_postmaster_start_time()::text || ':' || coalesce((select "
-                    + "stats_reset::text from pg_stat_database where datname = current_database()), '')");
-            text.append("server=").append(server).append('|');
             text.append("loads=").append(one(c, "select coalesce(md5(string_agg(id || ':' || status || ':' || "
                     + "session_date || ':' || coalesce(underlying, '') || ':' || coalesce(finished_at::text, '') || ':' || "
                     + "loaded_counts::text, ',' order by id)), '') from md.load_manifest where session_date < ?", session))
                     .append('|');
-            text.append("chunks=").append(one(c, "select coalesce(sum(n_tup_ins + n_tup_upd + n_tup_del), 0) || ':' || "
-                    + "count(*) from pg_stat_user_tables where relid in (select format('%I.%I', chunk_schema, chunk_name)"
-                    + "::regclass from timescaledb_information.chunks where hypertable_schema = 'md' and range_start < ?)",
+            // each md chunk before D: name, range start, and its own and its compressed copy's size on disk
+            text.append("chunks=").append(one(c, com.autotrade.md.store.ReplayCache.chunkSizesSql("c.range_start < ?"),
                     session)).append('|');
             text.append("liveRuns=").append(one(c, "select coalesce(md5(string_agg(id || ':' || status || ':' || "
                     + "coalesce(finished_at::text, ''), ',' order by id)), '') from research.run where kind = 'LIVE_FEATURES' "
@@ -124,11 +132,12 @@ final class HistoryCache {
                     + "where s.session_date < ?", session)).append('|');
             text.append("barFetches=").append(one(c, "select count(*) || ':' || coalesce(max(id), 0) from hist.fetch_log "
                     + "where from_date < ?", session)).append('|');
-            // the bar aggregate scans hist.candle (2 s idle, 20+ s under a replay batch): remembered per day, keyed by the
-            // database's start and statistics reset and hist.candle's write counters, so any write or restart recomputes it
-            String candleWrites = one(c, "select coalesce(sum(n_tup_ins + n_tup_upd + n_tup_del), 0) || ':' || count(*) "
-                    + "from pg_stat_user_tables where schemaname = 'hist' and relname = 'candle'");
-            text.append("bars=").append(memo(memo, "bars|" + server + "|" + candleWrites + "|" + session, () -> one(c,
+            // the bar aggregate scans hist.candle (2 s idle, 20+ s under a replay batch): remembered per day, keyed by every
+            // bar fetch so far (BarFetcher is hist.candle's only writer and logs each fetch) and, as a guard against writes
+            // from elsewhere, the table's identity and size; none of these changes on a restart
+            String candleWrites = one(c, "select (select count(*) || ':' || coalesce(max(id), 0) from hist.fetch_log) "
+                    + "|| ':' || 'hist.candle'::regclass::oid || ':' || pg_relation_size('hist.candle')");
+            text.append("bars=").append(memo(memo, "bars-v4|" + candleWrites + "|" + session, () -> one(c,
                     "select coalesce(string_agg(underlying || ':' || kind || ':' || n || ':' || "
                     + "coalesce(m::text, ''), ',' order by underlying, kind), '') from (select underlying, kind, count(*) n, "
                     + "max(loaded_at) m from hist.candle where kind in ('INDEX', 'FUTURE') and bar_start < ? "
@@ -136,12 +145,14 @@ final class HistoryCache {
         }
         if (zt != null) {
             try (Connection c = zt.getConnection()) {
+                // the database and its three history tables (and any partitions or chunks under them) by identity and
+                // on-disk size: a restore or any insert changes it, a restart does not
                 String identity = one(c, "select current_database() || ':' || (select oid from pg_database where "
-                        + "datname = current_database()) || ':' || pg_postmaster_start_time()::text || ':' || coalesce((select "
-                        + "stats_reset::text from pg_stat_database where datname = current_database()), '') || ':' || "
-                        + "(select coalesce(sum(n_tup_ins + n_tup_upd + n_tup_del), 0) || ':' || count(*) from "
-                        + "pg_stat_user_tables where relname in ('market_candles', 'option_tick_snapshots', "
-                        + "'market_tick_records'))");
+                        + "datname = current_database()) || ':' || (select coalesce(string_agg(t.relname || '=' || t.oid || '/' "
+                        + "|| (select coalesce(sum(pg_relation_size(k.oid)), 0) from pg_class k where k.oid = t.oid or k.oid in "
+                        + "(select inhrelid from pg_inherits where inhparent = t.oid)), ',' order by t.relname), '') from pg_class t "
+                        + "where t.relkind in ('r', 'p') and t.relname in ('market_candles', 'option_tick_snapshots', "
+                        + "'market_tick_records') and t.relnamespace = 'public'::regnamespace)");
                 text.append("zt=").append(identity).append('|');
                 if (identity.startsWith("zt_archive:")) {
                     text.append("ztRows=").append(memo(memo, identity + "|" + session, () -> one(c,

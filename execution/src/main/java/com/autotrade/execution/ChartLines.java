@@ -16,9 +16,13 @@ import java.util.Locale;
  *       With the index beyond the stop line too (both lines ahead of it: a call's stop above the index, a put's below)
  *       it is a {@link Kind#FAR_BREAKOUT}: a plain stop-entry, fired like a breakout, its stop counting only once bought
  *       (15 Nov 2026: a put drawn 76 points under the index with its stop 30 above the entry was refused).</li>
- *   <li><b>Void, never late</b>: the stop line reached before the entry voids the order (not a far breakout's, whose
- *       index starts beyond it); so does a first tick past the entry by more than the no-chase limit (a gap, a spike,
- *       or the engine down while the line was crossed).</li>
+ *   <li><b>The stop counts only once bought</b> (user, 29 Nov 2026: "it should enter when it reaches the entry point,
+ *       not exit when it hit stop loss first ... that time should take effective of the stop loss"): the index may cross
+ *       the stop line while the order waits; the order keeps waiting for its entry. Before that change the stop line
+ *       reached first voided every order but a far breakout's.</li>
+ *   <li><b>Void, never late</b>: a first tick past the entry by more than the no-chase limit (a gap, a spike, or the
+ *       engine down while the line was crossed) voids the order, as does a pullback's first tick past the entry that is
+ *       already at or beyond the stop (it would be bought and stopped on the same move).</li>
  *   <li><b>Stop</b>: the first tick at least the buffer beyond the stop line (a one-tick poke does not stop out).</li>
  *   <li><b>Target</b>: the first tick that reaches the target line.</li>
  * </ul>
@@ -36,6 +40,14 @@ public final class ChartLines {
      */
     public static final LocalTime FIRST_CHECK = LocalTime.of(9, 15);
 
+    /**
+     * How a chart line's buy is worked on a follower's account (user, 29 Nov 2026: "yes add the re-pricing for chart
+     * lines", after 27 Nov's NIFTY 25800 PE breakdown went unfilled: its ask ran 178 -> 181 in the order's first seconds):
+     * every 2 s within the entry timeout the limit follows the ask, at most 2 % above the first limit. The live set's own
+     * sessions do the same through OrderManager#repriceEntriesOf (entry_slice_max_drift_pct 2).
+     */
+    public static final FollowerVenue.EntryChase ENTRY_CHASE = new FollowerVenue.EntryChase(2.0, 2);
+
     /** True when an index tick at {@code time} (IST) counts against the lines. */
     public static boolean checked(LocalTime time) {
         return !time.isBefore(FIRST_CHECK);
@@ -47,7 +59,7 @@ public final class ChartLines {
      */
     public enum Kind { BREAKOUT, PULLBACK, FAR_BREAKOUT }
 
-    public enum Event { NONE, ENTER, VOID_STOP_FIRST, VOID_CHASE, STOP, TARGET }
+    public enum Event { NONE, ENTER, VOID_CHASE, STOP, TARGET }
 
     /** One order's lines in index points; {@code side} CE or PE. */
     public record Lines(String side, double entry, double stop, double target, double buffer, double noChase) {
@@ -190,9 +202,7 @@ public final class ChartLines {
     /** A waiting order on an index tick at {@code price}. */
     public static Event onArmed(Lines l, Kind kind, double price) {
         double d = l.dir(), e = d * l.entry(), s = d * l.stop(), t = d * l.target(), x = d * price;
-        if (x <= s && kind != Kind.FAR_BREAKOUT) {
-            return Event.VOID_STOP_FIRST;
-        }
+        // the stop line does not count while the order waits (user 29 Nov 2026): only the entry, and a gap past it
         if (kind == Kind.BREAKOUT || kind == Kind.FAR_BREAKOUT) {
             if (x >= e + l.buffer()) {
                 // review 16 Nov 2026: a target inside the no-chase band (NIFTY: from 2 points) could be passed by the
@@ -200,7 +210,7 @@ public final class ChartLines {
                 return x - e > l.noChase() || x >= t ? Event.VOID_CHASE : Event.ENTER;
             }
         } else if (x <= e) {
-            return e - x > l.noChase() ? Event.VOID_CHASE : Event.ENTER;
+            return e - x > l.noChase() || x <= s ? Event.VOID_CHASE : Event.ENTER;
         }
         return Event.NONE;
     }

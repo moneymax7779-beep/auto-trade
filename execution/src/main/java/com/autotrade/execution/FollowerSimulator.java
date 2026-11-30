@@ -1594,7 +1594,7 @@ public final class FollowerSimulator {
         if (risk.paperFill() != null && !venue.broker() && role.equals("ENTRY") && attempt == 1 && p.legGroup() == null
                 && p.token() > 0) {
             CapturedEntryFill.Outcome book = new CapturedEntryFill(jdbc.getDataSource(), clock)
-                    .fill(p.token(), p.at(), risk.orders(), risk.paperFill().latencyMs());
+                    .fill(p.token(), p.at(), risk.orders(), risk.paperFill().latencyMs(), entryChase(p, role));
             if (book.filled()) {
                 price = book.price();
             } else if (book.kind() == CapturedEntryFill.Outcome.Kind.NOT_FILLED) {
@@ -1614,7 +1614,13 @@ public final class FollowerSimulator {
     private FollowerVenue.OrderSpec spec(BrokerAccount account, Pending p, String role, String side, long quantity,
                                          double price, int attempt) {
         return new FollowerVenue.OrderSpec(account, p.intentId(), p.mode(), role, side, p.underlying(), p.token(),
-                p.instrumentKey(), p.symbol(), p.lotSize(), quantity, price, p.at(), attempt, leaseEpoch);
+                p.instrumentKey(), p.symbol(), p.lotSize(), quantity, price, p.at(), attempt, leaseEpoch, entryChase(p, role));
+    }
+
+    /** A chart line's entry follows the option (ChartLines#ENTRY_CHASE, user 29 Nov 2026); every other order keeps its limit. */
+    private static FollowerVenue.EntryChase entryChase(Pending p, String role) {
+        return "ENTRY".equals(role) && ChartLineStore.STRATEGY.equals(p.strategyId()) && p.legGroup() == null
+                ? ChartLines.ENTRY_CHASE : null;
     }
 
     /** An order that filled nothing: refused (its code), or unknown at the broker (the account must be reconciled). */

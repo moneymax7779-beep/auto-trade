@@ -96,6 +96,15 @@ export function IndexPage() {
           : `${underlying} is recorded for context (chart, futures volume, PCR, levels); no strategy trades it.`}</p>
       )}
 
+      {/* a replay desk before its session starts (user 29 Nov 2026: "add some relevant message"): it is reading the day's
+          history and features, which takes a few minutes; the controls and the replayed chart appear when it starts */}
+      {!running && s.schedule?.mode === "replay" && (
+        <p className="rounded border border-accent/40 bg-accent/5 px-3 py-2 text-sm">
+          The replay is starting: it is reading the day's history and features (a few minutes on this Mac). The replay
+          controls and the day's chart appear here when it starts; no reload needed. Until then this page shows the last
+          recorded day. If nothing changes after about 10 minutes, look at the terminal running bin/replay-desk.
+        </p>
+      )}
       {showLive ? (plain ? <PlainLiveDay underlying={underlying} s={s} nav={nav} />
         // keyed (review 16 Nov 2026): a draft drawn on NIFTY, or in one session (a replay, a restarted replay), never
         // carries over to SENSEX or another session
@@ -128,9 +137,16 @@ function LiveDay({ underlying, s, nav, inspect, read, member }: { underlying: st
   // the operator's only: a member with the full view reads the page, never places orders through it
   const tradable = !CONTEXT_ONLY.has(underlying) && inspect;
   const desk = useChartDesk(underlying, tradable, s.mode === "PAPER_REPLAY");
+  // a replay's controls sit right above the chart, with the chart orders (user 29 Nov 2026: "bring this just above the
+  // chart"); ReplayControls renders nothing outside a replay
+  const controls = inspect && s.mode === "PAPER_REPLAY" ? <div className="mb-2"><ReplayControls s={s} /></div> : null;
+  // what the empty chart says (user 29 Nov 2026: "add some relevant message")
+  const waiting = s.mode === "PAPER_REPLAY"
+    ? `Replay ${s.date} is reading the day's ticks from the capture (${(s.events ?? 0).toLocaleString("en-IN")} events so far). `
+      + "On this Mac that takes a few minutes; the chart, OI tape and PCR fill in by themselves, no reload needed."
+    : "No index data yet: the chart starts with the first index tick (from 09:15).";
   return (
     <>
-      {inspect && <ReplayControls s={s} />}
       {/* the model account's rupees are the owner's; a member reads each trade as % of premium (23 Nov 2026) */}
       <p className="text-xs text-muted">session {s.session} · {s.date}{member ? "" : <> · {underlying} P&L <Pnl value={Math.round(pnl)} /></>}</p>
       {market && (
@@ -140,8 +156,8 @@ function LiveDay({ underlying, s, nav, inspect, read, member }: { underlying: st
       {/* on a phone the chart comes before the day's context cards (mobile phase 3) */}
       <div className="flex flex-col gap-4">
       <div className="order-2 md:order-1">{s.date && <DayContextCard date={s.date} underlying={underlying} live until={until} />}</div>
-      <div className="order-1 md:order-2"><SurgePanel live date={s.date} underlying={underlying} nav={nav} until={until} sessionId={read ? s.session : undefined} percent={member}
-        drawing={tradable ? desk.drawing : undefined} desk={tradable ? <ChartOrdersPanel desk={desk} embedded /> : undefined}
+      <div className="order-1 md:order-2"><SurgePanel live date={s.date} underlying={underlying} nav={nav} until={until} sessionId={read ? s.session : undefined} percent={member} waiting={waiting}
+        drawing={tradable ? desk.drawing : undefined} desk={controls || tradable ? <>{controls}{tradable && <ChartOrdersPanel desk={desk} embedded />}</> : undefined}
         trades={chartTrades([...open, ...closed].filter((p) => p.opened).map((p) => liveAsStored(p, s.date!)), underlying, null, strategyShort, noSpot)} /></div>
       </div>
       <PhoneFold label="OI tape and strikes">

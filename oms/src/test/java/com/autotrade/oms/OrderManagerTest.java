@@ -472,6 +472,49 @@ class OrderManagerTest {
         });
     }
 
+    /**
+     * User 29 Nov 2026: chart-line's entry follows the option up to v69's 2 % drift within its 10 s timeout (A-615's
+     * re-price for one strategy); another strategy on the same risk file keeps the fixed limit.
+     */
+    @Test
+    void repriceEntriesOfOneStrategyFollowsTheOptionWithinTheDriftOnlyForIt() {
+        RiskLimits v69 = RiskLimits.from(ThresholdConfig.load(Path.of("..", "config", "risk", "paper-risk.v69.yaml")));
+        assertThat(v69.entrySliceReprice()).as("off for every strategy in the file").isFalse();
+        assertThat(v69.entrySliceMaxDriftPct()).isEqualTo(2.0);
+        oms = new OrderManager("P1", "P1-S1", "ecr", SESSION, broker, new RiskEngine(v69, killSwitch), COSTS, 25, clock::get,
+                new OmsListener() { });
+        oms.repriceEntriesOf("chart-line");
+
+        quote("10:00:00", 99.8, 100.0, 100.0);
+        assertThat(oms.enter("chart-line", "NIFTY", OptionSide.PE, CE, 1, "CHART", market("10:00"), Double.NaN).approved()).isTrue();
+        quote("10:00:01", 101.3, 101.5, 101.5);              // the option runs 1.5 %: the limit (100.5) follows it
+        quote("10:00:02", 101.3, 101.5, 101.5);
+        assertThat(oms.livePositions()).singleElement().satisfies(p -> {
+            assertThat(p.boughtQuantity).isEqualTo(65);
+            assertThat(p.averageCost).isBetween(101.5, 102.1);
+        });
+        oms.exit("chart-line", "NIFTY", "TEST");
+        quote("10:00:03", 101.3, 101.5, 101.5);
+        quote("10:00:04", 101.3, 101.5, 101.5);
+        assertThat(oms.livePositions()).isEmpty();
+
+        quote("10:10:00", 99.8, 100.0, 100.0);
+        assertThat(oms.enter("chart-line", "NIFTY", OptionSide.PE, CE, 1, "CHART", market("10:10"), Double.NaN).approved()).isTrue();
+        quote("10:10:01", 103.8, 104.0, 104.0);              // 4 % up: past the 2 % drift, not followed
+        quote("10:10:02", 103.8, 104.0, 104.0);
+        assertThat(oms.livePositions()).singleElement().satisfies(p -> assertThat(p.boughtQuantity).isZero());
+        oms.onTimer(at("10:10:11"));                          // the 10 s timeout: nothing bought
+        quote("10:10:12", 103.8, 104.0, 104.0);
+        quote("10:10:13", 103.8, 104.0, 104.0);
+        assertThat(oms.livePositions()).isEmpty();
+
+        quote("10:20:00", 99.8, 100.0, 100.0);
+        assertThat(oms.enter("ma-cross", "NIFTY", OptionSide.PE, CE, 1, "MAC", market("10:20"), Double.NaN).approved()).isTrue();
+        quote("10:20:01", 101.3, 101.5, 101.5);              // another strategy: its limit stays where it was
+        quote("10:20:02", 101.3, 101.5, 101.5);
+        assertThat(oms.livePositions()).singleElement().satisfies(p -> assertThat(p.boughtQuantity).isZero());
+    }
+
     /** A-638 (risk v58): the MT2 pair stops entering once its own day P&L reaches -5 % of capital; others still enter. */
     @Test
     void riskV58StopsTheStrategyGroupAtItsOwnDailyLoss() {

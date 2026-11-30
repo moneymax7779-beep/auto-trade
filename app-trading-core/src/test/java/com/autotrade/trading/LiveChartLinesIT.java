@@ -217,7 +217,11 @@ class LiveChartLinesIT {
     }
 
     private Line arm(double entry, double stop, double target, String until) {
-        ChartLines.Lines lines = new ChartLines.Lines("CE", entry, stop, target, 2, 8);
+        return arm("CE", entry, stop, target, until);
+    }
+
+    private Line arm(String side, double entry, double stop, double target, String until) {
+        ChartLines.Lines lines = new ChartLines.Lines(side, entry, stop, target, 2, 8);
         ChartLines.Kind kind = ChartLines.validate(lines, spot.get("NIFTY"));
         Line line = store.arm(DAY, "owner", "NIFTY", kind, lines, 1, LocalTime.parse(until), spot.get("NIFTY"));
         paper.reload();
@@ -554,14 +558,44 @@ class LiveChartLinesIT {
     }
 
     @Test
-    void aGapPastTheEntryVoidsTheLineAndOneWorkingLinePerIndex() {
+    void aGapPastTheEntryVoidsTheLine() {
         index("10:00:00", 23_080);
         Line line = arm(23_100, 23_070, 23_160, "14:45");
-        assertThatThrownBy(() -> arm(23_120, 23_070, 23_160, "14:45")).hasMessageContaining("one working chart line");
         index("10:03:00", 23_109);                          // 9 past, the no-chase limit is 8
         assertThat(status(line.id())).isEqualTo("VOID");
         assertThat(paper.oms.livePositions()).isEmpty();
         assertThat(arm(23_150, 23_120, 23_200, "14:45").status()).as("the index is free again").isEqualTo("ARMED");
+    }
+
+    @Test
+    void aBracketKeepsOneTradePerIndexAndTheFirstFillCancelsTheOthers() {
+        // user 29 Nov 2026: up to 3 waiting lines per index, "first fill cancels rest"
+        index("10:00:00", 23_080);
+        quote("10:00:00", 99.5, 100, 100);
+        Line up = arm(23_100, 23_070, 23_160, "14:45");                       // a CE breakout above the range
+        Line down = arm("PE", 23_050, 23_090, 23_000, "14:45");               // a PE breakdown below it
+        Line higher = arm(23_120, 23_090, 23_180, "14:45");
+        assertThatThrownBy(() -> arm(23_130, 23_100, 23_190, "14:45")).hasMessageContaining("at most 3 waiting chart lines");
+
+        index("10:02:00", 23_102);                          // the CE line's entry: both sessions buy it
+        assertThat(status(up.id())).isEqualTo("FIRED");
+        assertThat(legStatuses(up.id(), "PAPER-1")).containsExactly("TRIGGERED");
+        assertThat(legStatuses(up.id(), "SIGNAL-1")).containsExactly("TRIGGERED");
+        assertThat(status(down.id())).as("the others wait while it buys").isEqualTo("ARMED");
+        index("10:02:00", 23_122);                          // the higher line's entry while the first is still buying
+        assertThat(status(higher.id())).as("one FIRED line per index: it keeps waiting").isEqualTo("ARMED");
+        assertThat(legStatuses(higher.id(), "PAPER-1")).isEmpty();
+        assertThatThrownBy(() -> arm("PE", 23_050, 23_090, 23_000, "14:45")).hasMessageContaining("is in a trade");
+
+        quote("10:02:01", 99.5, 100, 100);                  // the buys fill: the others are cancelled
+        index("10:02:01", 23_105);
+        assertThat(legStatuses(up.id(), "PAPER-1")).containsExactly("OPEN");
+        assertThat(status(down.id())).isEqualTo("CANCELLED");
+        assertThat(status(higher.id())).isEqualTo("CANCELLED");
+        assertThat(store.find(down.id()).orElseThrow().reason()).contains("#" + up.id() + " was bought first");
+        index("10:10:00", 23_049);                          // the cancelled PE's entry: no put is bought
+        assertThat(paper.oms.livePositions()).noneMatch(p -> p.contract().symbol().endsWith("PE"));
+        assertThat(legStatuses(down.id(), "PAPER-1")).isEmpty();
     }
 
     @Test

@@ -19,6 +19,12 @@ PORT=${5:-8098}
 export ZT_SOURCE_URL=${ZT_SOURCE_URL:-jdbc:postgresql://127.0.0.1:5500/zt_archive}
 export ZT_SOURCE_USER=${ZT_SOURCE_USER:-autotrade} ZT_SOURCE_PASSWORD=${ZT_SOURCE_PASSWORD:-autotrade}
 export ZT_SOURCE_PASSWORD_FILE=${ZT_SOURCE_PASSWORD_FILE:-/nonexistent}
+# the replay caches: earlier days' history and the day's own ticks (the desk writes the whole day to the cache first).
+# 29 Nov 2026: a desk Restart from the cache 72 s; the keys survive Docker and Postgres restarts (fp4 / history v4).
+# Off when the drive is not there
+if [[ -z "${AUTOTRADE_REPLAY_CACHE_DIR:-}" && -d /Volumes/T7/autotrade-replay-cache ]]; then
+  export AUTOTRADE_REPLAY_CACHE_DIR=/Volumes/T7/autotrade-replay-cache
+fi
 echo "replay-desk: $DAY at ${SPEED}x, pausing at $PAUSE, strategies $STRATEGIES: open http://127.0.0.1:$PORT/index/NIFTY"
 exec "$(dirname "$0")/trading-core" --mode=replay --session="$DAY" --server.port="$PORT" \
   --autotrade.trading.replay-source=own --autotrade.trading.replay-speed="$SPEED" \

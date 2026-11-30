@@ -63,6 +63,32 @@ class MarketDataStoreIT {
         }
     }
 
+    /**
+     * 29 Nov 2026: Docker Desktop's crash restarted Postgres and reset its statistics; the v2 fingerprint (server start,
+     * chunk counters) changed for every day and every replay read its day from the database again. v3 survives that and
+     * still changes when the day's rows do.
+     */
+    @Test
+    void theTickCacheFingerprintSurvivesAStatisticsResetAndFollowsTheDaysWrites() throws Exception {
+        long id = load(new LoadManifests(dataSource), 300.0);
+        String before = ReplayCache.fingerprint(dataSource, SESSION, List.of(id));
+        try (var c = dataSource.getConnection(); var st = c.createStatement()) {
+            st.execute("select pg_stat_reset()");                       // what a crash recovery does to the counters
+        }
+        assertThat(ReplayCache.fingerprint(dataSource, SESSION, List.of(id))).isEqualTo(before);
+        try (var c = dataSource.getConnection(); var st = c.createStatement()) {   // a bulk write outside any loader
+            st.execute("insert into md.option_tick select t.* from md.option_tick t, generate_series(1, 2000) "
+                    + "where t.manifest_id = " + id);
+        }
+        String bulk = ReplayCache.fingerprint(dataSource, SESSION, List.of(id));
+        assertThat(bulk).as("rows added to the day's chunk").isNotEqualTo(before);
+        try (var c = dataSource.getConnection(); var st = c.createStatement()) {   // what a live capture's flush records
+            st.execute("update md.load_manifest set loaded_counts = '{\"option_tick\": 2001}' where id = " + id);
+        }
+        assertThat(ReplayCache.fingerprint(dataSource, SESSION, List.of(id))).as("the load's recorded counts")
+                .isNotEqualTo(bulk);
+    }
+
     @Test
     void loadsActivatesAndReplaysInOrder() throws Exception {
         LoadManifests manifests = new LoadManifests(dataSource);

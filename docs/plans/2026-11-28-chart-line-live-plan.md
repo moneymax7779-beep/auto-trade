@@ -704,3 +704,31 @@ flyway 56; V57 (member view) goes first.
 - Replays and shadows never read the V35 switch. `chart-line` in a replay trades only the replay's paper account.
 - PAPER only until L4, and L4 only on your explicit request.
 - zt-tiger-v2 untouched. No new migration edits an applied one.
+
+---
+
+## 15. Changes of 29 Nov 2026 (user requests)
+
+- **The stop counts only once bought** ("it should enter when it reaches the entry point, not exit when it hit stop loss
+  first"): a waiting line no longer voids when the index reaches its stop line first; it keeps waiting for its entry
+  (`ChartLines.onArmed`, `Event.VOID_STOP_FIRST` removed). Still voided: a first tick past the entry beyond the no-chase
+  limit, at the target, or a pullback whose first tick past the entry is already at the stop. Applies to the live set
+  (`LiveChartLines`), the replay desk (`ReplayChartOrders`) and P0's per-account engine (`ChartOrderEngine`).
+- **Bracket: several waiting lines per index** ("I can have multiple line strategies"; chose "first fill cancels rest"):
+  up to `ChartLineStore.MAX_WAITING` = 3 waiting lines per index on the live set and in a replay. One trade per index:
+  while a line is FIRED (buying, held or selling) the others wait and no new line can be armed; the first buy that fills
+  cancels the other waiting lines (`cancelSiblings`); a refused or unfilled buy leaves them waiting. V62 replaces the
+  unique index "one ARMED or FIRED line per day and index" by "one FIRED line per day and index"; `arm` and `claim` take a
+  per-day-and-index advisory lock. P0's per-account path (`exec.chart_order`) keeps one order per account and index.
+- **Rollback note:** V62 is not undone by an image rollback. An image older than V62 on a V62 schema arms more than one
+  waiting line without complaint and never cancels the others; one FIRED line per index still holds.
+- **Replay desk:** its controls sit right above the chart; Restart is offered only once the first tick is replayed (a
+  Restart while the day was still opening failed after 2 minutes and left the desk idle); the empty chart says what is
+  loading.
+- **A chart line's buy follows the option** ("yes add the re-pricing for chart lines", after 27 Nov 10:30:39: the NIFTY
+  25800 PE breakdown's buy, priced at 178.90, never filled as the ask ran 179.75–181.95 in its 10 s): within the entry
+  timeout the limit follows the ask, at most 2 % above the first price. Live set and replay: `OrderManager#repriceEntriesOf`
+  (A-615's slice re-price for `chart-line` only; v69's `entry_slice_max_drift_pct` 2, timeout 10 s). Followers:
+  `ChartLines.ENTRY_CHASE` (every 2 s, cap 2 % over the first limit) — PAPER on the captured book (`CapturedEntryFill`),
+  LIVE by modifying the broker order (`BrokerVenue`; a partly filled order is not re-priced). Every other strategy keeps
+  its fixed limit (A-615 FAIL for them).

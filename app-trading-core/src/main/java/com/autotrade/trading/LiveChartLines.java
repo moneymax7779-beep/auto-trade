@@ -298,13 +298,9 @@ final class LiveChartLines {
         }
         Event event = ChartLines.onArmed(line.lines(), line.kind(), price);
         switch (event) {
-            case VOID_STOP_FIRST -> {
-                store.end(line.id(), "VOID", "the index reached the stop line before the entry", label, price);
-                drop(line.id());
-            }
             case VOID_CHASE -> {
                 store.end(line.id(), "VOID", "the first tick past the entry was more than " + line.noChase()
-                        + " pts beyond it, or at the target (not chased)", label, price);
+                        + " pts beyond it, at the target, or already at the stop (not chased)", label, price);
                 drop(line.id());
             }
             case ENTER -> enter(w, price);
@@ -322,7 +318,11 @@ final class LiveChartLines {
         }
         // review 28 Nov 2026: the line is FIRED and this session's leg TRIGGERED in one statement, before anything is
         // bought; refused when the owner ended it since the last read, Exit now was asked, or this session has a leg
-        if (store.claim(line.id(), sessionId, label, price) == null) {
+        String claimed = store.claim(line.id(), sessionId, label, price);
+        if (ChartLineStore.BLOCKED.equals(claimed)) {
+            return;                        // another line of the index is in a trade (V62): this one keeps waiting
+        }
+        if (claimed == null) {
             drop(line.id());
             return;
         }
@@ -368,6 +368,11 @@ final class LiveChartLines {
                     null));
             store.event(w.line.id(), "FILLED", label, desk.spot(w.line.underlying()), p.quantity() + " @ "
                     + String.format(java.util.Locale.ROOT, "%.2f", p.averageCost()));
+            try {                    // the bracket (29 Nov 2026): the first fill cancels the index's other waiting lines
+                store.cancelSiblings(w.line.id(), label, desk.spot(w.line.underlying()));
+            } catch (RuntimeException e) {   // never fatal: until cancelled they cannot fire (one FIRED line per index)
+                log.warn("{}: other waiting lines of chart line #{} not cancelled: {}", label, w.line.id(), e.getMessage());
+            }
         }
         if (w.restopPending && p.boughtQuantity() > 0 && !w.selling) {
             restop(w);

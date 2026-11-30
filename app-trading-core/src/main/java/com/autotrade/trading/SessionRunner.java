@@ -194,6 +194,12 @@ class SessionRunner implements ApplicationRunner {
             throw new IllegalStateException("the replay is already restarting");
         }
         Running old = running;
+        if (old != null && old.worker().isAlive() && old.session().eventsReplayed() == 0) {
+            // 29 Nov 2026: a replay still opening its day sits in one database read and cannot stop; the restart then
+            // failed after 2 minutes and left the desk idle. Refused until the first event (the UI disables it too)
+            throw new IllegalStateException("the replay is still reading its day (no event replayed yet): Restart once "
+                    + "the chart has started");
+        }
         LocalDate day = replayDay;
         replayRestart = "RESTARTING";
         Thread.ofPlatform().name("replay-restart-" + day).start(() -> {
@@ -654,7 +660,8 @@ class SessionRunner implements ApplicationRunner {
             com.autotrade.core.event.SessionEventSource events = bars
                     ? new BarReplaySource(target, new IndexWeightFiles(Path.of("config", "reference", "weights")),
                             t.barOptionsWithoutExtremes())
-                    : t.replayFromOwnCapture() ? new OwnCaptureSource(target, source) : new ZtSessionSource(source, false);
+                    : t.replayFromOwnCapture() ? new OwnCaptureSource(target, source, t.replaySpeed() > 0)
+                    : new ZtSessionSource(source, false);
             replayControl.reset(t.replaySpeed());
             feed = t.replaySpeed() > 0
                     ? new ReplayAsLiveFeed(events, session, t.underlyings(), t.replaySpeed(), replayControl)

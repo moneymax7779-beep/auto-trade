@@ -36,7 +36,8 @@ import com.autotrade.account.TradeMode;
  *   <li>entry crossed: ARMED → TRIGGERED, then the best ATM of the side is bought through {@link ManualOrders} (one
  *       decision and one intent for the order's account, the account's turn runs at once, with every risk check and
  *       kill switch), its broker stop at {@link ChartLines#safetyStopPct}; a refusal → REFUSED with the reason;</li>
- *   <li>the stop line reached first, or the first tick past the entry beyond the no-chase limit → VOID;</li>
+ *   <li>the first tick past the entry beyond the no-chase limit → VOID (the stop line counts only once bought, user
+ *       29 Nov 2026);</li>
  *   <li>stop or target crossed on an open position: OPEN → EXITING, and one EXIT intent sells it ({@link
  *       ManualOrders#exit}), its exit reason CHART_STOP or CHART_TARGET.</li>
  * </ul>
@@ -191,9 +192,8 @@ public final class ChartOrderEngine implements AutoCloseable {
     private void act(ChartOrders.Order o, ChartLines.Event event, double price, Instant at) {
         switch (event) {
             case ENTER -> enter(o, price, at);
-            case VOID_STOP_FIRST -> end(o, "VOID", "the index reached the stop line (" + price + ") before the entry");
             case VOID_CHASE -> end(o, "VOID", "the first tick past the entry was " + price + ", beyond the no-chase limit of "
-                    + o.noChase() + " points or at the target: not chased");
+                    + o.noChase() + " points, at the target, or already at the stop: not chased");
             case STOP -> exit(o, "STOP", price, at);
             case TARGET -> exit(o, "TARGET", price, at);
             default -> { }

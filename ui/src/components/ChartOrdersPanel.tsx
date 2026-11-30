@@ -188,7 +188,7 @@ export function useChartDesk(underlying: string, enabled: boolean, replay = fals
   const boxes: DrawnBox[] = mine.filter((o) => !WORKING.includes(o.status) && o.events.length > 0).map((o) => {
     const pnl = o.position?.gross != null ? o.position.gross - (o.position.charges ?? 0) : null;
     return { key: String(o.id), from: o.events[0].at, to: o.events[o.events.length - 1].at, entry: o.entry, stop: o.stop,
-      target: o.target, colors: { entry: ENTRY, stop: STOP, target: TARGET },
+      target: o.target, colors: { entry: ENTRY, stop: STOP, target: TARGET }, traded: o.status === "CLOSED" || pnl != null,
       // a closed order's trade marker already reads "#n +₹…"; one that never entered is labelled with why
       label: o.status === "CLOSED" || pnl != null ? "" : `#${o.id} ${o.side} ${o.status.toLowerCase()}` };
   });
@@ -275,6 +275,12 @@ export function ChartOrdersPanel({ desk, embedded = false }: { desk: ChartDesk; 
             strike is the ATM of the replay's latest minute when the entry fires.</p>
         )}
         {tool && <p className="text-accent">Click the chart at your {tool} entry level (click Draw Buy {tool} again to stop).</p>}
+        {(desk.replay || desk.liveSet) && desk.canArm && !draft && (
+          // a bracket (user 29 Nov 2026: "I can have multiple line strategies")
+          <p className="text-xs text-muted">Up to 3 waiting lines per index (e.g. a CE above the range and a PE below it). One
+            trade per index: while a line is buying or held the others wait, the first buy that fills cancels them (a refused
+            or unfilled buy leaves them waiting), and a new line can be drawn once that trade has finished.</p>
+        )}
         {/* 17 Nov 2026 bug: the ticket and the order list shared one key (desk.base); React then could not tell the two
             siblings apart and left a stale copy of the ticket on every refresh (2 s orders, 10 s quote), so tickets piled
             up under Draw Buy CE. Each sibling has its own key (still one per account, so a switch starts afresh). */}
@@ -352,9 +358,9 @@ function Ticket({ desk, draft }: { desk: ChartDesk; draft: Draft }) {
           <p className="mt-1 text-xs">
             <span className="font-semibold">{KIND[check.kind]}</span>{" · "}
             {check.kind === "PULLBACK"
-              ? <>buys when the index comes back to {nf(draft.entry)}; voided if the stop line comes first.</>
+              ? <>buys when the index comes back to {nf(draft.entry)}; the stop counts only once bought.</>
               : check.kind === "BREAKOUT"
-                ? <>buys when the index {side} {buf} pts past {nf(draft.entry)}; voided if it reaches the stop line first.</>
+                ? <>buys when the index {side} {buf} pts past {nf(draft.entry)}; the stop counts only once bought.</>
                 : <>the index is beyond your stop now: it {side} through the stop line, then buys {buf} pts past {nf(draft.entry)};
                   the stop counts only once bought.</>}
           </p>
@@ -450,7 +456,10 @@ function OrderList({ desk, fold = false }: { desk: ChartDesk; fold?: boolean }) 
               {pnl != null && o.status === "CLOSED" && <span className={`num text-xs font-semibold ${pnl >= 0 ? "text-up" : "text-down"}`}>{pnl >= 0 ? "+" : "−"}{rupees(Math.abs(pnl))} net</span>}
               <span className="ml-auto flex gap-2">
                 {o.status === "ARMED" && desk.canArm && (
-                  <button type="button" className="rounded border border-line px-2 py-0.5 text-xs" onClick={() => act.mutate({ id: o.id, what: "cancel" })}>Cancel</button>
+                  // 29 Nov 2026: a one-click Cancel ended waiting lines the trader meant to keep (the ticket closing on
+                  // Arm moves this row up under the pointer); it asks once more, as Exit now does
+                  <ConfirmButton tone="neutral" label={`Cancel #${o.id}`} confirmLabel={`Cancel line #${o.id}?`}
+                    disabled={act.isPending} onConfirm={() => act.mutate({ id: o.id, what: "cancel" })} />
                 )}
                 {(o.status === "TRIGGERED" || o.status === "OPEN" || o.status === "EXITING") && desk.canExit && (
                   act.isPending ? <span className="text-xs text-muted">Exiting…</span>

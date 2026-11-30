@@ -523,7 +523,8 @@ public final class OrderManager implements Consumer<OrderUpdate> {
             if (position.contract.token() == tick.instrumentToken() && position.pendingEntryQuantity > 0
                     && working(position.entryOrders).isEmpty()) {
                 sendSlice(position);     // risk v12: the previous slice is done; buy the next on this quote
-            } else if (limits.entrySliceReprice() && position.contract.token() == tick.instrumentToken()
+            } else if ((limits.entrySliceReprice() || repriceEntryStrategies.contains(position.strategy))
+                    && position.contract.token() == tick.instrumentToken()
                     && position.leg.isEmpty() && position.sliceStartedAt != null && !position.midEntry) {
                 repriceSlice(position, tick);   // A-615: a fast option ran above the working slice
             }
@@ -857,6 +858,19 @@ public final class OrderManager implements Consumer<OrderUpdate> {
         onQuote(tick);
     }
 
+    /**
+     * Strategies whose working entry is re-priced as the option runs (A-615's rule: to the current ask's slice ceiling,
+     * while the ask is within entry_slice_max_drift_pct of the first ask and the entry timeout has not passed), whatever
+     * the risk file's entry_slice_reprice says (user, 29 Nov 2026: chart-line's hand-drawn breakouts did not fill when the
+     * option ran ₹2 above the first slice in a second; the automatic strategies keep the risk file's rule, A-615 FAIL).
+     */
+    private final java.util.Set<String> repriceEntryStrategies = new java.util.HashSet<>();
+
+    /** {@code strategyId}'s entries are re-priced as the option runs (see {@link #repriceEntryStrategies}). */
+    public synchronized void repriceEntriesOf(String strategyId) {
+        repriceEntryStrategies.add(strategyId);
+    }
+
     private void buy(ManagedPosition position, int lots, String stage) {
         position.stages.add(stage);
         double[] quote = lastQuotes.get(position.contract.token());
@@ -908,6 +922,10 @@ public final class OrderManager implements Consumer<OrderUpdate> {
             position.sliceStartedAt = clock.get();
             sendSlice(position);
             return;
+        }
+        if (position.leg.isEmpty() && repriceEntryStrategies.contains(position.strategy)) {
+            position.sliceStartAsk = ask;             // the re-price's drift and timeout count from here (no slicing)
+            position.sliceStartedAt = clock.get();
         }
         long slice = (long) position.contract.maxLotsPerOrder() * position.contract.lotSize();
         while (remaining > 0) {

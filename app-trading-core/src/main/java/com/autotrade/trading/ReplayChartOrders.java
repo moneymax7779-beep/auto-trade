@@ -10,6 +10,7 @@ import java.util.Map;
 import java.util.Set;
 
 import com.autotrade.core.time.MarketTime;
+import com.autotrade.execution.ChartLineStore;
 import com.autotrade.execution.ChartLines;
 import com.autotrade.execution.ChartLines.Event;
 import com.autotrade.execution.ChartLines.Kind;
@@ -135,9 +136,17 @@ final class ReplayChartOrders {
         if (!until.isAfter(now)) {
             throw new IllegalArgumentException("valid until " + until + " is not after the replay's time " + now.withNano(0));
         }
-        if (orders.stream().anyMatch(o -> o.underlying.equals(underlying) && WORKING.contains(o.status))) {
-            throw new IllegalArgumentException("one chart order at a time on " + underlying
-                    + " in a replay: cancel or exit the working one first");
+        // a bracket (user 29 Nov 2026): up to MAX_WAITING waiting orders per index, none while one is in a trade
+        List<Order> working = orders.stream().filter(o -> o.underlying.equals(underlying) && WORKING.contains(o.status)).toList();
+        for (Order w : working) {
+            if (!"ARMED".equals(w.status)) {
+                throw new IllegalArgumentException("chart order #" + w.id + " on " + underlying + " is in a trade: wait for it "
+                        + "to finish, or Exit now, before arming another line");
+            }
+        }
+        if (working.size() >= ChartLineStore.MAX_WAITING) {
+            throw new IllegalArgumentException("at most " + ChartLineStore.MAX_WAITING + " waiting chart orders on "
+                    + underlying + " in a replay: cancel one first");
         }
         double spot = spot(underlying);
         Lines lines = new Lines(side, entry, stop, target, ChartLines.defaultBuffer(underlying),
@@ -243,10 +252,15 @@ final class ReplayChartOrders {
         }
         Event event = ChartLines.onArmed(o.lines(), o.kind, price);
         switch (event) {
-            case VOID_STOP_FIRST -> end(o, "VOID", "the index reached the stop line before the entry", price);
             case VOID_CHASE -> end(o, "VOID", "the first tick past the entry was more than " + fmt(o.noChase)
-                    + " pts beyond it, or at the target (not chased)", price);
+                    + " pts beyond it, at the target, or already at the stop (not chased)", price);
             case ENTER -> {
+                // the bracket (29 Nov 2026): one trade per index; while another order of it is buying, holding or
+                // selling, this one keeps waiting (cancelled when that buy fills, free again when it does not)
+                if (orders.stream().anyMatch(other -> other != o && other.underlying.equals(o.underlying)
+                        && WORKING.contains(other.status) && !"ARMED".equals(other.status))) {
+                    return;
+                }
                 Bought bought = desk.buy(o.underlying, o.side, o.lots, o.lines());
                 if (bought.position() == null) {
                     end(o, "REFUSED", bought.refused(), price);
@@ -291,6 +305,12 @@ final class ReplayChartOrders {
             o.reason = null;
             o.version++;
             note(o, "FILLED", price, p.quantity() + " @ " + fmt(p.averageCost()));
+            String why = "chart order #" + o.id + " was bought first: one trade per index (bracket)";
+            for (Order other : orders) {             // the bracket (29 Nov 2026): the first fill cancels the rest
+                if (other != o && other.underlying.equals(o.underlying) && "ARMED".equals(other.status)) {
+                    end(other, "CANCELLED", why, price);
+                }
+            }
         }
         return "EXITING".equals(o.status);
     }

@@ -48,10 +48,20 @@ import com.autotrade.core.event.SessionPhaseEvent;
  * the stream ended normally, so a cut-short run leaves nothing behind. Later replays of the same loads read the file.
  *
  * <p>The file name is a fingerprint of: the load ids in order; each load's status, finish time and loaded row counts;
- * the insert/update/delete counters of the md chunks around the session date (any reload, repair, compression or
- * decompression of that day's data changes them); and the bytes of the classes that read and order the stream and
+ * for every md table the replay reads, the number of rows of those loads and their latest receive time (a reload,
+ * repair or deletion of the day's rows changes them); and the bytes of the classes that read and order the stream and
  * of the event classes. Anything that could change the stream therefore changes the name, and an old file is simply
  * never read again. Every field of every event is stored losslessly (doubles as raw bits, nulls kept).
+ * <p>v3 (29 Nov 2026): nothing of the database server's own state is in it. v2 took the server's start and statistics-
+ * reset times and the chunks' insert/update/delete counters, so every Postgres restart (Docker Desktop's crash that day)
+ * changed every day's name and each replay read its day from the database again, ~20 min a day on a cold server. An
+ * in-place UPDATE of tick rows with no new load is not seen (the loads are append-only; a repair is a reload): delete the
+ * day's files by hand after one.
+ * <p>v4 (29 Nov 2026): v3's per-table row counts scanned the day's index entries, as slow on a cold server as reading
+ * the day, so a desk Restart still waited minutes. v4 takes the loads' own recorded row counts (every loader writes them)
+ * and, as a guard against writes from elsewhere, the on-disk size of the chunks holding the day. Sizes are coarse: a
+ * delete, an in-place update or a row that fits in a page's free space leaves them as they were, so a hand edit of a
+ * day's ticks is not seen; delete the day's files by hand after one.
  */
 public final class ReplayCache {
 
@@ -77,14 +87,31 @@ public final class ReplayCache {
 
     private final Path dir;
     private final Fingerprinter fingerprinter;
+    /**
+     * Store the day first, then deliver it from the file (29 Nov 2026, the replay desk): a paced replay is paused,
+     * restarted or stopped long before its stream ends, so a file written while delivering was never kept and every desk
+     * start read its day from the database (~6 min). Stored first, the first start costs the same and every later start
+     * or Restart of that day reads the file at once.
+     */
+    private final boolean storeFirst;
 
     public ReplayCache(Path dir, DataSource dataSource) {
-        this(dir, (session, ids) -> fingerprint(dataSource, session, ids));
+        this(dir, dataSource, false);
+    }
+
+    /** With {@code storeFirst} (a paced replay): a day not cached yet is stored whole before its first event is delivered. */
+    public ReplayCache(Path dir, DataSource dataSource, boolean storeFirst) {
+        this(dir, (session, ids) -> fingerprint(dataSource, session, ids), storeFirst);
     }
 
     ReplayCache(Path dir, Fingerprinter fingerprinter) {
+        this(dir, fingerprinter, false);
+    }
+
+    ReplayCache(Path dir, Fingerprinter fingerprinter, boolean storeFirst) {
         this.dir = dir;
         this.fingerprinter = fingerprinter;
+        this.storeFirst = storeFirst;
     }
 
     /**
@@ -142,13 +169,35 @@ public final class ReplayCache {
         }
         long n;
         try {
-            n = reader.replay(manifestIds, event -> {
+            n = reader.replay(manifestIds, storeFirst ? writer::write : event -> {
                 writer.write(event);
                 sink.accept(event);
             });
         } catch (Exception | Error e) {
             writer.abandon();
             throw e;
+        }
+        if (storeFirst) {
+            if (writer.finish(n) && moveIntoPlace(tmp, file, n)) {
+                long[] delivered = {0};
+                try {
+                    long m = read(file, fingerprint, event -> {
+                        delivered[0]++;
+                        sink.accept(event);
+                    });
+                    if (m >= 0) {
+                        return m;
+                    }
+                } catch (IOException e) {
+                    Files.deleteIfExists(file);
+                    if (delivered[0] > 0) {
+                        throw new IOException("tick cache " + file.getFileName() + " failed after " + delivered[0]
+                                + " events (file removed; rerun the replay)", e);
+                    }
+                }
+            }
+            LOG.warn("tick cache: the day could not be stored first; reading the database");
+            return reader.replay(manifestIds, sink);
         }
         if (writer.finish(n)) {
             try {
@@ -164,6 +213,23 @@ public final class ReplayCache {
             }
         }
         return n;
+    }
+
+    /** Moves a finished temp file to its name; false (the temp removed) when it cannot. */
+    private static boolean moveIntoPlace(Path tmp, Path file, long n) throws IOException {
+        try {
+            try {
+                Files.move(tmp, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } catch (AtomicMoveNotSupportedException e) {
+                Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING);
+            }
+            LOG.info("tick cache stored: {} events in {}", n, file.getFileName());
+            return true;
+        } catch (IOException e) {
+            LOG.warn("tick cache file not moved into place ({}); dropped", e.toString());
+            Files.deleteIfExists(tmp);
+            return false;
+        }
     }
 
     /** Temporary files left by killed runs (older than six hours); best effort. */
@@ -186,39 +252,59 @@ public final class ReplayCache {
 
     // ------------------------------------------------------------------------------------------ fingerprint
 
+    /** The md tables a replay reads (ReplayReader), each with a (manifest_id, recv_ts) index. */
+    private static final List<String> TABLES = List.of("index_tick", "future_tick", "option_tick", "constituent_tick",
+            "session_phase_event", "auction_tick");
+
     /**
-     * v2 (review of 24 Nov 2026): the sorted load ids, the database's start and statistics-reset times (chunk counters
-     * restart from zero after a crash), and only the md chunks that overlap the session's IST day.
+     * v4 (29 Nov 2026, see the class): the sorted load ids, the loads' rows (status, finish time, the row counts each load
+     * wrote), and the md chunks holding the day by name, range and on-disk size (with their compressed copies); nothing
+     * that a server restart changes, and nothing that scans the day. v3 counted the loads' rows per table instead: a scan
+     * of millions of index entries that on a cold server took as long as reading the day (8+ min for 27 Nov under a batch).
      */
     static String fingerprint(DataSource dataSource, LocalDate session, List<Long> manifestIds)
             throws SQLException, IOException {
-        StringBuilder text = new StringBuilder("ticks-fp2|").append(session).append('|')
+        StringBuilder text = new StringBuilder("ticks-fp4|").append(session).append('|')
                 .append(manifestIds).append('|');
         for (Class<?> type : CODE) {
             appendClassHash(text, type);
         }
         try (Connection c = dataSource.getConnection()) {
-            try (PreparedStatement s = c.prepareStatement("select pg_postmaster_start_time()::text || ':' || coalesce("
-                    + "(select stats_reset::text from pg_stat_database where datname = current_database()), '')")) {
-                text.append("server=").append(one(s)).append('|');
-            }
             try (PreparedStatement s = c.prepareStatement("select coalesce(string_agg(id || ':' || status || ':' || "
                     + "coalesce(finished_at::text, '') || ':' || loaded_counts::text, ';' order by id), '') "
                     + "from md.load_manifest where id = any(?)")) {
                 s.setArray(1, c.createArrayOf("bigint", manifestIds.toArray()));
                 text.append("loads=").append(one(s)).append('|');
             }
-            try (PreparedStatement s = c.prepareStatement("select coalesce(sum(n_tup_ins + n_tup_upd + n_tup_del), 0) "
-                    + "|| ':' || count(*) from pg_stat_user_tables where relid in (select format('%I.%I', chunk_schema, "
-                    + "chunk_name)::regclass from timescaledb_information.chunks where hypertable_schema = 'md' "
-                    + "and range_start < ((?::date + 1)::timestamp at time zone 'Asia/Kolkata') "
-                    + "and range_end > (?::date::timestamp at time zone 'Asia/Kolkata'))")) {
-                s.setObject(1, session);
+            // the chunks of the tables a replay reads that can hold the day's rows (an IST day starts the UTC day before)
+            try (PreparedStatement s = c.prepareStatement(chunkSizesSql("c.hypertable_name = any(?) "
+                    + "and c.range_start < (?::date + 1) and c.range_end > (?::date - 1)"))) {
+                s.setArray(1, c.createArrayOf("text", TABLES.toArray()));
                 s.setObject(2, session);
-                text.append("chunks=").append(one(s));
+                s.setObject(3, session);
+                text.append("chunks=").append(one(s)).append('|');
             }
         }
         return sha256(text.toString().getBytes(StandardCharsets.UTF_8));
+    }
+
+    /**
+     * The md chunks matching {@code where} (over {@code timescaledb_information.chunks c}), each by table, name, range start
+     * and the on-disk size (heap and toast, main fork) of the chunk and of its compressed copy, as one digest. A file stat
+     * per relation: ~0.2 s for 240 chunks under a replay batch, where TimescaleDB's chunks_detailed_size and
+     * chunk_compression_stats took ~26 s. The compressed copy comes from {@code _timescaledb_catalog.compression_settings}
+     * (TimescaleDB 2.30; if a later version moves it the query fails and the cache is off for that run, never stale).
+     */
+    public static String chunkSizesSql(String where) {
+        String size = "(select pg_relation_size(p.oid) + case when p.reltoastrelid <> 0 then pg_relation_size(p.reltoastrelid) "
+                + "else 0 end from pg_class p where p.oid = %s)";
+        return "with k as (select c.hypertable_name hn, c.chunk_name cn, c.range_start rs, cs.compress_relid crel, "
+                + "format('%I.%I', c.chunk_schema, c.chunk_name)::regclass rel from timescaledb_information.chunks c "
+                + "left join _timescaledb_catalog.compression_settings cs on cs.relid = format('%I.%I', c.chunk_schema, "
+                + "c.chunk_name)::regclass where c.hypertable_schema = 'md' and " + where + ") "
+                + "select coalesce(md5(string_agg(hn || '.' || cn || ':' || rs || ':' || " + size.formatted("k.rel")
+                + " || ':' || coalesce(" + size.formatted("k.crel") + ", 0), ',' order by hn, cn)), '') || ':' || count(*) "
+                + "from k";
     }
 
     private static String one(PreparedStatement s) throws SQLException {
