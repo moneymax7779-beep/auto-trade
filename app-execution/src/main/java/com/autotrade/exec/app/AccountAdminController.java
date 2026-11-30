@@ -65,7 +65,12 @@ class AccountAdminController {
     private static final Pattern CLIENT_ID = Pattern.compile("[A-Z]{2,3}[0-9]{3,6}");
     /** Upstox, Kotak Neo and Groww client codes (UCC): letters and digits. */
     private static final Pattern UCC = Pattern.compile("[A-Z0-9]{4,12}");
-    private static final Pattern STRATEGY = Pattern.compile("[a-z0-9][a-z0-9-]{1,59}");
+    /**
+     * A strategy id: its name, and for a second version running beside the first its version after an {@code @}
+     * ({@code VersionedFactory}: e.g. oi-burst-cross@obc-v31lvoirhe, FE since 26 Nov 2026). Fix 30 Nov 2026: the
+     * {@code @} was refused, so no account subscribed to FE could save its strategies ("strategy id: ...").
+     */
+    static final Pattern STRATEGY = Pattern.compile("[a-z0-9][a-z0-9-]{1,59}(@[a-z0-9][a-z0-9.-]{0,59})?");
     private static final double MAX_CAPITAL = 100_000_000;               // Rs 10 Cr: a typo guard, not a policy
     private static final String DEFAULT_RISK = "config/risk/follower-risk.v3.yaml";
     /** A member's real broker account: the risk file with LIVE limits, one lot an entry (what LIVE eligibility needs). */
@@ -810,7 +815,7 @@ class AccountAdminController {
         return v;
     }
 
-    private static List<String> strategyList(List<String> values) {
+    static List<String> strategyList(List<String> values) {
         if (values == null) {
             return List.of();
         }
