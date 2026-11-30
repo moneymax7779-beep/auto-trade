@@ -5,24 +5,30 @@ import { get, type SessionStructure } from "../api";
 /** ma-cross's own view of the index (4 Nov 2026): its EMAs of 3-minute closes, 3-minute candles, each trade's stop / target. */
 export interface StructureToggles { emas: boolean; candles: boolean; stops: boolean }
 const STRUCTURE_KEY = "chart-structure-toggles";
+// the session page keeps its own choice, with candles on by default (user, 30 Nov 2026: the chart should start at 09:15;
+// the decision line starts at 09:16, the 3-minute candles at 09:15); the index pages keep theirs
+const SESSION_STRUCTURE_KEY = "chart-structure-toggles-session";
 /** No candles, EMAs or stops (a member's plain chart, 10 Nov 2026). */
 export const NO_STRUCTURE: StructureToggles = { emas: false, candles: false, stops: false };
 const STRUCTURE_DEFAULT: StructureToggles = { emas: true, candles: false, stops: true };
+const SESSION_STRUCTURE_DEFAULT: StructureToggles = { emas: true, candles: true, stops: true };
 export const EMA9_COLOR = "#0ea5e9", EMA20_3M_COLOR = "#6d28d9";
 export const STOP_COLOR = "#dc2626", TARGET_COLOR = "#16a34a";
 
-/** The toggles, shared by the session and index charts and kept in the browser. */
-export function useStructureToggles(): [StructureToggles, (t: StructureToggles) => void] {
+/** The toggles, kept in the browser: one choice for the index charts, another for the session page. */
+export function useStructureToggles(page: "index" | "session" = "index"): [StructureToggles, (t: StructureToggles) => void] {
+  const key = page === "session" ? SESSION_STRUCTURE_KEY : STRUCTURE_KEY;
+  const defaults = page === "session" ? SESSION_STRUCTURE_DEFAULT : STRUCTURE_DEFAULT;
   const [t, setT] = useState<StructureToggles>(() => {
     try {
-      const raw = localStorage.getItem(STRUCTURE_KEY);
-      if (raw) return { ...STRUCTURE_DEFAULT, ...(JSON.parse(raw) as Partial<StructureToggles>) };
+      const raw = localStorage.getItem(key);
+      if (raw) return { ...defaults, ...(JSON.parse(raw) as Partial<StructureToggles>) };
     } catch { /* storage unavailable: defaults */ }
-    return STRUCTURE_DEFAULT;
+    return defaults;
   });
   const update = (next: StructureToggles) => {
     setT(next);
-    try { localStorage.setItem(STRUCTURE_KEY, JSON.stringify(next)); } catch { /* not persisted */ }
+    try { localStorage.setItem(key, JSON.stringify(next)); } catch { /* not persisted */ }
   };
   return [t, update];
 }

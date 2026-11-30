@@ -267,7 +267,7 @@ export function SessionDetailPage() {
     enabled: !!session,
     queryFn: () => get<SessionStructure>(`/api/sessions/${id}/structure?underlying=${underlying}`),
   });
-  const [structureToggles, setStructureToggles] = useStructureToggles();
+  const [structureToggles, setStructureToggles] = useStructureToggles("session");
   const [pickedPosition, setPickedPosition] = useState<number | null>(null);
   const indexPositions = useMemo(() => (positions.data ?? []).filter((p) => p.underlying === underlying), [positions.data, underlying]);
 
@@ -275,7 +275,12 @@ export function SessionDetailPage() {
   const [toggles, setToggles] = useLevelToggles();
   const price = useMemo(() => {
     const candles = structureToggles.candles && (structure.data?.candles.length ?? 0) > 0;
-    const main = { name: underlying, color: "--color-text", hidden: candles, points: rows.map((r) => ({ t: r.t, value: r.spot })) };
+    // The decisions are stamped at each minute's close, so the first is 09:16; the day's open (the first 3-minute candle's
+    // open) is the price at 09:15 and starts the line there (user, 30 Nov 2026: "why doesn't the chart show from 9.15")
+    const first = structure.data?.candles[0];
+    const open = first && first[0] === "09:15" && rows.length > 0 && rows[0].t > "09:15" ? [{ t: "09:15", value: first[1] }] : [];
+    const main = { name: underlying, color: "--color-text", hidden: candles,
+      points: [...open, ...rows.map((r) => ({ t: r.t, value: r.spot }))] };
     const st = structure.data;
     const strategyLines: ChartLine[] = [];
     if (st && structureToggles.emas) {
