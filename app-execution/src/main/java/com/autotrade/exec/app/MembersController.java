@@ -178,17 +178,10 @@ class MembersController {
         Integer taken = jdbc.queryForObject("select count(*) from acct.app_user where external_subject = ?", Integer.class,
                 username);
         require(taken != null && taken == 0, username + " already exists");
-        Integer tenantTaken = jdbc.queryForObject("select count(*) from acct.tenant where name = ?", Integer.class, tenantName);
+        Integer tenantTaken = jdbc.queryForObject("select count(*) from acct.tenant where lower(name) = lower(?)", Integer.class,
+                tenantName);
         require(tenantTaken != null && tenantTaken == 0, "a workspace named " + tenantName + " already exists");
-        // the admin's live signal group (LIVE-SET), not drills (TEE-TEST, CHAOS); every enabled group only when there is none
-        Long[] home = home(user).toArray(new Long[0]);
-        List<Long> groups = jdbc.queryForList("select id from acct.copy_group where enabled and tenant_id = any(?) "
-                + "and name = 'LIVE-SET' order by id", Long.class, (Object) home);
-        if (groups.isEmpty()) {
-            groups = jdbc.queryForList("select id from acct.copy_group where enabled and tenant_id = any(?) order by id",
-                    Long.class, (Object) home);
-        }
-        List<Long> follows = groups;
+        List<Long> follows = followGroups(user);
 
         // the login first: when the database step fails after it, the admin adds the member again with login EXISTING
         KeycloakAdmin.Delivery delivery;
@@ -202,7 +195,7 @@ class MembersController {
         Map<String, Object> created;
         try {
             created = tx.execute(t -> {
-                long tenant = accounts.ensureTenant(tenantName);
+                long tenant = newTenant(tenantName);
                 jdbc.update("update acct.tenant set trading_control = 'DAILY_SWITCH' where id = ?", tenant);
                 long member = accounts.ensureUser(username, display);
                 jdbc.update("update acct.app_user set relationship = ? where id = ?", relationship, member);
@@ -216,6 +209,7 @@ class MembersController {
                         delivery.keycloakUserId(), delivery.delivery(), user.id());
                 Map<String, Object> m = new LinkedHashMap<>();
                 m.put("tenantId", tenant);
+                m.put("tenant", tenantName);
                 m.put("username", username);
                 m.put("role", role);
                 m.put("relationship", relationship);
@@ -224,8 +218,11 @@ class MembersController {
                 return m;
             });
         } catch (RuntimeException e) {
-            // the login exists already: say so, so the admin adds them again as an existing login (second review)
-            throw new ResponseStatusException(HttpStatus.CONFLICT, "the member was not added (" + e.getClass().getSimpleName()
+            // the login exists already: say so, so the admin adds them again as an existing login (second review); a refusal
+            // of our own (the workspace name taken meanwhile, review 1 Dec 2026) keeps its reason
+            String why = e instanceof ResponseStatusException r && r.getReason() != null ? r.getReason()
+                    : e.getClass().getSimpleName();
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "the member was not added (" + why
                     + ")" + (delivery.keycloakUserId() != null ? "; their Keycloak login " + username + " was created: add "
                     + "them again with login EXISTING" : ""));
         }
@@ -235,6 +232,87 @@ class MembersController {
             out.put("oneTimePassword", delivery.oneTimePassword());     // shown once; never stored or audited
         }
         return out;
+    }
+
+    /**
+     * A new workspace for someone already added (user, 1 Dec 2026: "As a owner/admin i should be able to create new
+     * workspace"): {@code name} (2-40 letters, digits, space, . _ -; unique), {@code owner} the username of a member of a
+     * workspace the caller supports, {@code role} theirs in it (OWNER default, TRADER, VIEWER). Like a member's first
+     * workspace: switches daily (DAILY_SWITCH), the caller is SUPPORT there, and it follows the caller's live signal group.
+     * A new person (a new login) is added with {@code POST /api/execution/admin/members} instead.
+     */
+    record NewWorkspace(String name, String owner, String role) {
+    }
+
+    @PostMapping("/api/execution/admin/workspaces")
+    Map<String, Object> addWorkspace(@RequestHeader(value = Access.HEADER, required = false) String subject,
+                                     @RequestBody NewWorkspace body) {
+        Access.User user = access.user(subject);
+        Access.require(user.admin(), "needs the platform admin");
+        String name = body.name() == null ? "" : body.name().trim();
+        require(NAME.matcher(name).matches(), "workspace name: 2-40 letters, digits, space, . _ -");
+        Integer taken = jdbc.queryForObject("select count(*) from acct.tenant where lower(name) = lower(?)", Integer.class, name);
+        require(taken != null && taken == 0, "a workspace named " + name + " already exists");
+        String owner = body.owner() == null ? "" : body.owner().trim().toLowerCase(Locale.ROOT);
+        String role = body.role() == null || body.role().isBlank() ? "OWNER" : body.role().trim().toUpperCase(Locale.ROOT);
+        require(MEMBER_ROLES.contains(role), "role: OWNER, TRADER or VIEWER");
+        List<Long> ids = jdbc.queryForList("select id from acct.app_user where external_subject = ? and status = 'ACTIVE'",
+                Long.class, owner);
+        require(!ids.isEmpty(), "no active member " + owner + " (add a new person with Add member)");
+        long member = ids.getFirst();
+        // only someone of the caller's own family workspaces, and never a platform admin (their login is a console job)
+        Long[] supported = supported(user).toArray(new Long[0]);
+        Integer known = jdbc.queryForObject("select count(*) from acct.tenant_membership where app_user_id = ? and tenant_id = "
+                + "any(?) and role in ('OWNER', 'TRADER', 'VIEWER', 'AUDITOR')", Integer.class, member, supported);
+        require(known != null && known > 0, owner + " is not a member of a workspace you support");
+        Integer admin = jdbc.queryForObject("select count(*) from acct.tenant_membership where app_user_id = ? and role = "
+                + "'ADMIN'", Integer.class, member);
+        require(admin == null || admin == 0, owner + " is a platform admin");
+        List<Long> follows = followGroups(user);
+        Map<String, Object> created = tx.execute(t -> {
+            long tenant = newTenant(name);
+            jdbc.update("update acct.tenant set trading_control = 'DAILY_SWITCH' where id = ?", tenant);
+            accounts.ensureMembership(tenant, member, role);
+            accounts.ensureMembership(tenant, user.id(), "SUPPORT");
+            for (long group : follows) {
+                accounts.shareCopyGroup(group, tenant, user.id());
+            }
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("tenantId", tenant);
+            m.put("name", name);
+            m.put("owner", owner);
+            m.put("role", role);
+            m.put("follows", follows);
+            return m;
+        });
+        audit.audit((Long) created.get("tenantId"), null, user.subject(), "WORKSPACE_ADDED", created);
+        return created;
+    }
+
+    /**
+     * A new workspace row, never an existing one (review 1 Dec 2026: {@code ensureTenant} returns the row a name already has,
+     * so a name taken between the check and the insert, a double click or two admins at once, put the new person into
+     * that other workspace). Names are unique ignoring case; refused with 409 inside the caller's transaction.
+     */
+    private long newTenant(String name) {
+        jdbc.queryForList("select pg_advisory_xact_lock(hashtext('acct.tenant:' || lower(?)))", name);
+        Integer same = jdbc.queryForObject("select count(*) from acct.tenant where lower(name) = lower(?)", Integer.class, name);
+        if (same != null && same > 0) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "a workspace named " + name + " already exists");
+        }
+        return jdbc.queryForObject("insert into acct.tenant (name) values (?) returning id", Long.class, name);
+    }
+
+    /** The admin's live signal group (LIVE-SET), not drills (TEE-TEST, CHAOS); every enabled group only when there is none. */
+    private List<Long> followGroups(Access.User user) {
+        Long[] home = home(user).toArray(new Long[0]);
+        List<Long> groups = jdbc.queryForList("select id from acct.copy_group where enabled and tenant_id = any(?) "
+                + "and name = 'LIVE-SET' order by id", Long.class, (Object) home);
+        if (groups.isEmpty()) {
+            groups = jdbc.queryForList("select id from acct.copy_group where enabled and tenant_id = any(?) order by id",
+                    Long.class, (Object) home);
+        }
+        return groups;
     }
 
     record Status(String status) {

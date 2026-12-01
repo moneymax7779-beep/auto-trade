@@ -219,8 +219,10 @@ class WorkspaceController {
     String canaryRefusal(BrokerAccount a) {
         List<Map<String, Object>> last = jdbc.queryForList("select coalesce(detail ->> 'result', '?') result, "
                 + "coalesce(detail ->> 'message', '') message, to_char(at at time zone 'Asia/Kolkata', 'DD Mon HH24:MI') at "
-                + "from exec.audit_log where broker_account_id = ? and action = 'CANARY_RESULT' order by at desc, id desc "
-                + "limit 1", a.id());
+                // fix 1 Dec 2026: ordered by the row's timestamp (l.at), not the formatted "DD Mon HH24:MI" text the select
+                // list also calls "at": as text, "29 Nov" sorted above "01 Dec", so an older PASS beat a newer FAIL
+                + "from exec.audit_log l where l.broker_account_id = ? and l.action = 'CANARY_RESULT' order by l.at desc, "
+                + "l.id desc limit 1", a.id());
         if (last.isEmpty()) {
             return a.displayName() + " has had no canary yet: the platform admin runs one (a real order far below the "
                     + "market, cancelled) before it can go LIVE";

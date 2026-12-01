@@ -32,6 +32,10 @@ export function MembersPanel({ onDone }: { onDone: (text: string, ok: boolean) =
   const [relationship, setRelationship] = useState("");
   const [email, setEmail] = useState("");
   const [existing, setExisting] = useState(false);
+  const [workspace, setWorkspace] = useState("");               // 1 Dec 2026: name it (empty: family-<username>)
+  const [wsName, setWsName] = useState("");                     // 1 Dec 2026: a new workspace for someone already added
+  const [wsOwner, setWsOwner] = useState("");
+  const [wsRole, setWsRole] = useState("OWNER");
   const [secret, setSecret] = useState<{ who: string; password: string } | null>(null);
   const done = (text: string) => {
     onDone(text, true);
@@ -39,14 +43,24 @@ export function MembersPanel({ onDone }: { onDone: (text: string, ok: boolean) =
   };
   const fail = (e: unknown) => onDone(e instanceof Error ? e.message : String(e), false);
   const add = useMutation({
-    mutationFn: () => postJson<{ username: string; tenantId: number; delivery: string; oneTimePassword?: string }>(
+    mutationFn: () => postJson<{ username: string; tenantId: number; tenant?: string; delivery: string; oneTimePassword?: string }>(
       "/api/execution/admin/members", { username: username.trim().toLowerCase(), displayName: display.trim() || null, role,
-        relationship, email: email.trim() || null, login: keycloak && !existing ? "CREATE" : "EXISTING" }),
+        relationship, email: email.trim() || null, login: keycloak && !existing ? "CREATE" : "EXISTING",
+        tenantName: workspace.trim() || null }),
     onSuccess: (r) => {
       if (r.oneTimePassword) setSecret({ who: r.username, password: r.oneTimePassword });
-      done(`${r.username} added (workspace ${r.tenantId}): ${r.delivery === "EMAIL" ? "Keycloak emailed them their link"
+      done(`${r.username} added (workspace ${r.tenant ?? r.tenantId}): ${r.delivery === "EMAIL" ? "Keycloak emailed them their link"
         : r.delivery === "TEMP_PASSWORD" ? "give them the one-time password below" : "their existing Keycloak login is linked"}`);
-      setUsername(""); setDisplay(""); setEmail(""); setRelationship("");
+      setUsername(""); setDisplay(""); setEmail(""); setRelationship(""); setWorkspace("");
+    },
+    onError: fail,
+  });
+  const addWorkspace = useMutation({
+    mutationFn: () => postJson<{ tenantId: number; name: string; owner: string; role: string }>("/api/execution/admin/workspaces",
+      { name: wsName.trim(), owner: wsOwner, role: wsRole }),
+    onSuccess: (r) => {
+      done(`workspace ${r.name} (${r.tenantId}) created: ${r.owner} is its ${r.role}; it follows your live signals, daily PAPER/LIVE switch`);
+      setWsName(""); setWsOwner(""); setWsRole("OWNER");
     },
     onError: fail,
   });
@@ -126,6 +140,8 @@ export function MembersPanel({ onDone }: { onDone: (text: string, ok: boolean) =
             <option value="">relationship…</option>
             {RELATIONSHIPS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
           </select>
+          <input className={input} placeholder={`workspace name (default family-${username.trim().toLowerCase() || "username"})`}
+            value={workspace} onChange={(e) => setWorkspace(e.target.value)} />
           <select className={input} value={role} onChange={(e) => setRole(e.target.value)}>
             <option value="OWNER">OWNER (runs it)</option>
             <option value="TRADER">TRADER</option>
@@ -138,6 +154,28 @@ export function MembersPanel({ onDone }: { onDone: (text: string, ok: boolean) =
           <button className="rounded bg-accent px-3 py-1 text-sm font-semibold text-white disabled:opacity-40"
             disabled={username.trim().length < 3 || relationship === "" || add.isPending} onClick={() => add.mutate()}>
             {add.isPending ? "Adding…" : "Add member"}</button>
+        </div>
+      </div>
+      <div className="mt-3 border-t border-line pt-3">
+        <p className="mb-2 text-xs text-muted">
+          New workspace for someone already added (for example a second set of brokers kept apart). It switches daily and
+          follows your live signals like their first one; you are SUPPORT there. A new person: use Add member above.
+        </p>
+        <div className="flex flex-wrap items-center gap-2">
+          <input className={input} placeholder="workspace name" value={wsName} onChange={(e) => setWsName(e.target.value)} />
+          <select className={input} value={wsOwner} onChange={(e) => setWsOwner(e.target.value)}>
+            <option value="">member…</option>
+            {[...new Set(rows.filter((m) => m.status === "ACTIVE").map((m) => m.username))].sort()
+              .map((u) => <option key={u} value={u}>{u}</option>)}
+          </select>
+          <select className={input} value={wsRole} onChange={(e) => setWsRole(e.target.value)}>
+            <option value="OWNER">OWNER (runs it)</option>
+            <option value="TRADER">TRADER</option>
+            <option value="VIEWER">VIEWER</option>
+          </select>
+          <button className="rounded bg-accent px-3 py-1 text-sm font-semibold text-white disabled:opacity-40"
+            disabled={wsName.trim().length < 2 || wsOwner === "" || addWorkspace.isPending} onClick={() => addWorkspace.mutate()}>
+            {addWorkspace.isPending ? "Creating…" : "New workspace"}</button>
         </div>
       </div>
     </Panel>

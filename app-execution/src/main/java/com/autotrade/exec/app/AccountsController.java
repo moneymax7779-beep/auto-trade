@@ -100,8 +100,9 @@ class AccountsController {
             return null;
         }
         return jdbc.query("select coalesce(detail ->> 'result', '?') result, to_char(at at time zone 'Asia/Kolkata', "
-                + "'DD Mon HH24:MI') at, coalesce(detail ->> 'message', '') message from exec.audit_log where "
-                + "broker_account_id = ? and action = 'CANARY_RESULT' order by at desc, id desc limit 1",
+                + "'DD Mon HH24:MI') at, coalesce(detail ->> 'message', '') message from exec.audit_log l where "
+                // fix 1 Dec 2026: the row's timestamp, not the select list's "DD Mon" text (as text "29 Nov" > "01 Dec")
+                + "l.broker_account_id = ? and l.action = 'CANARY_RESULT' order by l.at desc, l.id desc limit 1",
                 (rs, i) -> new Canary(rs.getString(1), rs.getString(2), rs.getString(3)), a.id()).stream().findFirst()
                 .orElse(null);
     }

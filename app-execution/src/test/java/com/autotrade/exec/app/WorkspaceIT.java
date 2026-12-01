@@ -481,6 +481,41 @@ class WorkspaceIT {
     }
 
     /** A canary's result row as CanaryJournal writes it (23 Nov 2026: LIVE needs the latest one passed). */
+    /** User, 1 Dec 2026: the admin names a member's workspace, and creates another workspace for someone already added. */
+    @Test
+    void theAdminNamesAWorkspaceAndCreatesAnotherForAnExistingMember() {
+        long kiran = (Long) members.add("satya", new MembersController.NewMember("kiran", null, "OWNER", "Kiran Trading",
+                "SIBLING", null, null)).get("tenantId");
+        assertThat(jdbc.queryForObject("select name from acct.tenant where id = ?", String.class, kiran)).isEqualTo("Kiran Trading");
+        // names are unique ignoring case, for a member's first workspace too (review 1 Dec 2026)
+        assertThat(reason(() -> members.add("satya", new MembersController.NewMember("kiran2", null, "OWNER", "KIRAN TRADING",
+                "SIBLING", null, "EXISTING")))).contains("already exists");
+
+        Map<String, Object> second = members.addWorkspace("satya", new MembersController.NewWorkspace("kiran-two", "kiran", null));
+        long two = (Long) second.get("tenantId");
+        assertThat(second).containsEntry("name", "kiran-two").containsEntry("owner", "kiran").containsEntry("role", "OWNER");
+        assertThat(jdbc.queryForObject("select trading_control from acct.tenant where id = ?", String.class, two))
+                .isEqualTo("DAILY_SWITCH");
+        assertThat(jdbc.queryForList("select u.external_subject || ':' || m.role from acct.tenant_membership m join "
+                + "acct.app_user u on u.id = m.app_user_id where m.tenant_id = ? order by 1", String.class, two))
+                .containsExactly("kiran:OWNER", "satya:SUPPORT");
+        assertThat(new AccountStore(dataSource).followableCopyGroups(two)).as("follows the live signal group").contains(group);
+        assertThat(new Access(dataSource).user("kiran").tenants()).contains(kiran, two);
+        assertThat(jdbc.queryForObject("select count(*) from exec.audit_log where tenant_id = ? and action = 'WORKSPACE_ADDED'",
+                Long.class, two)).isOne();
+
+        assertThat(reason(() -> members.addWorkspace("satya", new MembersController.NewWorkspace("KIRAN-TWO", "kiran", null))))
+                .contains("already exists");
+        assertThat(reason(() -> members.addWorkspace("satya", new MembersController.NewWorkspace("x three", "nobody", null))))
+                .contains("no active member");
+        assertThat(reason(() -> members.addWorkspace("satya", new MembersController.NewWorkspace("x four", "satya", null))))
+                .as("the admin is no member of a workspace they support").contains("not a member");
+        assertThat(code(() -> members.addWorkspace("kiran", new MembersController.NewWorkspace("mine", "kiran", null))))
+                .as("only the platform admin").isEqualTo(403);
+        assertThat(reason(() -> members.addWorkspace("satya", new MembersController.NewWorkspace("x", "kiran", null))))
+                .contains("workspace name");
+    }
+
     private void canary(long tenant, long account, String result, String message, String at) {
         jdbc.update("insert into exec.audit_log (tenant_id, broker_account_id, actor, action, detail, at) values (?, ?, "
                 + "'satya', 'CANARY_RESULT', jsonb_build_object('result', ?::text, 'message', ?::text), " + at + ")",
