@@ -141,6 +141,11 @@ public final class ManualOrders {
      * skipped. {@code held}: token -> the strategy holding it.
      */
     Pick pick(String underlying, String side, LocalDate day, int lots, Map<Long, String> held) {
+        return pick(underlying, side, day, lots, held, 1);
+    }
+
+    /** As above over {@code width} strikes either side of ATM. */
+    Pick pick(String underlying, String side, LocalDate day, int lots, Map<Long, String> held, int width) {
         String u = checkUnderlying(underlying);
         String s = checkSide(side);
         Instant now = clock.instant();
@@ -166,7 +171,7 @@ public final class ManualOrders {
                 + "and session_date = ? and option_type = ? and expiry = ? and recv_ts > ? order by strike", Double.class, u,
                 Date.valueOf(day), s, Date.valueOf(expiry), listedFrom);
         List<Candidate> candidates = new ArrayList<>();
-        for (double strike : aroundSpot(strikes, price)) {
+        for (double strike : aroundSpot(strikes, price, width)) {
             candidates.add(candidate(u, s, day, expiry, strike, quoteFrom, listedFrom, lots, held));
         }
         Candidate best = best(candidates, price);
@@ -178,8 +183,192 @@ public final class ManualOrders {
         return new Pick(u, s, price, spotAt, best, List.copyOf(candidates));
     }
 
+    // ------------------------------------------------------------------------------------- the automatic choice (2 Dec 2026)
+
+    /**
+     * User, 1 Dec 2026: "I just click on buy ce / pe - you just have to decide and trade based on the best". The delta a
+     * BUY aims at: between ATM (0.5) and one strike in the money (~0.6): most of the index's move per rupee of premium,
+     * less time decay as a share of it than out of the money. A choice, not a forecast (no strike predicts direction).
+     */
+    public static final double TARGET_DELTA = 0.55;
+    /** The share of the account's capital a manual buy may lose at its broker stop (the pool's own cap when it applies). */
+    public static final double RISK_PCT = 2;
+    /** Strikes either side of ATM the automatic choice looks at (ATM +- 2). */
+    static final int AUTO_WIDTH = 2;
+    /** The rate in the delta (features.v15 greeks.risk_free_rate) and the expiry's close (the index options' 15:30). */
+    static final double RATE = 0.065;
+    static final LocalTime EXPIRY_CLOSE = LocalTime.of(15, 30);
+
+    /** A candidate's implied volatility and Greeks (NaN when its price has no implied volatility). */
+    public record Greeks(double iv, double delta, double gamma, double thetaPerDay) {
+        public static final Greeks NONE = new Greeks(Double.NaN, Double.NaN, Double.NaN, Double.NaN);
+    }
+
+    /**
+     * What a BUY on the account would do now: the contract (the buyable strike whose delta is nearest {@link #TARGET_DELTA},
+     * the tighter spread on a tie), its lots and the reasoning. {@code riskPerLot}: what one lot loses at the broker stop;
+     * {@code riskBudget}: what the buy may lose ({@code riskPct} % of {@code capital}).
+     */
+    public record AutoPick(Pick pick, Map<Long, Greeks> greeks, int lots, double riskPerLot, double riskBudget,
+                           double riskPct, double capital, String sizing) {
+
+        public Greeks chosenGreeks() {
+            return greeks.getOrDefault(pick.chosen().token(), Greeks.NONE);
+        }
+    }
+
+    /** The automatic choice for the account now; IllegalArgumentException when nothing can be bought. */
+    public AutoPick autoPick(BrokerAccount account, String underlying, String side, LocalDate day) {
+        return autoPick(account, underlying, side, day, null);
+    }
+
+    /**
+     * How much worse (in delta from the target) the contract the trader confirmed may be than the best now and still be
+     * bought (review 2 Dec 2026): two strikes near the same delta swap places as the index ticks, and without this a
+     * confirm in that moment was refused again and again.
+     */
+    static final double KEEP_CONFIRMED_GAP = 0.05;
+
+    /** As above; {@code confirmed} (nullable): kept when still buyable and within {@link #KEEP_CONFIRMED_GAP} of the best. */
+    AutoPick autoPick(BrokerAccount account, String underlying, String side, LocalDate day, String confirmed) {
+        String u = checkUnderlying(underlying);
+        String s = checkSide(side);
+        Map<Long, String> held = held(account.id());
+        Pick wide = pick(u, s, day, 1, held, AUTO_WIDTH);           // every buyable strike of ATM +- 2, one lot
+        Instant now = clock.instant();
+        double years = Math.max(60, java.time.Duration.between(now, wide.chosen().expiry().atTime(EXPIRY_CLOSE)
+                .atZone(IST).toInstant()).getSeconds()) / (365.0 * 24 * 3600);
+        boolean call = s.equals("CE");
+        Map<Long, Greeks> greeks = new LinkedHashMap<>();
+        for (Candidate c : wide.candidates()) {
+            double mid = (c.bid() + c.ask()) / 2;
+            double iv = c.bid() > 0 && c.ask() > 0
+                    ? com.autotrade.features.greeks.BlackScholes.impliedVol(call, mid, wide.spot(), c.strike(), years, RATE)
+                    : Double.NaN;
+            if (Double.isFinite(iv)) {
+                var g = com.autotrade.features.greeks.BlackScholes.greeks(call, wide.spot(), c.strike(), years, RATE, iv);
+                greeks.put(c.token(), new Greeks(iv, g.delta(), g.gamma(), g.theta()));
+            } else {
+                greeks.put(c.token(), Greeks.NONE);
+            }
+        }
+        Candidate best = byDelta(wide.candidates(), greeks, wide.spot());
+        if (best == null) {
+            best = wide.chosen();                                    // no delta anywhere: the tightest spread, as before
+        }
+        Candidate kept = keepConfirmed(wide.candidates(), greeks, best, confirmed);
+        if (kept != null) {
+            best = kept;
+        }
+        // the size: what keeps the loss at the 25 % broker stop within the risk budget; 1 to MAX_LOTS lots, within the
+        // capital (90 %, the broker funds' buffer) and what is offered on the ask
+        // the equity the account's turn sizes from (capital movements; realised net when compounding), not the bare capital
+        double capital = com.autotrade.account.CapitalPolicy.equity(account,
+                new com.autotrade.account.AccountStore(dataSource).capitalMovements(account.id(), day),
+                realisedNet(account.id(), account.equityFrom(), day));
+        double riskPct = RISK_PCT;
+        String sizing = RISK_PCT + " % of the capital at the stop";
+        try {
+            FollowerRisk risk = FollowerRisk.load(java.nio.file.Path.of(account.riskFile()));
+            if (risk.pool() != null && risk.pool().applies(capital)) {
+                riskPct = risk.pool().maxRiskPct();
+                sizing = "the small-account pool: " + riskPct + " % of the capital at the stop";
+            }
+        } catch (RuntimeException e) {
+            // an unreadable risk file: the manual 2 %, and the account's turn refuses what its file does not allow
+        }
+        double lotCost = best.ask() * best.lotSize();
+        double riskPerLot = lotCost * (1 - (1 - STOP_PCT / 100) * 0.95);   // the stop-limit fills up to 5 % below
+        double budget = riskPct / 100 * capital;
+        int lots = lots(lotCost, riskPerLot, budget, capital, best.askQuantity(), best.lotSize());
+        if (lots < 1) {
+            throw new IllegalArgumentException(String.format("one lot of %s costs %.0f, over 90 %% of %s's capital %.0f: "
+                    + "nothing bought", best.symbol(), lotCost, account.displayName(), capital));
+        }
+        if (riskPerLot > budget) {
+            sizing += String.format(" (one lot risks %.0f, over the %.0f budget: one lot, the least)", riskPerLot, budget);
+        }
+        Pick pick = new Pick(wide.underlying(), wide.side(), wide.spot(), wide.spotAt(), best, wide.candidates());
+        return new AutoPick(pick, greeks, lots, riskPerLot, budget, riskPct, capital, sizing);
+    }
+
+    /** The confirmed candidate when it is still buyable and its delta within {@link #KEEP_CONFIRMED_GAP} of the best. */
+    static Candidate keepConfirmed(List<Candidate> candidates, Map<Long, Greeks> greeks, Candidate best, String confirmed) {
+        if (confirmed == null || confirmed.equals(best.symbol())) {
+            return null;
+        }
+        double bestDelta = greeks.getOrDefault(best.token(), Greeks.NONE).delta();
+        for (Candidate c : candidates) {
+            double d = greeks.getOrDefault(c.token(), Greeks.NONE).delta();
+            if (c.symbol().equals(confirmed) && c.refusal() == null && Double.isFinite(d) && Double.isFinite(bestDelta)
+                    && deltaGap(d) <= deltaGap(bestDelta) + KEEP_CONFIRMED_GAP + 1e-9) {
+                return c;
+            }
+        }
+        return null;
+    }
+
+    /** Realised net of the account's closed positions from {@code from} to before {@code until} (as its turn counts it). */
+    private double realisedNet(long accountId, LocalDate from, LocalDate until) {
+        if (from == null) {
+            return 0;
+        }
+        Double net = jdbc.queryForObject("select coalesce(sum(realised_gross - charges), 0) from exec.position "
+                + "where broker_account_id = ? and status = 'CLOSED' and (closed_at at time zone 'Asia/Kolkata')::date >= ? "
+                + "and (closed_at at time zone 'Asia/Kolkata')::date < ?", Double.class, accountId, Date.valueOf(from),
+                Date.valueOf(until));
+        return net == null ? 0 : net;
+    }
+
+    /**
+     * The lots of an automatic buy: as many as keep the loss at the stop within {@code budget}, at least 1, at most
+     * {@link #MAX_LOTS}, within 90 % of {@code capital} and the ask's quantity. 0: one lot costs over 90 % of the capital.
+     */
+    static int lots(double lotCost, double riskPerLot, double budget, double capital, long askQuantity, int lotSize) {
+        int byCash = (int) Math.floor(0.9 * capital / lotCost);
+        if (byCash < 1) {
+            return 0;
+        }
+        int byRisk = (int) Math.floor(budget / riskPerLot);
+        int byBook = (int) Math.min(MAX_LOTS, askQuantity / Math.max(1, lotSize));
+        return Math.max(1, Math.min(MAX_LOTS, Math.min(byRisk, Math.min(byCash, byBook))));
+    }
+
+    /** How far a delta is from {@link #TARGET_DELTA}, to 0.01: deltas closer than that are a tie (the spread decides). */
+    static double deltaGap(double delta) {
+        return Math.round(Math.abs(Math.abs(delta) - TARGET_DELTA) * 100) / 100.0;
+    }
+
+    /** The buyable candidate whose |delta| is nearest {@link #TARGET_DELTA} (to 0.01; the tighter spread on a tie); null: none. */
+    static Candidate byDelta(List<Candidate> candidates, Map<Long, Greeks> greeks, double spot) {
+        return candidates.stream().filter(c -> c.refusal() == null)
+                .filter(c -> Double.isFinite(greeks.getOrDefault(c.token(), Greeks.NONE).delta()))
+                .min(Comparator.<Candidate>comparingDouble(c -> deltaGap(greeks.get(c.token()).delta()))
+                        .thenComparingDouble(Candidate::spreadPct).thenComparingDouble(c -> Math.abs(c.strike() - spot)))
+                .orElse(null);
+    }
+
+    /**
+     * The trader's one-click BUY (2 Dec 2026): the automatic choice re-made now; refused when its contract is no longer the
+     * one confirmed; the lots confirmed, never more than the choice now allows.
+     */
+    public Placed buyAuto(BrokerAccount account, long copyGroupId, String underlying, String side, String expectedSymbol,
+                          int confirmedLots, String actor, LocalDate day) {
+        AutoPick auto = autoPick(account, underlying, side, day, expectedSymbol);
+        int lots = Math.max(1, Math.min(confirmedLots, auto.lots()));
+        String s = side == null ? "" : side.trim().toUpperCase(java.util.Locale.ROOT);
+        return buy(account, copyGroupId, underlying, side, expectedSymbol, actor, day, lots, STOP_PCT,
+                "manual BUY " + s + " (auto: delta " + round(Math.abs(auto.chosenGreeks().delta())) + ", " + lots
+                        + " lot(s)) by " + actor, "MANUAL:" + account.id() + ":" + UUID.randomUUID(), auto.pick());
+    }
+
     /** The strike nearest {@code spot} (the lower one on a tie) and one either side of it, ascending. */
     static List<Double> aroundSpot(List<Double> strikes, double spot) {
+        return aroundSpot(strikes, spot, 1);
+    }
+
+    /** The strike nearest {@code spot} and {@code width} either side of it, ascending. */
+    static List<Double> aroundSpot(List<Double> strikes, double spot, int width) {
         List<Double> sorted = strikes.stream().sorted().toList();
         if (sorted.isEmpty()) {
             return List.of();
@@ -190,7 +379,7 @@ public final class ManualOrders {
                 atm = i;
             }
         }
-        return sorted.subList(Math.max(0, atm - 1), Math.min(sorted.size(), atm + 2));
+        return sorted.subList(Math.max(0, atm - width), Math.min(sorted.size(), atm + width + 1));
     }
 
     /** The buyable candidate with the tightest spread (the nearer to spot on a tie); null when none is buyable. */
@@ -277,6 +466,14 @@ public final class ManualOrders {
      */
     public Placed buy(BrokerAccount account, long copyGroupId, String underlying, String side, String expectedSymbol,
                       String actor, LocalDate day, int lots, double stopPct, String reason, String idempotencyKey) {
+        return buy(account, copyGroupId, underlying, side, expectedSymbol, actor, day, lots, stopPct, reason, idempotencyKey,
+                null);
+    }
+
+    /** As above; {@code chosen} (non-null): the automatic choice's pick ({@link #buyAuto}), not the spread's. */
+    private Placed buy(BrokerAccount account, long copyGroupId, String underlying, String side, String expectedSymbol,
+                       String actor, LocalDate day, int lots, double stopPct, String reason, String idempotencyKey,
+                       Pick chosen) {
         if (lots < 1 || lots > MAX_LOTS) {
             throw new IllegalArgumentException("lots: 1 to " + MAX_LOTS);
         }
@@ -311,13 +508,13 @@ public final class ManualOrders {
             throw new IllegalArgumentException("confirm the contract to buy (symbol) first");
         }
         refuseIfBusy(account, u, day);
-        Pick pick = pick(u, s, day, lots, held(account.id()));
+        Pick pick = chosen != null ? chosen : pick(u, s, day, lots, held(account.id()));
         Candidate c = pick.chosen();
         if (!expectedSymbol.equals(c.symbol())) {
-            throw new IllegalArgumentException("the best ATM is now " + c.symbol() + " (you confirmed " + expectedSymbol
+            throw new IllegalArgumentException("the best contract is now " + c.symbol() + " (you confirmed " + expectedSymbol
                     + "): confirm again");
         }
-        String key = pick.instrumentKey();
+        String key = InstrumentKeys.normalize(null, c.token());
         String killed = kills.engaged(account, STRATEGY, key);
         if (killed != null) {
             kills.audit(account, actor, "MANUAL_BUY_REFUSED", Map.of("symbol", c.symbol(), "kill_switch", killed));
@@ -331,6 +528,9 @@ public final class ManualOrders {
         context.put("strategy_lots", (double) lots);
         context.put("intended_lots", (double) lots);
         context.put("stop_pct", stopPct);
+        if (chosen != null) {
+            context.put("lots_up_to", 1.0);           // the one-click buy: fewer lots when the stop-risk room is less
+        }
         long[] ids = transactions.execute(tx -> {
             // review 9 Nov 2026: two clicks (two tabs) both passed the checks above and wrote two buys; one account's buys
             // are written one at a time and checked again under the lock

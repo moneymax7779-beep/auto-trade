@@ -799,6 +799,13 @@ public final class ExecutionLoop implements AutoCloseable {
         return manual().pick(account, underlying, side, day);
     }
 
+    /** The one-click BUY's automatic choice now (2 Dec 2026): contract by delta, lots by risk ({@link ManualOrders#autoPick}). */
+    public ManualOrders.AutoPick manualAutoQuote(long accountId, String underlying, String side, LocalDate day) {
+        BrokerAccount account = accounts.byId(accountId).orElseThrow(() -> new IllegalArgumentException("no account "
+                + accountId));
+        return manual().autoPick(account, underlying, side, day);
+    }
+
     /**
      * The trader's BUY CE / BUY PE on one follower account ({@link ManualOrders}): written as a decision of strategy
      * {@link ManualOrders#STRATEGY} in a copy group this worker serves and the account follows, with one intent for the
@@ -817,6 +824,21 @@ public final class ExecutionLoop implements AutoCloseable {
             }
         }
         return manual().buy(account, manualGroup(account), underlying, side, expectedSymbol, actor, day);
+    }
+
+    /** The one-click BUY (2 Dec 2026): the automatic choice re-made now, {@code lots} as confirmed (never more). */
+    public ManualOrders.Placed manualAutoBuy(long accountId, String underlying, String side, String expectedSymbol, int lots,
+                                             String actor, LocalDate day) {
+        BrokerAccount account = accounts.byId(accountId).orElseThrow(() -> new IllegalArgumentException("no account "
+                + accountId));
+        if (account.tradeMode() == TradeMode.LIVE) {
+            FollowerRisk risk = FollowerRisk.load(Path.of(account.riskFile()));
+            if (risk.live() == null || !risk.live().strategies().contains(ManualOrders.STRATEGY)) {
+                throw new IllegalArgumentException(account.displayName() + "'s risk file " + account.riskFile()
+                        + " does not allow manual LIVE orders: nothing sent");
+            }
+        }
+        return manual().buyAuto(account, manualGroup(account), underlying, side, expectedSymbol, lots, actor, day);
     }
 
     /** {@link #manualGroup(BrokerAccount)} by account id (a chart order is armed in it). */

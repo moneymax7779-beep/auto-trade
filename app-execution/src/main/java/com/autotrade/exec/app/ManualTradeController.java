@@ -35,9 +35,12 @@ import com.autotrade.execution.ManualOrders;
  *       their risk file lets {@code manual} trade LIVE;</li>
  *   <li>{@code GET /api/execution/accounts/{id}/manual/quote?underlying=NIFTY&side=CE}: the contract a buy on the
  *       account would take now (the confirmation shows it; needs a role that may buy there);</li>
- *   <li>{@code POST /api/execution/accounts/{id}/manual/buy} with {@code {"underlying", "side", "symbol", "confirm"}}:
- *       {@code confirm} "BUY" ("BUY LIVE" on a LIVE account), {@code symbol} the contract the trader confirmed (refused
- *       when the best ATM moved since);</li>
+ *   <li>{@code GET /api/execution/accounts/{id}/manual/auto-quote?underlying=NIFTY&side=CE}: the one-click choice
+ *       (2 Dec 2026): the strike nearest delta 0.55 of ATM +- 2, the lots by risk, its Greeks and reasoning;</li>
+ *   <li>{@code POST /api/execution/accounts/{id}/manual/buy} with {@code {"underlying", "side", "symbol", "confirm",
+ *       "lots"}}: {@code confirm} "BUY" ("BUY LIVE" on a LIVE account), {@code symbol} the contract the trader confirmed
+ *       from the auto-quote (refused when the choice moved since), {@code lots} the confirmed lots (never more than the
+ *       choice allows now; null = 1);</li>
  *   <li>{@code POST /api/execution/accounts/{id}/manual/exit} with {@code {"underlying", "confirm": "EXIT"}}: cancels a
  *       manual buy not yet sent and sells the index's manual position (no underlying: every index);</li>
  *   <li>{@code GET /api/execution/accounts/{id}/manual}: today's manual buys with their order states and positions.</li>
@@ -89,7 +92,30 @@ class ManualTradeController {
         }
     }
 
-    record Buy(String underlying, String side, String symbol, String confirm) {
+    /**
+     * The one-click BUY's automatic choice (2 Dec 2026): the strike by delta, the lots by risk, with the reasoning the
+     * confirmation shows. Its own path (review 2 Dec 2026): the chart-order ticket reads {@code /manual/quote} for the
+     * spot and lot size and must not be refused for this choice's sizing.
+     */
+    @GetMapping("/api/execution/accounts/{id}/manual/auto-quote")
+    Map<String, Object> autoQuote(@RequestHeader(value = Access.HEADER, required = false) String subject,
+                                  @PathVariable long id, @RequestParam String underlying, @RequestParam String side) {
+        Access.User user = access.user(subject);
+        BrokerAccount a = account(user, id, false);
+        try {
+            return auto(service.manualAutoQuote(a.id(), underlying, side));
+        } catch (IllegalArgumentException e) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, e.getMessage());
+        }
+    }
+
+    /** {@code lots}: the lots the trader confirmed (the automatic choice's; null = 1). */
+    record Buy(String underlying, String side, String symbol, String confirm, Integer lots) {
+
+        /** Without lots: one lot. */
+        Buy(String underlying, String side, String symbol, String confirm) {
+            this(underlying, side, symbol, confirm, null);
+        }
     }
 
     @PostMapping("/api/execution/accounts/{id}/manual/buy")
@@ -100,7 +126,8 @@ class ManualTradeController {
         String expected = a.tradeMode() == TradeMode.LIVE ? "BUY LIVE" : "BUY";
         Access.require(expected.equals(b.confirm()), "confirm with \"" + expected + "\"");
         try {
-            ManualOrders.Placed placed = service.manualBuy(a.id(), b.underlying(), b.side(), b.symbol(), user.subject());
+            ManualOrders.Placed placed = service.manualAutoBuy(a.id(), b.underlying(), b.side(), b.symbol(),
+                    b.lots() == null ? 1 : b.lots(), user.subject());
             Map<String, Object> out = new LinkedHashMap<>();
             out.put("account", a.displayName());
             out.put("mode", placed.mode());
@@ -182,6 +209,50 @@ class ManualTradeController {
         Access.require(emergency ? user.emergency(a.tenantId()) : user.mayAct(a.tenantId()), user.support(a.tenantId())
                 ? "SUPPORT needs the member's grant for this" : "read-only role for this account");
         return a;
+    }
+
+    /** The automatic choice for the confirmation card: the contract, its Greeks, the lots and why. */
+    private static Map<String, Object> auto(ManualOrders.AutoPick a) {
+        Map<String, Object> out = pick(a.pick());
+        ManualOrders.Greeks g = a.chosenGreeks();
+        out.put("lots", a.lots());
+        out.put("quantity", (long) a.lots() * a.pick().chosen().lotSize());
+        out.put("cost", Math.round(a.lots() * a.pick().chosen().ask() * a.pick().chosen().lotSize()));
+        out.put("riskPerLot", Math.round(a.riskPerLot()));
+        out.put("risk", Math.round(a.lots() * a.riskPerLot()));
+        out.put("riskBudget", Math.round(a.riskBudget()));
+        out.put("riskPct", a.riskPct());
+        out.put("capital", Math.round(a.capital()));
+        out.put("sizing", a.sizing());
+        out.put("stopPct", ManualOrders.STOP_PCT);
+        out.put("targetDelta", ManualOrders.TARGET_DELTA);
+        out.put("delta", finite(g.delta()));
+        out.put("gamma", finite(g.gamma()));
+        out.put("iv", finite(g.iv()));
+        out.put("thetaPerLotPerDay", Double.isFinite(g.thetaPerDay())
+                ? Math.round(g.thetaPerDay() * a.pick().chosen().lotSize()) : null);
+        out.put("zeroDte", a.pick().chosen().expiry().equals(a.pick().spotAt().atZone(java.time.ZoneId.of("Asia/Kolkata"))
+                .toLocalDate()));
+        List<Map<String, Object>> rows = new ArrayList<>();
+        for (ManualOrders.Candidate c : a.pick().candidates()) {
+            ManualOrders.Greeks cg = a.greeks().getOrDefault(c.token(), ManualOrders.Greeks.NONE);
+            Map<String, Object> r = new LinkedHashMap<>();
+            r.put("symbol", c.symbol());
+            r.put("strike", c.strike());
+            r.put("ask", c.ask());
+            r.put("spreadPct", Double.isNaN(c.spreadPct()) ? null : c.spreadPct());
+            r.put("delta", finite(cg.delta()));
+            r.put("iv", finite(cg.iv()));
+            r.put("refusal", c.refusal());
+            r.put("chosen", c.token() == a.pick().chosen().token());
+            rows.add(r);
+        }
+        out.put("strikes", rows);
+        return out;
+    }
+
+    private static Double finite(double v) {
+        return Double.isFinite(v) ? Math.round(v * 10_000) / 10_000.0 : null;
     }
 
     private static Map<String, Object> pick(ManualOrders.Pick p) {

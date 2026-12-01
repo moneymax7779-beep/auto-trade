@@ -73,7 +73,7 @@ public final class FollowerSimulator {
                            double sizeMultiplier, double strategyLots, double intendedLots, double liquidityLots,
                            double rvol, double callAsk, double putAsk, double bookQuantity, double stopPct,
                            int fixedLots, Map<String, Double> setBudgets, boolean lineLive, double indexStop,
-                           double chartLineId) {
+                           double chartLineId, boolean lotsUpTo) {
     }
 
     /** A broker exit is sent this many times at most, this far apart (code review 3 Nov 2026). */
@@ -726,8 +726,19 @@ public final class FollowerSimulator {
         if (strategyCap != null) {
             lots = Math.min(lots, strategyCap);
         }
-        if (stopRiskFit(day, p, price) < lots) {                                       // v14: the stop-risk cap
+        long fit = stopRiskFit(day, p, price);
+        if (fit < lots && p.lotsUpTo() && fit >= 1) {
+            // the one-click buy (2 Dec 2026): its lots are "up to"; the account-wide stop-risk room (open positions'
+            // stops, today's loss) takes fewer rather than none
+            log.info("account {} ({}): manual buy {} cut from {} to {} lot(s) by the stop-risk cap", day.account.id(),
+                    day.account.displayName(), p.symbol(), lots, fit);
+            lots = fit;
+        }
+        if (fit < lots) {                                                              // v14: the stop-risk cap
             return reject(p, "STOP_RISK", stopRiskReason(day, p, price));
+        }
+        if (p.lotsUpTo()) {
+            lots = upToFit(day, p, price, lots);
         }
         long quantity = lots * p.lotSize();
         String refused = check(day, p, false, 1, lots, quantity * price);
@@ -742,6 +753,29 @@ public final class FollowerSimulator {
         protect(day, p, positionId);
         reconcileIfUnknown(day, p, fill);
         return done(p, fill.quantity());
+    }
+
+    /**
+     * The one-click buy's lots (2 Dec 2026, "up to"): at most what the lots per index and the capital checks (premium per
+     * trade, premium open, broker funds) allow, at least 1 (one lot that does not fit is refused by {@link #check} as
+     * any entry). {@link CapitalPolicy#checkEntry} is a pure check, asked with fewer lots until it passes.
+     */
+    private long upToFit(Day day, Pending p, double price, long lots) {
+        long fit = Math.min(lots, Math.max(1, risk.maxLotsPerUnderlying() - lotsHeld(day.account.id(), p.underlying())));
+        double open = openPremium(day.account.id()), funds = funds(day.account, p.mode()), net = day.todayNet();
+        while (fit > 1) {
+            EntryDecision d = day.policy.checkEntry(TradeMode.valueOf(p.mode()), day.equity, fit * p.lotSize() * price, open,
+                    net, funds, day.dailyLossLimit);
+            if (d.approved() || "DAILY_LOSS".equals(d.code())) {
+                break;
+            }
+            fit--;
+        }
+        if (fit < lots) {
+            log.info("account {} ({}): manual buy {} cut from {} to {} lot(s) by the lots per index or the capital checks",
+                    day.account.id(), day.account.displayName(), p.symbol(), lots, fit);
+        }
+        return fit;
     }
 
     /**
@@ -2190,6 +2224,7 @@ public final class FollowerSimulator {
             + "(d.context->>'stop_pct')::float8 as stop_pct, (d.context->>'fixed_lots')::float8::int as fixed_lots, "
             + "d.context::text as context_json, coalesce((d.context->>'line_live')::float8, 0) = 1 as line_live, "
             + "(d.context->>'index_stop')::float8 as index_stop, (d.context->>'chart_line_id')::float8 as chart_line_id, "
+            + "coalesce((d.context->>'lots_up_to')::float8, 0) = 1 as lots_up_to, "
             // replay depth ceiling: what the signal account's own position got filled through the same book
             + "(select tp.quantity from trade.position tp where tp.session_id = d.signal_session_id "
             + "and tp.strategy_id = d.strategy_id and tp.underlying = d.underlying and tp.symbol = d.symbol "
@@ -2247,7 +2282,7 @@ public final class FollowerSimulator {
                 orNaN(rs, "intended_lots"), orNaN(rs, "liquidity_lots"), orNaN(rs, "rvol_tod"), orNaN(rs, "call_ask"),
                 orNaN(rs, "put_ask"), bookQuantity(rs), orNaN(rs, "stop_pct"), rs.getInt("fixed_lots"),
                 setBudgets(rs.getString("context_json")), rs.getBoolean("line_live"), orNaN(rs, "index_stop"),
-                orNaN(rs, "chart_line_id"));
+                orNaN(rs, "chart_line_id"), rs.getBoolean("lots_up_to"));
     }
 
     /** v17: each strategy's premium budget on the signal's session ({@code budget:<strategy>} keys of the context). */

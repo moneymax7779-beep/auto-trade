@@ -15,6 +15,7 @@ import { ErrorNote, Loading, Panel, Pnl } from "../components/ui";
 import { ReplayControls } from "../components/TradeInspector";
 import { ChartOrdersPanel, useChartDesk } from "../components/ChartOrdersPanel";
 import { PhoneFold } from "../components/PhoneFold";
+import { ManualTradePanel } from "../components/ManualTradePanel";
 
 export const INDICES = ["NIFTY", "SENSEX", "BANKNIFTY"] as const;
 /** Indices recorded for context only (charts, volume, PCR); no strategy trades them. */
@@ -25,6 +26,9 @@ const CONTEXT_ONLY = new Set(["BANKNIFTY"]);
  * strategy's stage on it, and its positions. {@code ?date=} shows an earlier live day the same way (read
  * from the database). The chart's time window is shared with the other index.
  */
+/** The indices a manual buy is offered on (the manual order path's own list). */
+const MANUAL_INDICES = new Set(["NIFTY", "SENSEX"]);
+
 export function IndexPage() {
   const underlying = (useParams().underlying ?? "NIFTY").toUpperCase();
   const [params, setParams] = useSearchParams();
@@ -153,6 +157,8 @@ function LiveDay({ underlying, s, nav, inspect, read, member }: { underlying: st
         <MarketCard title={underlying} spot={market.spot} time={market.time} state={market.state}
           volatility={market.volatility} cas={market.cas} />
       )}
+      {/* one-click manual buy on this index (user 1 Dec 2026); renders nothing for someone who may not act on an account */}
+      {MANUAL_INDICES.has(underlying) && s.mode !== "PAPER_REPLAY" && <ManualTradePanel index={underlying} />}
       {/* on a phone the chart comes before the day's context cards (mobile phase 3) */}
       <div className="flex flex-col gap-4">
       <div className="order-2 md:order-1">{s.date && <DayContextCard date={s.date} underlying={underlying} live until={until} />}</div>
@@ -232,6 +238,7 @@ function PlainLiveDay({ underlying, s, nav }: { underlying: string; s: Status; n
   const until = replayClock(s);
   return (
     <>
+      {MANUAL_INDICES.has(underlying) && s.mode !== "PAPER_REPLAY" && <ManualTradePanel index={underlying} />}
       <SurgePanel plain live date={s.date} underlying={underlying} nav={nav} until={until}
         trades={chartTrades([...open, ...closed].filter((p) => p.opened).map((p) => liveAsStored(p, s.date!)), underlying, null, strategyShort, noSpot)} />
       {/* one above the other (11 Nov 2026): side by side each 11-column table scrolled sideways in half the width */}

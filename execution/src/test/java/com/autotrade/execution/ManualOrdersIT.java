@@ -396,9 +396,77 @@ class ManualOrdersIT {
         assertThatThrownBy(() -> manual().buy(s.account(), s.group(), "NIFTY", "CE", null, "kc", DAY))
                 .hasMessageContaining("confirm the contract");
         assertThatThrownBy(() -> manual().buy(s.account(), s.group(), "NIFTY", "CE", "NIFTY 23150 CE", "kc", DAY))
-                .hasMessageContaining("the best ATM is now NIFTY 23100 CE");
+                .hasMessageContaining("the best contract is now NIFTY 23100 CE");
         assertThat(jdbc.queryForObject("select count(*) from exec.trade_intent where broker_account_id = ?", Long.class,
                 s.account().id())).isZero();
+    }
+
+    /** The one-click choice (user 1 Dec 2026): ATM +- 2 priced by Black-Scholes, the delta nearest 0.55, lots by risk. */
+    @Test
+    void theAutomaticChoiceTakesTheDeltaNearestTheTargetAndSizesByRisk() {
+        Setup s = setup(BrokerType.PAPER, TradeMode.PAPER, V3);
+        ManualOrders.AutoPick auto = manual().autoPick(s.account(), "NIFTY", "CE", DAY);
+        assertThat(auto.pick().candidates()).extracting(ManualOrders.Candidate::strike)
+                .containsExactly(23050.0, 23100.0, 23150.0, 23200.0, 23250.0);
+        assertThat(auto.greeks().values()).as("every strike has a price, so an IV and a delta")
+                .allSatisfy(g -> assertThat(g.delta()).isBetween(0.0, 1.0));
+        double chosenGap = ManualOrders.deltaGap(auto.chosenGreeks().delta());
+        assertThat(auto.greeks().values()).allSatisfy(g -> assertThat(ManualOrders.deltaGap(g.delta()))
+                .isGreaterThanOrEqualTo(chosenGap));
+        assertThat(auto.greeks().values()).extracting(ManualOrders.Greeks::delta).as("ITM above OTM").isSortedAccordingTo(
+                java.util.Comparator.reverseOrder());
+        // ₹2 L at 2 % = ₹4,000 at the 25 % stop
+        ManualOrders.Candidate c = auto.pick().chosen();
+        double lotCost = c.ask() * LOT;
+        assertThat(auto.riskBudget()).isEqualTo(4_000);
+        assertThat(auto.lots()).isEqualTo(ManualOrders.lots(lotCost, auto.riskPerLot(), 4_000, 200_000, 6_500, LOT))
+                .isPositive();
+        assertThat(auto.lots() * auto.riskPerLot()).isLessThanOrEqualTo(4_000);
+
+        String symbol = c.symbol();
+        ManualOrders.Placed placed = manual().buyAuto(s.account(), s.group(), "NIFTY", "CE", symbol, 9, "kc", DAY);
+        assertThat(placed.quantity()).as("never more than the choice allows").isEqualTo(auto.lots() * LOT);
+        assertThat(jdbc.queryForObject("select reason from exec.signal_decision where id = ?", String.class,
+                placed.decisionId())).startsWith("manual BUY CE (auto: delta");
+    }
+
+    /**
+     * Review 2 Dec 2026: the one-click buy's lots are "up to": an account whose stop-risk room (v14: its daily loss limit)
+     * holds one lot of the choice's two gets one lot, not a rejection.
+     */
+    @Test
+    void anAutomaticBuyIsCutToTheStopRiskRoomNotRefused() throws Exception {
+        Setup s = setup(BrokerType.PAPER, TradeMode.PAPER, "../config/risk/follower-risk.v14.yaml");
+        ManualOrders.AutoPick auto = manual().autoPick(s.account(), "NIFTY", "CE", DAY);
+        assertThat(auto.lots()).as("₹2 L at 2 %: two lots of the choice").isGreaterThanOrEqualTo(2);
+        jdbc.update("update acct.broker_account set daily_loss_limit = ? where id = ?", 1.5 * auto.riskPerLot(),
+                s.account().id());
+        // this account's turn only (a worker loop serves every account the earlier tests left, their simulators closed)
+        ManualOrders.Placed placed = manual().buyAuto(s.account(), s.group(), "NIFTY", "CE", auto.pick().chosen().symbol(),
+                auto.lots(), "kc-trader", DAY);
+        assertThat(placed.quantity()).isEqualTo((long) auto.lots() * LOT);
+        new FollowerSimulator(dataSource, costs, FollowerRisk.load(Path.of(s.account().riskFile())), 1e9)
+                .withBrokerRules(RULES).withClock(MORNING).run(s.account(), s.group(), DAY);
+        assertThat(intentState(placed.intentId())).isEqualTo("EXECUTED");
+        assertThat(position(s.account()).get("quantity_open")).as("cut to the one lot that fits").isEqualTo((long) LOT);
+    }
+
+    /** Review 2 Dec 2026: the same for the capital check: equity cut to under two lots' premium after the choice. */
+    @Test
+    void anAutomaticBuyIsCutToTheCapitalNotRefused() {
+        Setup s = setup(BrokerType.PAPER, TradeMode.PAPER, "../config/risk/follower-risk.v14.yaml");
+        ManualOrders.AutoPick auto = manual().autoPick(s.account(), "NIFTY", "CE", DAY);
+        assertThat(auto.lots()).isGreaterThanOrEqualTo(2);
+        double lotCost = auto.pick().chosen().ask() * LOT;
+        ManualOrders.Placed placed = manual().buyAuto(s.account(), s.group(), "NIFTY", "CE", auto.pick().chosen().symbol(),
+                auto.lots(), "kc-trader", DAY);
+        // after the confirm: the equity drops to 1.5 lots' premium (a withdrawal); the stop-risk room stays wide
+        new AccountStore(dataSource).addCapitalMovement(s.account().id(), DAY, 1.5 * lotCost - 200_000, "test", null);
+        jdbc.update("update acct.broker_account set daily_loss_limit = 50000 where id = ?", s.account().id());
+        new FollowerSimulator(dataSource, costs, FollowerRisk.load(Path.of(s.account().riskFile())), 1e9)
+                .withBrokerRules(RULES).withClock(MORNING).run(s.account(), s.group(), DAY);
+        assertThat(intentState(placed.intentId())).isEqualTo("EXECUTED");
+        assertThat(position(s.account()).get("quantity_open")).as("one lot within the capital").isEqualTo((long) LOT);
     }
 
     /**

@@ -9,8 +9,9 @@ const QUOTE_FRESH_MS = 30_000;
 /**
  * Manual trading (user, 9 Nov 2026: "buy PE or buy CE buttons so that application should immediately buy the best ATM
  * PE CE ... and when I click EXIT it should exit the order in LIVE/PAPER"). One follower account and one index at a time:
- * BUY CE / BUY PE buy 1 lot of the best ATM contract (tightest spread of the three strikes around spot, nearest expiry)
- * through the account's normal order path (risk checks, kill switches, LiveGuard, the 25 % broker stop); EXIT cancels a
+ * BUY CE / BUY PE (from 2 Dec 2026, user: "I just click on buy ce / pe - you just have to decide") buy the strike of
+ * ATM +- 2 whose delta is nearest 0.55 (nearest expiry), as many lots as keep the loss at the stop within 2 % of the
+ * account's equity (the small-account pool's own cap below it), through the account's normal order path (risk checks, kill switches, LiveGuard, the 25 % broker stop); EXIT cancels a
  * buy not sent yet and sells the index's manual position. Every action is confirmed first, showing the account, its
  * mode, the contract and the quantity; a LIVE account's confirmation is red and says real money.
  */
@@ -32,6 +33,10 @@ interface ManualAccount {
 
 interface Candidate { symbol: string; strike: number; bid: number; ask: number; spreadPct: number | null; refusal: string | null }
 
+/** One strike the automatic choice looked at (1 Dec 2026). */
+interface AutoStrike { symbol: string; strike: number; ask: number; spreadPct: number | null; delta: number | null;
+  iv: number | null; refusal: string | null; chosen: boolean }
+
 interface ManualQuote {
   underlying: string;
   side: string;
@@ -44,6 +49,25 @@ interface ManualQuote {
   ask: number;
   spreadPct: number | null;
   candidates: Candidate[];
+  // the automatic choice (user 1 Dec 2026: "I just click on buy ce / pe - you just have to decide and trade based on
+  // the best"): the strike nearest the target delta among ATM±2, the lots from the risk budget
+  lots: number;
+  quantity: number;
+  cost: number;
+  riskPerLot: number;
+  risk: number;
+  riskBudget: number;
+  riskPct: number;
+  capital: number;
+  sizing: string;
+  stopPct: number;
+  targetDelta: number;
+  delta: number | null;
+  gamma: number | null;
+  iv: number | null;
+  thetaPerLotPerDay: number | null;
+  zeroDte: boolean;
+  strikes: AutoStrike[];
 }
 
 interface ManualOrderRow {
@@ -70,6 +94,7 @@ interface ManualDetail extends ManualAccount {
 
 const INDICES = ["NIFTY", "SENSEX"] as const;
 
+const rupees = (v: number | null | undefined) => (v == null || !Number.isFinite(v) ? "–" : `₹${Math.round(v).toLocaleString("en-IN")}`);
 const px = (v: number | null | undefined) => (v == null || !Number.isFinite(v) ? "–" : v.toFixed(2));
 const hhmmss = (iso: string | null | undefined) => (iso ? iso.slice(11, 19) : "–");
 const btn = "rounded-md border px-4 py-2 text-sm font-semibold disabled:cursor-not-allowed disabled:opacity-40";
@@ -87,40 +112,46 @@ function stateTone(state: string) {
     : state === "CANCELLED" || state === "SKIPPED" ? "text-muted" : "text-warn";
 }
 
-export function ManualTradePanel() {
+/**
+ * {@code index} fixes the index and makes the panel compact (the index page, 2 Dec 2026: buttons and the confirmation
+ * only, no order table, and nothing at all when the accounts cannot be read, so the chart page never shows an error for
+ * it); without it the panel has a NIFTY / SENSEX switch and today's order table (the live page).
+ */
+export function ManualTradePanel({ index: fixed }: { index?: string } = {}) {
   const accounts = useQuery({ queryKey: ["manual-accounts"],
     queryFn: () => get<ManualAccount[]>("/api/execution/manual/accounts"), refetchInterval: 15_000 });
   const usable = (accounts.data ?? []).filter((a) => a.canBuy || a.canExit);
   const [picked, setPicked] = useState<number | null>(null);
   const [index, setIndex] = useState<(typeof INDICES)[number]>("NIFTY");
-  if (accounts.error) return <ErrorNote error={accounts.error} />;
+  if (accounts.error) return fixed ? null : <ErrorNote error={accounts.error} />;
   if (usable.length === 0) return null;
   const accountId = usable.some((a) => a.id === picked) ? picked! : usable[0].id;
+  const shown = fixed ?? index;
   return (
     <section className="min-w-0 rounded-lg border border-line bg-panel">
       <header className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-4 py-2.5">
-        <h2 className="text-sm font-semibold tracking-wide">Manual trade</h2>
+        <h2 className="text-sm font-semibold tracking-wide">Manual trade{fixed ? ` · ${fixed}` : ""}</h2>
         <div className="flex flex-wrap items-center gap-2 text-sm">
           <label className="flex items-center gap-1.5 text-xs text-muted">Account
             <select value={accountId} onChange={(e) => setPicked(Number(e.target.value))}
               className="rounded border border-line bg-bg px-2 py-1 text-sm text-text">
               {usable.map((a) => <option key={a.id} value={a.id}>{a.name} · {a.broker} · {a.mode}</option>)}
             </select></label>
-          <div className="flex overflow-hidden rounded border border-line">
+          {!fixed && <div className="flex overflow-hidden rounded border border-line">
             {INDICES.map((u) => (
               <button key={u} onClick={() => setIndex(u)}
                 className={`px-3 py-1 text-xs font-semibold ${index === u ? "bg-accent text-white" : "bg-bg text-muted"}`}>{u}</button>
             ))}
-          </div>
+          </div>}
         </div>
       </header>
       {/* keyed by account and index: a confirmation never outlives a switch of either */}
-      <div className="p-4"><ManualAccountView key={`${accountId}:${index}`} accountId={accountId} index={index} /></div>
+      <div className="p-4"><ManualAccountView key={`${accountId}:${shown}`} accountId={accountId} index={shown} compact={!!fixed} /></div>
     </section>
   );
 }
 
-function ManualAccountView({ accountId, index }: { accountId: number; index: string }) {
+function ManualAccountView({ accountId, index, compact }: { accountId: number; index: string; compact: boolean }) {
   const client = useQueryClient();
   const detail = useQuery({ queryKey: ["manual", accountId],
     queryFn: () => get<ManualDetail>(`/api/execution/accounts/${accountId}/manual`),
@@ -137,14 +168,20 @@ function ManualAccountView({ accountId, index }: { accountId: number; index: str
   };
   const quote = useMutation({
     mutationFn: (v: { side: "CE" | "PE"; mode: string }) => get<ManualQuote>(
-      `/api/execution/accounts/${accountId}/manual/quote?underlying=${index}&side=${v.side}`),
+      `/api/execution/accounts/${accountId}/manual/auto-quote?underlying=${index}&side=${v.side}`),
     onSuccess: (q, v) => setConfirm({ kind: "BUY", side: v.side, quote: q, mode: v.mode, at: Date.now() }),
   });
   const buy = useMutation({
-    mutationFn: (v: { underlying: string; side: string; symbol: string; live: boolean }) => postJson<{ intentId: number;
+    mutationFn: (v: { underlying: string; side: string; symbol: string; lots: number; asked: number; live: boolean }) => postJson<{ intentId: number;
       symbol: string; quantity: number }>(`/api/execution/accounts/${accountId}/manual/buy`,
-      { underlying: v.underlying, side: v.side, symbol: v.symbol, confirm: v.live ? "BUY LIVE" : "BUY" }),
-    onSuccess: (r) => { setNote(`Buy of ${r.quantity} ${r.symbol} sent to the account's order path`); setConfirm(null); },
+      { underlying: v.underlying, side: v.side, symbol: v.symbol, lots: v.lots, confirm: v.live ? "BUY LIVE" : "BUY" }),
+    onSuccess: (r, v) => {
+      const asked = v.asked;
+      setNote(`Buy of ${r.quantity} ${r.symbol} sent to the account's order path`
+        + (r.quantity < asked ? ` (fewer than the ${asked} shown: the risk now allows less)` : "")
+        + ". The account's own checks may still cut it to fit its stop-risk room.");
+      setConfirm(null);
+    },
     onSettled: refresh,
   });
   const exit = useMutation({
@@ -169,7 +206,7 @@ function ManualAccountView({ accountId, index }: { accountId: number; index: str
     <div className="space-y-3">
       <div className="flex flex-wrap items-center gap-2 text-sm">
         <b>{a.name}</b> <span className="text-muted">{a.broker}</span> {modeBadge(a.mode)}
-        <span className="text-muted">· {a.lots} lot a buy · nearest expiry · 25 % broker stop · followers do not copy</span>
+        <span className="text-muted">· you pick CE or PE; the strike (delta ≈ 0.55, nearest expiry) and the lots (risk ≤ 2 % of capital) are chosen for you · 25 % broker stop · you exit</span>
       </div>
       <div className="flex flex-wrap items-center gap-2">
         <button className={`${btn} border-emerald-600 bg-emerald-600 text-white hover:bg-emerald-700`} disabled={busy || !!buyBlocked}
@@ -179,7 +216,7 @@ function ManualAccountView({ accountId, index }: { accountId: number; index: str
         <button className={`${btn} border-line bg-bg text-text hover:bg-panel-2`}
           disabled={busy || !a.canExit || (openHere.length === 0 && !pending)}
           onClick={() => { setNote(null); exit.reset(); setConfirm({ kind: "EXIT" }); }}>EXIT {index}</button>
-        {quote.isPending && <span className="text-sm text-muted">Finding the best ATM…</span>}
+        {quote.isPending && <span className="text-sm text-muted">Choosing the strike and size…</span>}
         {buyBlocked && <span className="text-xs text-muted">{buyBlocked}</span>}
       </div>
       {quote.error && <p className="text-sm text-down">No contract to buy: {(quote.error as Error).message}</p>}
@@ -190,18 +227,7 @@ function ManualAccountView({ accountId, index }: { accountId: number; index: str
       )}
       {confirm?.kind === "BUY" && confirm.mode === a.mode && (
         <div className={`space-y-2 rounded-md border px-3 py-2 text-sm ${live ? "border-down/60 bg-down/10" : "border-line bg-panel-2"}`}>
-          <div>
-            {live && <b className="text-down">REAL ORDER at {a.broker}. </b>}
-            Buy <b>{a.lots} lot · {a.lots * confirm.quote.lotSize} qty</b> of <b>{confirm.quote.symbol}</b> on <b>{a.name}</b> ({a.mode})
-            {" "}at about ₹{px(confirm.quote.ask)} (bid {px(confirm.quote.bid)}, spread {confirm.quote.spreadPct == null ? "–" : confirm.quote.spreadPct.toFixed(1)} %,
-            {" "}spot {confirm.quote.spot.toLocaleString("en-IN")}) — about ₹{Math.round(a.lots * confirm.quote.lotSize * confirm.quote.ask).toLocaleString("en-IN")} premium.
-          </div>
-          <div className="text-xs text-muted">
-            Strikes looked at: {confirm.quote.candidates.map((c) => (
-              <span key={c.symbol} className={c.symbol === confirm.quote.symbol ? "font-semibold text-text" : ""}>
-                {c.strike} ({c.refusal ?? `${px(c.bid)}/${px(c.ask)}, ${c.spreadPct?.toFixed(1)} %`}){" "}
-              </span>))}
-          </div>
+          <AutoChoice q={confirm.quote} account={a.name} mode={a.mode} broker={a.broker} live={live} />
           <div className="flex flex-wrap gap-2">
             <button className={`${btn} ${live ? "border-rose-700 bg-rose-700" : "border-accent bg-accent"} text-white`} disabled={buy.isPending}
               onClick={() => {
@@ -213,10 +239,10 @@ function ManualAccountView({ accountId, index }: { accountId: number; index: str
                   setNote(`Not bought: the price shown was over ${QUOTE_FRESH_MS / 1000} s old. Click BUY again for a fresh one.`);
                 } else {
                   buy.mutate({ underlying: confirm.quote.underlying, side: confirm.side, symbol: confirm.quote.symbol,
-                    live: confirm.mode === "LIVE" });
+                    lots: confirm.quote.lots, asked: confirm.quote.quantity, live: confirm.mode === "LIVE" });
                 }
               }}>
-              {buy.isPending ? "Sending…" : confirm.mode === "LIVE" ? `Confirm BUY ${confirm.side} LIVE` : `Confirm BUY ${confirm.side}`}</button>
+              {buy.isPending ? "Sending…" : `Confirm BUY ${confirm.quote.lots} lot${confirm.quote.lots === 1 ? "" : "s"} ${confirm.quote.symbol}${confirm.mode === "LIVE" ? " LIVE" : ""}`}</button>
             <button className={`${btn} border-line bg-bg text-text`} disabled={buy.isPending} onClick={() => setConfirm(null)}>Cancel</button>
           </div>
           {buy.error && <p className="text-down">Not bought: {(buy.error as Error).message}</p>}
@@ -241,7 +267,10 @@ function ManualAccountView({ accountId, index }: { accountId: number; index: str
       )}
       {note && <p className={`text-sm ${note.startsWith("Not bought") ? "text-down" : "text-muted"}`}>{note}</p>}
 
-      {a.orders.length > 0 && (
+      {compact && openHere.length > 0 && (
+        <p className="text-xs text-muted">Holding {openHere.map((p) => `${p.quantity} ${p.symbol} @ ${px(p.entry)}`).join(", ")}</p>
+      )}
+      {!compact && a.orders.length > 0 && (
         <div className="overflow-x-auto">
           <table className="w-full text-left text-sm">
             <thead className="text-xs text-muted">
@@ -271,6 +300,49 @@ function ManualAccountView({ accountId, index }: { accountId: number; index: str
           </table>
         </div>
       )}
+    </div>
+  );
+}
+
+/** What was chosen and why: the contract, its Greeks, the size and the strikes looked at (1 Dec 2026). */
+function AutoChoice({ q, account, mode, broker, live }: { q: ManualQuote; account: string; mode: string; broker: string; live: boolean }) {
+  const pct = (v: number | null) => (v == null ? "–" : `${(v * 100).toFixed(1)} %`);
+  return (
+    <div className="space-y-2">
+      <div>
+        {live && <b className="text-down">REAL ORDER at {broker}. </b>}
+        Buy <b>{q.lots} lot{q.lots === 1 ? "" : "s"} · {q.quantity} qty</b> of <b>{q.symbol}</b> on <b>{account}</b> ({mode})
+        {" "}at about ₹{px(q.ask)} — <b>{rupees(q.cost)}</b> premium.
+      </div>
+      <div className="grid grid-cols-2 gap-x-4 gap-y-1 text-xs sm:grid-cols-4">
+        <span><span className="text-muted">Spot</span> {q.spot.toLocaleString("en-IN")}</span>
+        <span><span className="text-muted">Expiry</span> {q.expiry}{q.zeroDte && <b className="text-warn"> · expires today</b>}</span>
+        <span><span className="text-muted">Delta</span> {q.delta == null ? "–" : Math.abs(q.delta).toFixed(2)} <span className="text-muted">(aim {q.targetDelta})</span></span>
+        <span><span className="text-muted">IV</span> {pct(q.iv)}</span>
+        <span><span className="text-muted">Gamma</span> {q.gamma == null ? "–" : q.gamma.toFixed(4)}</span>
+        <span><span className="text-muted">Time decay</span> {q.thetaPerLotPerDay == null ? "–" : `${rupees(q.thetaPerLotPerDay)} a lot a day`}</span>
+        <span><span className="text-muted">Bid / ask</span> {px(q.bid)} / {px(q.ask)} ({q.spreadPct == null ? "–" : q.spreadPct.toFixed(1)} %)</span>
+        <span><span className="text-muted">Stop</span> {q.stopPct} % below entry at the broker</span>
+      </div>
+      <div className="text-xs">
+        <span className="text-muted">Size:</span> {q.sizing}. Loss at the stop about <b>{rupees(q.risk)}</b>
+        {" "}({rupees(q.riskPerLot)} a lot; budget {rupees(q.riskBudget)} = {q.riskPct} % of {rupees(q.capital)}).
+      </div>
+      <div className="overflow-x-auto">
+        <table className="text-left text-xs">
+          <thead className="text-muted"><tr><th className="pr-3">Strike</th><th className="pr-3">Ask</th><th className="pr-3">Spread</th>
+            <th className="pr-3">Delta</th><th className="pr-3">IV</th><th /></tr></thead>
+          <tbody>
+            {q.strikes.map((c) => (
+              <tr key={c.symbol} className={c.chosen ? "font-semibold text-text" : "text-muted"}>
+                <td className="num pr-3">{c.strike}</td><td className="num pr-3">{px(c.ask)}</td>
+                <td className="num pr-3">{c.spreadPct == null ? "–" : `${c.spreadPct.toFixed(1)} %`}</td>
+                <td className="num pr-3">{c.delta == null ? "–" : Math.abs(c.delta).toFixed(2)}</td><td className="num pr-3">{pct(c.iv)}</td>
+                <td>{c.chosen ? "← chosen" : c.refusal ?? ""}</td>
+              </tr>))}
+          </tbody>
+        </table>
+      </div>
     </div>
   );
 }
