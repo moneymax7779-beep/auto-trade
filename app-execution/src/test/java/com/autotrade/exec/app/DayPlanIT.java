@@ -367,6 +367,14 @@ class DayPlanIT {
         assertThat(links.send(user, "again")).as("one a minute").isNull();
         assertThat(links.morningPeople()).contains(user);
         assertThat(links.revoke(user, "nila")).isOne();
+        // V65 review (1 Dec 2026): a paper twin made after the choice copies the account's indices
+        AccountStore accounts = new AccountStore(dataSource);
+        long real = accounts.ensureFollowerAccount(nila, user, "Kite-2", com.autotrade.account.BrokerType.ZERODHA,
+                com.autotrade.account.TradeMode.PAPER, 50_000, com.autotrade.account.EquityMode.FIXED, LocalDate.of(2026, 12, 1),
+                V7, 100);
+        jdbc.update("update acct.broker_account set underlyings = array['SENSEX'] where id = ?", real);
+        long twin = accounts.ensurePaperTwin(real);
+        assertThat(new com.autotrade.execution.AccountIndices(dataSource).chosen(twin)).containsExactly("SENSEX");
         assertThat(links.revoke(user, "nila")).isZero();
     }
 }

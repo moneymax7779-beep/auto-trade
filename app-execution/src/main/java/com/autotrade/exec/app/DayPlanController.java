@@ -90,16 +90,16 @@ class DayPlanController {
 
     /** Today's plan for an account (the newest row of the IST day), as recorded. */
     record Plan(long id, double capital, double dailyLossLimit, List<String> live, List<String> paper, long appUserId,
-                Long dayLinkId, Instant at) {
+                Long dayLinkId, Instant at, List<String> underlyings) {
     }
 
     /** The newest plan of the account for {@code day}; null when none. */
     static Plan plan(JdbcTemplate jdbc, long accountId, LocalDate day) {
         List<Plan> rows = jdbc.query("select id, capital, daily_loss_limit, live_strategies, paper_strategies, app_user_id, "
-                + "day_link_id, created_at from acct.account_day_plan where broker_account_id = ? and trade_date = ? "
-                + "order by id desc limit 1", (rs, i) -> new Plan(rs.getLong(1), rs.getDouble(2), rs.getDouble(3),
-                strings(rs.getArray(4)), strings(rs.getArray(5)), rs.getLong(6), (Long) rs.getObject(7),
-                rs.getTimestamp(8).toInstant()), accountId, day);
+                + "day_link_id, created_at, underlyings from acct.account_day_plan where broker_account_id = ? and "
+                + "trade_date = ? order by id desc limit 1", (rs, i) -> new Plan(rs.getLong(1), rs.getDouble(2),
+                rs.getDouble(3), strings(rs.getArray(4)), strings(rs.getArray(5)), rs.getLong(6), (Long) rs.getObject(7),
+                rs.getTimestamp(8).toInstant(), rs.getArray(9) == null ? null : strings(rs.getArray(9))), accountId, day);
         return rows.isEmpty() ? null : rows.getFirst();
     }
 
@@ -273,6 +273,7 @@ class DayPlanController {
         m.put("paper", p.paper());
         m.put("at", p.at().toString());
         m.put("viaLink", p.dayLinkId() != null);
+        m.put("underlyings", p.underlyings());
         return m;
     }
 

@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { BROKER_NAMES, get, plainError, postJson, type ExecMe, type LoginResult } from "../api";
 import { Loading, Panel } from "../components/ui";
-import { INDICES, IndexPicker } from "./AccountManagement";
+import { INDICES, IndexPicker } from "../components/IndexPicker";
 
 /**
  * Today's page (trader day link, plan docs/plans/2026-11-30-trader-day-link-plan.md): for each real broker account of a
@@ -11,7 +11,8 @@ import { INDICES, IndexPicker } from "./AccountManagement";
  * or from the menu. The platform admin also sets each account's ceilings here.
  */
 
-interface DayPlan { capital: number; dailyLossLimit: number; live: string[]; paper: string[]; at: string; viaLink: boolean }
+interface DayPlan { capital: number; dailyLossLimit: number; live: string[]; paper: string[]; at: string; viaLink: boolean;
+  underlyings?: string[] | null }
 
 interface DayAccount {
   id: number; account: string; broker: string; tenantId: number; dailySwitch: boolean; todaysBroker: boolean;
@@ -114,7 +115,7 @@ function AccountDay({ a, day, admin, onChange }: { a: DayAccount; day: Day; admi
   const [capital, setCapital] = useState(base.capital ? String(base.capital) : "");
   const [loss, setLoss] = useState(base.dailyLossLimit ? String(base.dailyLossLimit) : "");
   const [choice, setChoice] = useState<Record<string, Choice>>(initial);
-  const [indices, setIndices] = useState<string[]>(a.underlyings ?? INDICES);
+  const [chosenIndices, setChosenIndices] = useState<string[]>(a.underlyings ?? INDICES);
   const [changedElsewhere, setChangedElsewhere] = useState(false);
   const [dirty, setDirty] = useState(false);
   const planKey = a.plan?.at ?? "none";
@@ -124,7 +125,7 @@ function AccountDay({ a, day, admin, onChange }: { a: DayAccount; day: Day; admi
     setCapital(base.capital ? String(base.capital) : "");
     setLoss(base.dailyLossLimit ? String(base.dailyLossLimit) : "");
     setChoice(initial());
-    setIndices(a.underlyings ?? INDICES);
+    setChosenIndices(a.underlyings ?? INDICES);
     setDirty(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [planKey]);
@@ -134,7 +135,7 @@ function AccountDay({ a, day, admin, onChange }: { a: DayAccount; day: Day; admi
     mutationFn: () => postJson<unknown>(`/api/execution/accounts/${a.id}/day-plan`, {
       capital: cap, dailyLossLimit: lim,
       live: names.filter((n) => pick(n) === "LIVE"), paper: names.filter((n) => pick(n) === "PAPER"),
-      underlyings: indices,
+      underlyings: chosenIndices,
     }),
     onSuccess: () => { setDirty(false); setChangedElsewhere(false); onChange(); },
   });
@@ -170,7 +171,8 @@ function AccountDay({ a, day, admin, onChange }: { a: DayAccount; day: Day; admi
         <section className="space-y-2">
           <h3 className="text-xs font-semibold uppercase tracking-wide text-muted">2 · Today's plan</h3>
           {a.plan ? <p className="text-sm">Confirmed {hhmm(a.plan.at)} IST: {rupees(a.plan.capital)} capital, loss limit
-            {" "}{rupees(a.plan.dailyLossLimit)}, LIVE {a.plan.live.join(", ") || "none"}.</p>
+            {" "}{rupees(a.plan.dailyLossLimit)}, LIVE {a.plan.live.join(", ") || "none"}, indices
+            {" "}{(a.plan.underlyings ?? a.underlyings ?? INDICES).join(", ")}.</p>
             : <p className="text-sm text-warn">No plan for today: this account trades PAPER until you confirm one.</p>}
           <p className="text-xs text-muted">The plan also becomes the account's capital, loss limit and strategies from now on.</p>
           {a.pool && <p className="rounded border border-accent/40 bg-accent/5 px-2 py-1 text-xs">
@@ -197,7 +199,7 @@ function AccountDay({ a, day, admin, onChange }: { a: DayAccount; day: Day; admi
                 cannot be more than the capital.</p>}
               <div>
                 <p className="mb-1 text-xs text-muted">Indices to trade</p>
-                <IndexPicker value={indices} traded={a.setIndices} onChange={edit(setIndices)}
+                <IndexPicker value={chosenIndices} traded={a.setIndices} onChange={edit(setChosenIndices)}
                   disabled={(ix) => a.tightenOnly && !(a.underlyings ?? INDICES).includes(ix) ? "no index is added after 09:15" : null} />
               </div>
               <div className="space-y-2">

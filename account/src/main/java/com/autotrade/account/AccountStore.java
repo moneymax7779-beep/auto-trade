@@ -120,9 +120,10 @@ public final class AccountStore {
     public long ensurePaperTwin(long realAccountId) {
         jdbc.update("insert into acct.broker_account (tenant_id, app_user_id, broker_type, display_name, account_role, "
                 + "connection_status, trade_mode, allocated_capital, equity_mode, equity_from, risk_file, size_step_pct, "
-                + "daily_loss_limit, enabled, paper_of_account_id) select a.tenant_id, a.app_user_id, 'PAPER', "
+                + "daily_loss_limit, enabled, paper_of_account_id, underlyings) select a.tenant_id, a.app_user_id, 'PAPER', "
                 + "a.display_name || ' paper', 'FOLLOWER_TRADE', 'ACTIVE', 'PAPER', a.allocated_capital, a.equity_mode, "
-                + "a.equity_from, a.risk_file, a.size_step_pct, a.daily_loss_limit, a.enabled, a.id from acct.broker_account a "
+                + "a.equity_from, a.risk_file, a.size_step_pct, a.daily_loss_limit, a.enabled, a.id, a.underlyings "
+                + "from acct.broker_account a "
                 + "where a.id = ? and a.broker_type <> 'PAPER' and not exists (select 1 from acct.broker_account x "
                 + "where x.paper_of_account_id = a.id)", realAccountId);
         return jdbc.queryForObject("select id from acct.broker_account where paper_of_account_id = ?", Long.class,
@@ -130,8 +131,8 @@ public final class AccountStore {
     }
 
     /**
-     * Keeps a real account's paper twin in step: capital, equity mode and date, daily loss limit, size step, risk file and
-     * enabled flag, and its strategy subscriptions (each with the real one's enabled flag, multiplier and time). Nothing
+     * Keeps a real account's paper twin in step: capital, equity mode and date, daily loss limit, size step, risk file,
+     * enabled flag and indices (V65), and its strategy subscriptions (each with the real one's enabled flag, multiplier and time). Nothing
      * when the account has no twin.
      */
     public void syncPaperTwin(long realAccountId) {
