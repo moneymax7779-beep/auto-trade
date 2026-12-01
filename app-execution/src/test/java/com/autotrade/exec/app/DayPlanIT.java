@@ -252,6 +252,19 @@ class DayPlanIT {
         assertThat(reason(() -> open.setPlan("ravi", acc, plan(150_000, 15_000, List.of("ma-cross",
                 "early-confirm-runner"), List.of())))).contains("no strategy can be added to LIVE");
         open.setPlan("ravi", acc, plan(100_000, 10_000, List.of(), List.of("ma-cross", "early-confirm-runner")));
+        // V65 (1 Dec 2026): the indices; taking one away after 09:15 is tighter, adding it back is refused
+        open.setPlan("ravi", acc, new DayPlanController.DayPlan(100_000.0, 10_000.0, List.of(), List.of("ma-cross"),
+                List.of("NIFTY")));
+        assertThat(new com.autotrade.execution.AccountIndices(dataSource).chosen(acc)).containsExactly("NIFTY");
+        long twinId = jdbc.queryForObject("select id from acct.broker_account where paper_of_account_id = ?", Long.class, acc);
+        assertThat(new com.autotrade.execution.AccountIndices(dataSource).chosen(twinId)).as("the twin follows")
+                .containsExactly("NIFTY");
+        assertThat(reason(() -> open.setPlan("ravi", acc, new DayPlanController.DayPlan(100_000.0, 10_000.0, List.of(),
+                List.of("ma-cross"), List.of("NIFTY", "SENSEX"))))).contains("no index can be added");
+        assertThat(reason(() -> open.setPlan("ravi", acc, new DayPlanController.DayPlan(100_000.0, 10_000.0, List.of(),
+                List.of("ma-cross"), List.of("MIDCAP"))))).contains("NIFTY, SENSEX or BANKNIFTY");
+        assertThat(reason(() -> open.setPlan("ravi", acc, new DayPlanController.DayPlan(100_000.0, 10_000.0, List.of(),
+                List.of("ma-cross"), List.of())))).contains("at least one index");
         assertThat(DayPlanController.plan(jdbc, acc, LocalDate.of(2026, 12, 1)).live()).isEmpty();
         assertThat(code(() -> open.setPlan("satya", acc, plan(180_000, 15_000, List.of("ma-cross"), List.of()))))
                 .as("SUPPORT without the member's grant").isEqualTo(403);

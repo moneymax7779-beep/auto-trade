@@ -28,7 +28,47 @@ public record FollowerRisk(String version, CapitalLimits limits, int maxOpenPosi
                            double rvolBoostThreshold, double rvolBoostFactor, double adverseBps, OrderRules orders,
                            Combined combined, LiveLimits live, boolean dailyLossCountsOpen, double convictionRvolFull,
                            double maxStopRiskPct, boolean stopRiskCountsRealised, boolean fillLiveAllocation,
-                           PaperFill paperFill, StrategyLimits strategyLimits) {
+                           PaperFill paperFill, StrategyLimits strategyLimits, Pool pool) {
+
+    /** A file without a small-account pool (every file before v24). */
+    public FollowerRisk(String version, CapitalLimits limits, int maxOpenPositions, int maxLotsPerUnderlying,
+                        double rvolBoostThreshold, double rvolBoostFactor, double adverseBps, OrderRules orders,
+                        Combined combined, LiveLimits live, boolean dailyLossCountsOpen, double convictionRvolFull,
+                        double maxStopRiskPct, boolean stopRiskCountsRealised, boolean fillLiveAllocation,
+                        PaperFill paperFill, StrategyLimits strategyLimits) {
+        this(version, limits, maxOpenPositions, maxLotsPerUnderlying, rvolBoostThreshold, rvolBoostFactor, adverseBps,
+                orders, combined, live, dailyLossCountsOpen, convictionRvolFull, maxStopRiskPct, stopRiskCountsRealised,
+                fillLiveAllocation, paperFill, strategyLimits, null);
+    }
+
+    /**
+     * v24, the small-account pool (A-744 / A-745; user 1 Dec 2026: "When the capital is low like 20k or 30k - there
+     * shouldn't be split between strategies - allocate full budget to that strategy only", then chose variant G). While the
+     * account's equity is below {@code belowEquity} ({@code pool.below_equity}), an entry is not given its strategy's share
+     * of the equity: any strategy's entry takes the free capital, first come first served, sized so that its premium stop
+     * risks at most {@code maxRiskPct} % of the equity ({@code pool.max_risk_pct}; one lot when one lot's stop risk is
+     * within 1.5x that), with at most {@code maxOpen} positions open ({@code pool.max_open}). A {@code lowPriority}
+     * strategy ({@code pool.low_priority}) enters only while at least {@code lowPriorityFreePct} % of the equity is free
+     * ({@code pool.low_priority_free_pct}). Pool entries take no adds. Every other check (daily loss, stop-risk cap,
+     * capital, broker funds, liquidity, the strategy's own ceilings) still applies.
+     */
+    public record Pool(double belowEquity, double maxRiskPct, int maxOpen, java.util.Set<String> lowPriority,
+                       double lowPriorityFreePct) {
+
+        public Pool {
+            if (!(belowEquity > 0) || !(maxRiskPct > 0 && maxRiskPct <= 100) || maxOpen < 1
+                    || !(lowPriorityFreePct >= 0 && lowPriorityFreePct <= 100)) {
+                throw new IllegalArgumentException("pool: below_equity > 0, max_risk_pct in (0, 100], max_open >= 1, "
+                        + "low_priority_free_pct in [0, 100]");
+            }
+            lowPriority = java.util.Set.copyOf(lowPriority);
+        }
+
+        /** True when an account of this equity trades from the pool. */
+        public boolean applies(double equity) {
+            return equity > 0 && equity < belowEquity;
+        }
+    }
 
     /** A file without per-strategy limits (every file before v22). */
     public FollowerRisk(String version, CapitalLimits limits, int maxOpenPositions, int maxLotsPerUnderlying,
@@ -178,7 +218,18 @@ public record FollowerRisk(String version, CapitalLimits limits, int maxOpenPosi
                 c.has("capital.max_stop_risk_pct_of_daily_loss") ? c.getDouble("capital.max_stop_risk_pct_of_daily_loss")
                         : Double.NaN,
                 c.has("capital.stop_risk_counts_realised") && c.getBoolean("capital.stop_risk_counts_realised"),
-                c.has("live.fill_allocation") && c.getBoolean("live.fill_allocation"), paperFill(c), strategyLimits(c));
+                c.has("live.fill_allocation") && c.getBoolean("live.fill_allocation"), paperFill(c), strategyLimits(c),
+                pool(c));
+    }
+
+    /** v24: the small-account pool; null when the file has no {@code pool.below_equity}. */
+    private static Pool pool(ThresholdConfig c) {
+        if (!c.has("pool.below_equity")) {
+            return null;
+        }
+        return new Pool(c.getDouble("pool.below_equity"), c.getDouble("pool.max_risk_pct"), c.getInt("pool.max_open"),
+                c.has("pool.low_priority") ? names(c.get("pool.low_priority")) : java.util.Set.of(),
+                c.has("pool.low_priority_free_pct") ? c.getDouble("pool.low_priority_free_pct") : 0);
     }
 
     /** v22: {@code live.max_lots} and {@code capital.strategy_daily_loss}, by strategy id. */

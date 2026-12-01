@@ -240,12 +240,13 @@ export function AccountDetailPanel({ accountId, canManage, canAct, onClose, onDo
       exit_reason: null, realised_gross: null, charges: null, status: "OPEN" }))
     : [];
   const [form, setForm] = useState<{ allocation: string; equityMode: string; loss: string; mode: string; enabled: boolean;
-    clientId: string; strategies: string[]; size: number } | null>(null);
+    clientId: string; strategies: string[]; size: number; indices: string[] } | null>(null);
   useEffect(() => {
     if (d && form == null) {
       setForm({ allocation: String(d.allocatedCapital), equityMode: d.equityMode, loss: d.dailyLossLimit == null ? "" : String(d.dailyLossLimit),
         mode: d.mode, enabled: d.enabled, clientId: d.clientId ?? "", size: d.sizeStepPct,
-        strategies: d.strategies.filter((s) => s.enabled).map((s) => s.strategy_id) });
+        strategies: d.strategies.filter((s) => s.enabled).map((s) => s.strategy_id),
+        indices: d.underlyings ?? INDICES });
     }
   }, [d, form]);
 
@@ -265,6 +266,7 @@ export function AccountDetailPanel({ accountId, canManage, canAct, onClose, onDo
       if (!dailySwitch && d.broker === "ZERODHA" && form.clientId.trim() !== (d.clientId ?? "")) body.clientId = form.clientId.trim();
       const before = d.strategies.filter((s) => s.enabled).map((s) => s.strategy_id).sort().join(",");
       if ([...form.strategies].sort().join(",") !== before) body.strategies = form.strategies;
+      if ([...form.indices].sort().join(",") !== [...(d.underlyings ?? INDICES)].sort().join(",")) body.underlyings = form.indices;
       if (Object.keys(body).length === 0) throw new Error("nothing changed");
       return postJson<AccountDetails>(`/api/execution/accounts/${accountId}/settings`, body);
     },
@@ -362,6 +364,9 @@ export function AccountDetailPanel({ accountId, canManage, canAct, onClose, onDo
                 follow signals</label>
             </Field>
           </div>
+          <div className="mt-3"><Field label="Indices it trades">
+            <IndexPicker value={form.indices} traded={d?.setIndices ?? []} onChange={(v) => setForm({ ...form, indices: v })} />
+          </Field></div>
           <div className="mt-3"><Field label="Strategies">
             <StrategyPicker value={form.strategies} onChange={(v) => setForm({ ...form, strategies: v })} /></Field></div>
           <div className="mt-3 flex flex-wrap items-center gap-2">
@@ -610,4 +615,33 @@ function LiveSwitch({ account, onDone }: { account: AccountDetails; onDone: (tex
 /** An account's size step in words: 0 = the one-lot pilot, 100 = the allocation's full size. */
 function sizeLabel(step: number): string {
   return step === 0 ? "One lot an entry" : step === 100 ? "Full (from the allocation)" : `${step} % of full size`;
+}
+
+/** V65: the indices an account may trade. */
+export const INDICES = ["NIFTY", "SENSEX", "BANKNIFTY"];
+
+/**
+ * The account's indices (user 1 Dec 2026). One the live set does not trade (BANKNIFTY today: recorded, not traded, A-483)
+ * can be chosen but gets no signal; at least one stays chosen.
+ */
+export function IndexPicker({ value, traded, onChange, disabled }: { value: string[]; traded: string[];
+  onChange: (v: string[]) => void; disabled?: (index: string) => string | null }) {
+  return (
+    <div className="flex flex-wrap gap-2">
+      {INDICES.map((ix) => {
+        const on = value.includes(ix);
+        const why = disabled?.(ix) ?? null;
+        const idle = traded.length > 0 && !traded.includes(ix);
+        return (
+          <label key={ix} title={why ?? (idle ? "the live set does not trade it now: no signals" : undefined)}
+            className={`flex min-h-11 items-center gap-2 rounded border px-3 text-sm ${on ? "border-accent bg-accent/10 font-semibold"
+              : "border-line"} ${why ? "opacity-40" : ""}`}>
+            <input type="checkbox" checked={on} disabled={why != null || (on && value.length === 1)}
+              onChange={(e) => onChange(e.target.checked ? [...value, ix] : value.filter((v) => v !== ix))} />
+            {ix}{idle && <span className="text-xs font-normal text-muted">(no signals)</span>}
+          </label>
+        );
+      })}
+    </div>
+  );
 }

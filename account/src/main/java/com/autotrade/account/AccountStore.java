@@ -137,7 +137,8 @@ public final class AccountStore {
     public void syncPaperTwin(long realAccountId) {
         jdbc.update("update acct.broker_account t set allocated_capital = a.allocated_capital, equity_mode = a.equity_mode, "
                 + "equity_from = a.equity_from, daily_loss_limit = a.daily_loss_limit, size_step_pct = a.size_step_pct, "
-                + "risk_file = a.risk_file, enabled = a.enabled, updated_at = now() from acct.broker_account a "
+                + "risk_file = a.risk_file, enabled = a.enabled, underlyings = a.underlyings, updated_at = now() "
+                + "from acct.broker_account a "
                 + "where a.id = ? and t.paper_of_account_id = a.id", realAccountId);
         jdbc.update("insert into acct.strategy_subscription (copy_group_id, broker_account_id, strategy_id, enabled, "
                 + "size_multiplier, enabled_at) select s.copy_group_id, t.id, s.strategy_id, s.enabled, s.size_multiplier, "

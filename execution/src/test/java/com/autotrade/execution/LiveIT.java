@@ -70,6 +70,8 @@ class LiveIT {
     private static final String V15 = "../config/risk/follower-risk.v15.yaml";
     private static final String V16 = "../config/risk/follower-risk.v16.yaml";
     private static final String V17 = "../config/risk/follower-risk.v17.yaml";
+    private static final String V23 = "../config/risk/follower-risk.v23.yaml";
+    private static final String V24 = "../config/risk/follower-risk.v24.yaml";
     /** The worker's broker rules (16 Nov 2026, A1): ZERODHA's last LIVE entry 15:10, square-off 15:20. */
     private static final BrokerRules RULES = BrokerRules.load(Path.of("..", "config", "brokers", "broker-rules.v1.yaml"));
     private static final int LOT = 65;
@@ -495,6 +497,112 @@ class LiveIT {
         assertThat(liveEntry(V17, List.of("ma-cross"))).as("mac alone fills the spare equity").isEqualTo(29L);
         assertThat(liveEntry(V17, List.of("ma-cross", "oi-burst-cross"))).as("already 100 %: unchanged").isEqualTo(16L);
         assertThat(liveEntry(V16, List.of("ma-cross"))).as("v16: today's fraction").isEqualTo(16L);
+    }
+
+    /** An ENTER like {@link #enter} with the decision's own premium budget (sbr-sized 50,000 at the 5 L reference). */
+    private void enterWithBudget(long group, long sessionId, String strategy, int i, double budget) {
+        int n = jdbc.queryForObject("select count(*) from exec.signal_decision where copy_group_id = ?", Integer.class,
+                group) + 1;
+        long token = 3_000_000_000L + Long.parseLong(KEYS[i].substring(7));
+        new SignalDecisionStore(dataSource).insert(new SignalDecision(group, sessionId, DAY, CLOCK.instant(), strategy, 2,
+                "NIFTY", SignalDecision.Action.ENTER, "PE", null, "CONFIRMED", "IT", token, KEYS[i], SYMBOLS[i], LOT, 100,
+                budget, 500_000, 0, group + ":" + sessionId + ":" + n, Map.of("strategy_lots", 40.0, "intended_lots", 40.0,
+                "liquidity_lots", 1000.0, "stop_pct", 25.0)));
+        new FanOut(dataSource).fanOut(group, DAY);
+    }
+
+    /** A Rs 20,000 LIVE follower on {@code riskFile} at the one-lot pilot (size step 0), as myzerodha on 1 Dec. */
+    private BrokerAccount smallAccount(long group, String riskFile) {
+        BrokerAccount a = account(group, true, riskFile, 0, "ma-cross", "oi-burst-cross", "wall-break-rider");
+        jdbc.update("update acct.broker_account set allocated_capital = 20000, daily_loss_limit = 6600 where id = ?", a.id());
+        new LiveStrategies(dataSource).choose(a.id(), FollowerRisk.load(Path.of(riskFile)),
+                List.of("ma-cross", "oi-burst-cross", "wall-break-rider"));
+        return new AccountStore(dataSource).byId(a.id()).orElseThrow();
+    }
+
+    /**
+     * v24 (A-745, user 1 Dec 2026): a small account trades from one pool. Rs 20,000 equity; one lot is 65 x ~100 = ~6,500,
+     * its 25 % stop (+5 % limit offset) risks ~1,870, within 15 % of the equity (3,000). A 50,000-budget signal gets
+     * 50,000 x 20,000 / 5 L = 2,000 on v23: under one lot, refused SIZE (1 Dec: 4 of 5 entries). On v24 it buys a lot;
+     * a second strategy's entry fits in what is free; a third is refused at the pool's two open positions.
+     */
+    @Test
+    void aV24SmallAccountTakesEntriesFromThePoolNotTheStrategyShare() {
+        long g23 = group();
+        BrokerAccount split = smallAccount(g23, V23);
+        enterWithBudget(g23, signalSession(g23), "ma-cross", 0, 50_000);
+        try (BrokerConnections registry = registry()) {
+            follower(registry, split).run(split, g23, DAY);
+        }
+        assertThat(intentState(split)).as("v23: the strategy's share is under one lot").isEqualTo("REJECTED_SIZE");
+
+        long group = group();
+        BrokerAccount a = smallAccount(group, V24);
+        long session = signalSession(group);
+        enterWithBudget(group, session, "ma-cross", 0, 50_000);
+        try (BrokerConnections registry = registry()) {
+            FollowerSimulator follower = follower(registry, a);
+            follower.run(a, group, DAY);
+            assertThat(jdbc.queryForObject("select quantity_open from exec.position where broker_account_id = ? "
+                    + "and strategy_id = 'ma-cross'", Long.class, a.id())).as("the pool: one lot (the 15 % risk cap)")
+                    .isEqualTo((long) LOT);
+            enterWithBudget(group, session, "oi-burst-cross", 1, 50_000);
+            follower.run(a, group, DAY);
+            assertThat(jdbc.queryForObject("select quantity_open from exec.position where broker_account_id = ? "
+                    + "and strategy_id = 'oi-burst-cross'", Long.class, a.id())).as("a second one fits what is free")
+                    .isEqualTo((long) LOT);
+            enterWithBudget(group, session, "wall-break-rider", 2, 250_000);
+            follower.run(a, group, DAY);
+            assertThat(intentState(a)).as("two open: the pool's limit").isEqualTo("REJECTED_POOL_MAX_OPEN");
+        }
+    }
+
+    /**
+     * v24 (review 1 Dec 2026): a low-priority strategy (sbr) enters the pool only while half the equity is free. Rs 12,000:
+     * ma-cross takes one lot (~6,500; its ~1,870 stop risk is over 15 % = 1,800 but within 1.5x, so one lot); 5,500 is left,
+     * under half of 12,000: sbr is refused POOL_LOW_PRIORITY (the open limit, 2, is not reached).
+     */
+    @Test
+    void aV24LowPriorityStrategyWaitsForHalfThePoolFree() {
+        long group = group();
+        BrokerAccount a = account(group, true, V24, 0, "ma-cross", "session-break-retest");
+        jdbc.update("update acct.broker_account set allocated_capital = 12000, daily_loss_limit = 4000 where id = ?", a.id());
+        new LiveStrategies(dataSource).choose(a.id(), FollowerRisk.load(Path.of(V24)),
+                List.of("ma-cross", "session-break-retest"));
+        a = new AccountStore(dataSource).byId(a.id()).orElseThrow();
+        long session = signalSession(group);
+        enterWithBudget(group, session, "ma-cross", 0, 250_000);
+        try (BrokerConnections registry = registry()) {
+            FollowerSimulator follower = follower(registry, a);
+            follower.run(a, group, DAY);
+            assertThat(jdbc.queryForObject("select quantity_open from exec.position where broker_account_id = ?", Long.class,
+                    a.id())).isEqualTo((long) LOT);
+            enterWithBudget(group, session, "session-break-retest", 1, 50_000);
+            follower.run(a, group, DAY);
+            assertThat(intentState(a)).isEqualTo("REJECTED_POOL_LOW_PRIORITY");
+        }
+    }
+
+    /** V65 (user 1 Dec 2026): an account that trades SENSEX only refuses a NIFTY entry (INDEX_OFF); with NIFTY it buys. */
+    @Test
+    void anAccountTradesOnlyTheIndicesItChose() {
+        long group = group();
+        BrokerAccount a = account(group, true, V24, 0, "ma-cross");
+        jdbc.update("update acct.broker_account set underlyings = array['SENSEX'], daily_loss_limit = 100000 where id = ?",
+                a.id());
+        new LiveStrategies(dataSource).choose(a.id(), FollowerRisk.load(Path.of(V24)), List.of("ma-cross"));
+        a = new AccountStore(dataSource).byId(a.id()).orElseThrow();
+        long session = signalSession(group);
+        enterWithBudget(group, session, "ma-cross", 0, 250_000);
+        try (BrokerConnections registry = registry()) {
+            FollowerSimulator follower = follower(registry, a);
+            follower.run(a, group, DAY);
+            assertThat(intentState(a)).isEqualTo("REJECTED_INDEX_OFF");
+            jdbc.update("update acct.broker_account set underlyings = array['NIFTY', 'SENSEX'] where id = ?", a.id());
+            enterWithBudget(group, session, "ma-cross", 1, 250_000);
+            follower.run(a, group, DAY);
+            assertThat(intentState(a)).isEqualTo("EXECUTED");
+        }
     }
 
     /**

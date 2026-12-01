@@ -36,7 +36,10 @@ import com.autotrade.sim.Side;
  *       Budget = the decision's budget x equity / reference capital x subscription multiplier, raised by the RVOL boost
  *       on spare capital only (at most 97 % of free capital, never below the budget). A budget under one lot refuses.
  *       The scale fixed at this entry = budget / (intended lots x lot size x price); lots = max(1, floor(strategy lots x
- *       scale)), as BudgetSizing; then the size step (0 = one-lot pilot) and the signal's liquidity ceiling.</li>
+ *       scale)), as BudgetSizing; then the size step (0 = one-lot pilot) and the signal's liquidity ceiling.
+ *       <b>Pool</b> (follower-risk v24, A-745): below the file's {@code pool.below_equity} the strategy's share and the size
+ *       step are not used: the entry takes the free capital (within the broker's usable funds) up to the pool's risk cap,
+ *       with the pool's open-position and low-priority limits ({@link #poolLots}); the same checks follow.</li>
  *   <li><b>ADD</b>: max(1, floor(strategy lots x the position's scale)); none in the one-lot pilot.</li>
  *   <li><b>ENTER straddle</b> (both legs, one leg group): lots = floor(min(budget, free capital) / ((call ask + put ask)
  *       x lot size)), as the OMS sizes a straddle (it shrinks to free capital; a single leg is refused instead).</li>
@@ -111,6 +114,7 @@ public final class FollowerSimulator {
     private final KillSwitches kills;
     private final TradingDay tradingDay;
     private final LiveStrategies liveStrategies;
+    private final AccountIndices indices;
 
     public FollowerSimulator(DataSource dataSource, CostModel costs, FollowerRisk risk, double simulatedBrokerFunds) {
         this(dataSource, costs, risk, simulatedBrokerFunds, null);
@@ -134,6 +138,7 @@ public final class FollowerSimulator {
         this.kills = new KillSwitches(dataSource);
         this.tradingDay = new TradingDay(dataSource);
         this.liveStrategies = new LiveStrategies(dataSource);
+        this.indices = new AccountIndices(dataSource);
         this.spotStops = SpotTargets.stops(dataSource);
     }
 
@@ -555,26 +560,53 @@ public final class FollowerSimulator {
             return enterFixed(day, p);
         }
         double price = buyPrice(p.price());
-        double budget = scaledBudget(day, p);
         double free = day.equity - openPremium(day.account.id());
-        double boost = risk.boost(p.rvol());
-        if (boost > 1) {
-            budget = Math.max(budget, Math.min(budget * boost, 0.97 * free));          // risk v17: spare capital only
-        }
-        if (!(price > 0) || budget < p.lotSize() * price) {
-            return resumable ? resumeEntry(day, p) : reject(p, "SIZE", String.format("budget %.0f is under one lot (%.0f)",
-                    budget, p.lotSize() * price));
-        }
-        double scale = p.intendedLots() > 0 && p.strategyLots() > 0
-                ? budget / (p.intendedLots() * p.lotSize() * price) : Double.NaN;
-        long lots = Double.isNaN(scale) ? (long) Math.floor(budget / (p.lotSize() * price))
-                : Math.max(1, (long) Math.floor(p.strategyLots() * scale));
         double step = day.account.sizeStepPct();
-        if (step == 0) {
-            lots = 1;                                                                   // the one-lot pilot
-        } else if (step < 100 && !risk.fullSizeAt(p.rvol())) {                          // v12 (A-378): high RVOL = full
-            lots = (long) Math.floor(lots * step / 100);
-            scale = scale * step / 100;
+        double scale;
+        long lots;
+        FollowerRisk.Pool pool = risk.pool();
+        if (pool != null && pool.applies(day.equity)) {
+            // v24 (A-745): a small account trades from one pool, not per-strategy shares; no adds (no scale)
+            String why = poolRefusal(day, p, pool, free);
+            if (why != null) {
+                return resumable ? resumeEntry(day, p) : reject(p, why.substring(0, why.indexOf(':')),
+                        why.substring(why.indexOf(':') + 2));
+            }
+            // review 1 Dec 2026: within the broker's usable funds too (check() refuses past them, never sizes down), so
+            // a small account whose broker balance is at or under its capital is sized to what the broker takes
+            double cash = 0.97 * free;
+            if (TradeMode.valueOf(p.mode()).needsBrokerFunds()) {
+                double funds = funds(day.account, p.mode());
+                cash = funds >= 0 ? Math.min(cash, funds * (1 - risk.limits().brokerFundsBufferPct() / 100)) : 0;
+            }
+            long fitPool = poolLots(day.equity, cash, price, p.lotSize(), stopLossShare(p.stopPct()), pool);
+            if (fitPool < 1) {
+                return resumable ? resumeEntry(day, p) : reject(p, "SIZE", String.format("the pool's usable cash %.0f or "
+                        + "its %.0f %% risk cap fits no lot (one lot %.0f)", cash, pool.maxRiskPct(), p.lotSize() * price));
+            }
+            lots = fitPool;
+            scale = Double.NaN;
+            step = 0;                                                                   // insertPosition: no sizing scale
+        } else {
+            double budget = scaledBudget(day, p);
+            double boost = risk.boost(p.rvol());
+            if (boost > 1) {
+                budget = Math.max(budget, Math.min(budget * boost, 0.97 * free));      // risk v17: spare capital only
+            }
+            if (!(price > 0) || budget < p.lotSize() * price) {
+                return resumable ? resumeEntry(day, p) : reject(p, "SIZE", String.format("budget %.0f is under one lot "
+                        + "(%.0f)", budget, p.lotSize() * price));
+            }
+            scale = p.intendedLots() > 0 && p.strategyLots() > 0
+                    ? budget / (p.intendedLots() * p.lotSize() * price) : Double.NaN;
+            lots = Double.isNaN(scale) ? (long) Math.floor(budget / (p.lotSize() * price))
+                    : Math.max(1, (long) Math.floor(p.strategyLots() * scale));
+            if (step == 0) {
+                lots = 1;                                                               // the one-lot pilot
+            } else if (step < 100 && !risk.fullSizeAt(p.rvol())) {                      // v12 (A-378): high RVOL = full
+                lots = (long) Math.floor(lots * step / 100);
+                scale = scale * step / 100;
+            }
         }
         if (p.liquidityLots() > 0) {
             lots = Math.min(lots, (long) Math.floor(p.liquidityLots() * liquidityShare(day, p)));   // what the book allowed
@@ -622,6 +654,40 @@ public final class FollowerSimulator {
         protect(day, p, positionId);
         reconcileIfUnknown(day, p, fill);
         return done(p, fill.quantity());
+    }
+
+    /** v24: why the pool refuses this entry before sizing ("CODE: reason"), null when it may size it. */
+    private String poolRefusal(Day day, Pending p, FollowerRisk.Pool pool, double free) {
+        int open = openPositions(day.account.id());
+        if (open >= pool.maxOpen()) {
+            return "POOL_MAX_OPEN: the pool holds " + open + " position(s), its limit is " + pool.maxOpen();
+        }
+        if (pool.lowPriority().contains(p.strategyId()) && free < pool.lowPriorityFreePct() / 100 * day.equity) {
+            return String.format("POOL_LOW_PRIORITY: %s enters only while %.0f %% of the equity is free (free %.0f of %.0f)",
+                    p.strategyId(), pool.lowPriorityFreePct(), free, day.equity);
+        }
+        return null;
+    }
+
+    /**
+     * v24 (A-744 variant G): the lots a pool entry takes: what {@code cash} buys (97 % of the free capital, within the
+     * broker's usable funds on a broker account), at most what keeps the stop risk (lots x lot size x price x the stop's
+     * loss share) within max_risk_pct % of the equity; one lot when one lot's stop risk is within 1.5x that cap. 0 when no
+     * lot fits.
+     */
+    static long poolLots(double equity, double cash, double price, int lotSize, double stopShare, FollowerRisk.Pool pool) {
+        double lotCost = lotSize * price;
+        if (!(lotCost > 0) || !(cash > 0)) {
+            return 0;
+        }
+        long byCash = (long) Math.floor(cash / lotCost);
+        double cap = pool.maxRiskPct() / 100 * equity;
+        double perLotRisk = lotCost * (stopShare > 0 ? stopShare : 1);
+        long byRisk = (long) Math.floor(cap / perLotRisk);
+        if (byRisk < 1 && perLotRisk <= 1.5 * cap) {
+            byRisk = 1;
+        }
+        return Math.max(0, Math.min(byCash, byRisk));
     }
 
     /**
@@ -838,6 +904,12 @@ public final class FollowerSimulator {
         String killed = kills.engaged(day.account, p.strategyId(), p.instrumentKey());
         if (killed != null) {
             return reject(p, "KILL_SWITCH", killed);
+        }
+        if (!ManualOrders.STRATEGY.equals(p.strategyId()) && !DeskOrders.STRATEGY.equals(p.strategyId())
+                && !indices.trades(day.account.id(), p.underlying())) {
+            // V65 (user 1 Dec 2026): the account's own choice of indices; a trader's manual or desk trade is theirs
+            return reject(p, "INDEX_OFF", day.account.displayName() + " does not trade " + p.underlying() + " (its indices: "
+                    + indices.chosen(day.account.id()) + ")");
         }
         if (liveStrategies.off().contains(p.strategyId())) {
             // V35 (user 11 Nov 2026): the owner turned the strategy OFF; a signal published before the switch opens nothing

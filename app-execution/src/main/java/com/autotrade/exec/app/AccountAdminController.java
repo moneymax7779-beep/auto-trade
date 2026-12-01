@@ -117,6 +117,10 @@ class AccountAdminController {
         out.put("equityFrom", a.equityFrom().toString());
         out.put("riskFile", a.riskFile());
         out.put("sizeStepPct", a.sizeStepPct());
+        // V65 (user 1 Dec 2026): the account's indices (null: every index the live set trades) and what the set trades
+        com.autotrade.execution.AccountIndices indices = new com.autotrade.execution.AccountIndices(jdbc.getDataSource());
+        out.put("underlyings", indices.chosen(a.paperOf() != null ? a.paperOf() : a.id()));
+        out.put("setIndices", indices.setIndices());
         out.put("clientId", row.get("external_broker_user_id"));
         out.put("credentialProfile", row.get("profile"));
         out.put("dailyLossLimit", row.get("daily_loss_limit") == null ? null : ((BigDecimal) row.get("daily_loss_limit")).doubleValue());
@@ -436,7 +440,14 @@ class AccountAdminController {
      * (live.max_lots_per_order above 1, follower-risk v11).
      */
     record Settings(Double allocation, String equityMode, Double dailyLossLimit, Boolean clearDailyLossLimit, String mode,
-                    Boolean enabled, String clientId, List<String> strategies, Double sizeStepPct) {
+                    Boolean enabled, String clientId, List<String> strategies, Double sizeStepPct, List<String> underlyings) {
+
+        /** Without the indices (V65): unchanged. */
+        Settings(Double allocation, String equityMode, Double dailyLossLimit, Boolean clearDailyLossLimit, String mode,
+                 Boolean enabled, String clientId, List<String> strategies, Double sizeStepPct) {
+            this(allocation, equityMode, dailyLossLimit, clearDailyLossLimit, mode, enabled, clientId, strategies, sizeStepPct,
+                    null);
+        }
 
         Settings(Double allocation, String equityMode, Double dailyLossLimit, Boolean clearDailyLossLimit, String mode,
                  Boolean enabled, String clientId, List<String> strategies) {
@@ -456,6 +467,8 @@ class AccountAdminController {
         String refused = DayRules.money(jdbc, tradingDays, java.time.Clock.systemUTC(), user, a, body.allocation(),
                 body.dailyLossLimit(), Boolean.TRUE.equals(body.clearDailyLossLimit()));
         require(refused == null, refused);
+        String indexRefused = DayRules.indices(jdbc, tradingDays, java.time.Clock.systemUTC(), user, a, body.underlyings());
+        require(indexRefused == null, indexRefused);
         return applySettings(user, subject, a, body);
     }
 
@@ -594,6 +607,19 @@ class AccountAdminController {
                     fanOut.subscribe(group, id, wanted, 1.0);
                 }
                 changed.put("strategies", wanted);
+            }
+            if (body.underlyings() != null) {
+                // V65 (user 1 Dec 2026): the indices this account trades; every index of the set = no choice (null)
+                List<String> wanted;
+                try {
+                    wanted = com.autotrade.execution.AccountIndices.validate(body.underlyings());
+                } catch (IllegalArgumentException e) {
+                    throw new ResponseStatusException(HttpStatus.BAD_REQUEST, e.getMessage());
+                }
+                jdbc.update("update acct.broker_account set underlyings = ?, updated_at = now() where id = ?",
+                        wanted.containsAll(com.autotrade.execution.AccountIndices.ALL) ? null : wanted.toArray(new String[0]),
+                        id);
+                changed.put("underlyings", wanted);
             }
             if (twin != null) {
                 accounts.syncPaperTwin(id);                    // the twin follows every change, in the same transaction

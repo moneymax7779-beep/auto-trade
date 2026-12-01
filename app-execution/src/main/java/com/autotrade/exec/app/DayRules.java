@@ -73,6 +73,31 @@ final class DayRules {
         return null;
     }
 
+    /**
+     * V65: why this choice of indices is refused for this user (null: unchanged); null when allowed. From 09:15, once
+     * today's plan exists, no index can be added (taking one away is tighter).
+     */
+    static String indices(JdbcTemplate jdbc, TradingDays days, Clock clock, Access.User user, BrokerAccount a,
+                          Collection<String> wanted) {
+        if (wanted == null || user.admin()) {
+            return null;
+        }
+        DayPlanController.Plan plan = DayPlanController.plan(jdbc, a.id(), LocalDate.ofInstant(clock.instant(),
+                DayPlanController.IST));
+        if (plan == null || !marketOpen(days, clock)) {
+            return null;
+        }
+        java.util.List<String> before = new com.autotrade.execution.AccountIndices(jdbc.getDataSource()).chosen(a.id());
+        Set<String> had = new TreeSet<>(before == null ? com.autotrade.execution.AccountIndices.ALL : before);
+        Set<String> added = new TreeSet<>();
+        for (String s : wanted) {
+            if (s != null && !had.contains(s.trim().toUpperCase(java.util.Locale.ROOT))) {
+                added.add(s.trim().toUpperCase(java.util.Locale.ROOT));
+            }
+        }
+        return added.isEmpty() ? null : "after 09:15 no index can be added: " + added;
+    }
+
     /** Why this LIVE list is refused for this user (null = back to the defaults); null when allowed. */
     static String live(JdbcTemplate jdbc, TradingDays days, Clock clock, Access.User user, BrokerAccount a,
                        Collection<String> wanted) {

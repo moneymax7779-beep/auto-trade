@@ -229,10 +229,27 @@ class DayPlanController {
         FollowerRisk risk = riskOrNull(a);
         LiveStrategies live = new LiveStrategies(jdbc.getDataSource());
         m.put("liveChoosable", risk == null ? List.of() : live.choosable(risk));
+        // follower-risk v24 (A-745): a small account trades from one pool, not per-strategy shares; say so on the page
+        Double capitalNow = number(money.get("allocated_capital"));
+        if (risk != null && risk.pool() != null && capitalNow != null && risk.pool().applies(capitalNow)) {
+            Map<String, Object> pool = new LinkedHashMap<>();
+            pool.put("maxRiskPct", risk.pool().maxRiskPct());
+            pool.put("maxRisk", Math.round(risk.pool().maxRiskPct() / 100 * capitalNow));
+            pool.put("maxOpen", risk.pool().maxOpen());
+            pool.put("lowPriority", List.copyOf(new TreeSet<>(risk.pool().lowPriority())));
+            pool.put("lowPriorityFreePct", risk.pool().lowPriorityFreePct());
+            pool.put("belowEquity", risk.pool().belowEquity());
+            m.put("pool", pool);
+        } else {
+            m.put("pool", null);
+        }
         m.put("live", risk == null ? List.of() : live.effective(a.id(), risk));
         Set<String> off = live.off();
         // the owner's OFF strategies are not offered (their subscriptions stay as they are, untouched by a plan)
         m.put("subscribed", subscribed(a.id()).stream().filter(x -> !off.contains(x)).toList());
+        com.autotrade.execution.AccountIndices indices = new com.autotrade.execution.AccountIndices(jdbc.getDataSource());
+        m.put("underlyings", indices.chosen(a.id()));                  // V65: null = every index the set trades
+        m.put("setIndices", indices.setIndices());
         m.put("offered", offered);
         Plan plan = plan(jdbc, a.id(), today);
         m.put("plan", plan == null ? null : planMap(plan));
@@ -275,7 +292,12 @@ class DayPlanController {
     // ------------------------------------------------------------------------------------------------------ writes
 
     /** Today's plan: capital and loss limit in rupees, the strategies to trade LIVE and those to trade PAPER. */
-    record DayPlan(Double capital, Double dailyLossLimit, List<String> live, List<String> paper) {
+    record DayPlan(Double capital, Double dailyLossLimit, List<String> live, List<String> paper, List<String> underlyings) {
+
+        /** Without indices (V65): the account's choice unchanged. */
+        DayPlan(Double capital, Double dailyLossLimit, List<String> live, List<String> paper) {
+            this(capital, dailyLossLimit, live, paper, null);
+        }
     }
 
     @PostMapping("/api/execution/accounts/{id}/day-plan")
@@ -317,6 +339,13 @@ class DayPlanController {
                     + " (may choose from " + liveStrategies.choosable(risk) + ")");
         }
         LocalDate today = today();
+        List<String> underlyings;
+        try {
+            underlyings = body.underlyings() == null ? null
+                    : com.autotrade.execution.AccountIndices.validate(body.underlyings());
+        } catch (IllegalArgumentException e) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, e.getMessage());
+        }
         Set<String> offIds = liveStrategies.off();
         Set<String> turnedOff = new TreeSet<>(live);
         turnedOff.addAll(paper);
@@ -340,9 +369,11 @@ class DayPlanController {
                 Set<String> added = new TreeSet<>(live);
                 added.removeAll(before[0].live());
                 require(added.isEmpty(), "after 09:15 no strategy can be added to LIVE: " + added);
+                String indexRefused = DayRules.indices(jdbc, tradingDays, clock, user, a, underlyings);
+                require(indexRefused == null, indexRefused);
             }
             admin.applySettings(user, subject, a, new AccountAdminController.Settings(capital, null, loss, null, null, null,
-                    null, subscriptions));
+                    null, subscriptions, null, underlyings));
             if (risk != null && risk.live() != null) {
                 try {
                     liveStrategies.choose(id, risk, live);
@@ -351,9 +382,10 @@ class DayPlanController {
                 }
             }
             return jdbc.queryForObject("insert into acct.account_day_plan (broker_account_id, trade_date, capital, "
-                    + "daily_loss_limit, live_strategies, paper_strategies, app_user_id, day_link_id) values (?, ?, ?, ?, ?, ?, "
-                    + "?, ?) returning id", Long.class, id, today, BigDecimal.valueOf(capital), BigDecimal.valueOf(loss),
-                    live.toArray(new String[0]), paper.toArray(new String[0]), user.id(), user.linkId());
+                    + "daily_loss_limit, live_strategies, paper_strategies, app_user_id, day_link_id, underlyings) values (?, ?, "
+                    + "?, ?, ?, ?, ?, ?, ?) returning id", Long.class, id, today, BigDecimal.valueOf(capital),
+                    BigDecimal.valueOf(loss), live.toArray(new String[0]), paper.toArray(new String[0]), user.id(),
+                    user.linkId(), underlyings == null ? null : underlyings.toArray(new String[0]));
         });
         Map<String, Object> detail = new LinkedHashMap<>();
         detail.put("plan", planId);
@@ -362,6 +394,9 @@ class DayPlanController {
         detail.put("live", List.copyOf(live));
         detail.put("paper", List.copyOf(paper));
         detail.put("viaLink", user.viaLink());
+        if (underlyings != null) {
+            detail.put("underlyings", underlyings);
+        }
         if (before[0] != null) {
             detail.put("before", planMap(before[0]));
         }

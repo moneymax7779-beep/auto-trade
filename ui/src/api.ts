@@ -625,6 +625,9 @@ export interface AuditRow {
 export interface AccountDetails {
   id: number;
   name: string;
+  /** V65: the indices the account trades (null: every index the live set trades), and what the set trades */
+  underlyings?: string[] | null;
+  setIndices?: string[];
   /** V49: the engine session account (e.g. PAPER-1) whose trades every view of this account shows; it takes none */
   mirrorOf?: string | null;
   broker: string;

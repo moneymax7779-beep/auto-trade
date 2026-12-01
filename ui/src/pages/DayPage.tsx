@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { BROKER_NAMES, get, plainError, postJson, type ExecMe, type LoginResult } from "../api";
 import { Loading, Panel } from "../components/ui";
+import { INDICES, IndexPicker } from "./AccountManagement";
 
 /**
  * Today's page (trader day link, plan docs/plans/2026-11-30-trader-day-link-plan.md): for each real broker account of a
@@ -19,6 +20,12 @@ interface DayAccount {
   login: string | null; capital: number | null; dailyLossLimit: number | null; capitalMax: number | null;
   lossMax: number | null; liveChoosable: string[]; live: string[]; subscribed: string[]; offered: string[];
   plan: DayPlan | null; canEdit: boolean; canSwitchLive: boolean; canStop: boolean; tightenOnly: boolean;
+  /** follower-risk v24: a small account's single pool (null: per-strategy shares) */
+  pool: { maxRiskPct: number; maxRisk: number; maxOpen: number; lowPriority: string[]; lowPriorityFreePct: number;
+    belowEquity: number } | null;
+  /** V65: the indices it trades (null: every index the live set trades) and what the set trades */
+  underlyings: string[] | null;
+  setIndices: string[];
 }
 
 interface Day {
@@ -107,6 +114,7 @@ function AccountDay({ a, day, admin, onChange }: { a: DayAccount; day: Day; admi
   const [capital, setCapital] = useState(base.capital ? String(base.capital) : "");
   const [loss, setLoss] = useState(base.dailyLossLimit ? String(base.dailyLossLimit) : "");
   const [choice, setChoice] = useState<Record<string, Choice>>(initial);
+  const [indices, setIndices] = useState<string[]>(a.underlyings ?? INDICES);
   const [changedElsewhere, setChangedElsewhere] = useState(false);
   const [dirty, setDirty] = useState(false);
   const planKey = a.plan?.at ?? "none";
@@ -116,6 +124,7 @@ function AccountDay({ a, day, admin, onChange }: { a: DayAccount; day: Day; admi
     setCapital(base.capital ? String(base.capital) : "");
     setLoss(base.dailyLossLimit ? String(base.dailyLossLimit) : "");
     setChoice(initial());
+    setIndices(a.underlyings ?? INDICES);
     setDirty(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [planKey]);
@@ -125,6 +134,7 @@ function AccountDay({ a, day, admin, onChange }: { a: DayAccount; day: Day; admi
     mutationFn: () => postJson<unknown>(`/api/execution/accounts/${a.id}/day-plan`, {
       capital: cap, dailyLossLimit: lim,
       live: names.filter((n) => pick(n) === "LIVE"), paper: names.filter((n) => pick(n) === "PAPER"),
+      underlyings: indices,
     }),
     onSuccess: () => { setDirty(false); setChangedElsewhere(false); onChange(); },
   });
@@ -163,6 +173,12 @@ function AccountDay({ a, day, admin, onChange }: { a: DayAccount; day: Day; admi
             {" "}{rupees(a.plan.dailyLossLimit)}, LIVE {a.plan.live.join(", ") || "none"}.</p>
             : <p className="text-sm text-warn">No plan for today: this account trades PAPER until you confirm one.</p>}
           <p className="text-xs text-muted">The plan also becomes the account's capital, loss limit and strategies from now on.</p>
+          {a.pool && <p className="rounded border border-accent/40 bg-accent/5 px-2 py-1 text-xs">
+            <b>Small-account pool</b> (capital under {rupees(a.pool.belowEquity)}): the capital is not split between
+            strategies. The first LIVE signal takes what is free, sized so its stop risks at most {rupees(a.pool.maxRisk)}
+            ({a.pool.maxRiskPct} %); at most {a.pool.maxOpen} open
+            {a.pool.lowPriority.length > 0 ? `; ${a.pool.lowPriority.join(", ")} only while ${a.pool.lowPriorityFreePct} % is free` : ""}.
+          </p>}
           {changedElsewhere && <p role="status" className="text-xs text-warn">The plan was changed (here or on another
             device): the form now shows it; your unsaved edits were replaced.</p>}
           {a.canEdit ? (
@@ -179,6 +195,11 @@ function AccountDay({ a, day, admin, onChange }: { a: DayAccount; day: Day; admi
               </div>
               {Number.isFinite(cap) && Number.isFinite(lim) && lim > cap && <p className="text-xs text-down">The loss limit
                 cannot be more than the capital.</p>}
+              <div>
+                <p className="mb-1 text-xs text-muted">Indices to trade</p>
+                <IndexPicker value={indices} traded={a.setIndices} onChange={edit(setIndices)}
+                  disabled={(ix) => a.tightenOnly && !(a.underlyings ?? INDICES).includes(ix) ? "no index is added after 09:15" : null} />
+              </div>
               <div className="space-y-2">
                 {names.map((n) => (
                   <fieldset key={n} className="rounded border border-line px-3 py-2">
