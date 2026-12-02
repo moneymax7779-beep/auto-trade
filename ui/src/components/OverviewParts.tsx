@@ -1,9 +1,9 @@
 import { useQueries, useQuery } from "@tanstack/react-query";
 import { type ReactNode, useState } from "react";
 import { Link } from "react-router";
-import { get, parseSide, rupees, type Equity, type ExecutionAccount, type PositionRow, type Status, type StrategyView } from "../api";
+import { get, parseSide, rupees, type Equity, type ExecutionAccount, type LiveBook, type PositionRow, type Status, type StrategyView } from "../api";
 import { bookQuery } from "./LiveBookPanel";
-import { tradeGroups } from "./LivePositions";
+import { filled, resultPct, tradeGroups } from "./LivePositions";
 import { useDayContext } from "./DayContextPanels";
 import { usePcr } from "./PcrPanel";
 import { splitDecisionKey, STRATEGY_INFO } from "./strategies";
@@ -23,6 +23,22 @@ const signedPct = (v: number | null | undefined, d = 1) =>
 const ORDER = ["NIFTY", "SENSEX", "BANKNIFTY"];
 const byOrder = (a: string, b: string) => (ORDER.indexOf(a) < 0 ? 9 : ORDER.indexOf(a)) - (ORDER.indexOf(b) < 0 ? 9 : ORDER.indexOf(b)) || a.localeCompare(b);
 const stratId = (s: string | undefined) => (s ?? "").split("@")[0];
+/** Java prints a whole minute without its seconds ("10:05"): as HH:mm:ss, so times sort and line up (review 2 Dec 2026) */
+const hms = (t: string) => (/^\d\d:\d\d$/.test(t) ? `${t}:00` : t);
+/** "2026-10-07" → "7 Oct" */
+const shortDate = (d: string) => new Date(`${d}T00:00:00Z`).toLocaleDateString("en-IN", { day: "numeric", month: "short", timeZone: "UTC" });
+/** ₹ in lakhs or crores for an axis (₹19,50,000 → ₹19.5 L) */
+const lakhs = (v: number) => (Math.abs(v) >= 1e7 ? `₹${(v / 1e7).toFixed(2)} Cr` : Math.abs(v) >= 1e5 ? `₹${(v / 1e5).toFixed(1)} L` : rupees(v));
+
+/**
+ * The live set's equity now (review 2 Dec 2026): what it started with plus what it realised, and today's P&L on its own
+ * running day. An equity-mode risk file sizes with that (the session's capital); a fixed-capital one sizes with its fixed
+ * capital, which is not its equity.
+ */
+export function equityNow(e: Equity, s: Status | undefined, own: boolean): number {
+  const base = e.equityMode ? (own ? s?.capital ?? e.equity : e.equity) : e.startingCapital + e.realisedNet;
+  return base + (own ? s?.dayPnl ?? 0 : 0);
+}
 
 /** A strategy's early / confirm / runner scores where it has them (ECR), beside its stages. */
 function scoreText(id: string, v: StrategyView) {
@@ -97,8 +113,9 @@ function Kpi({ label, value, sub, bar, barTone = "bg-accent", tone }: { label: s
 /** Real-money accounts and their books today (shared with the book panels: the same queries). */
 export function useLiveBooks() {
   const accounts = useQuery({ queryKey: ["exec-accounts"], queryFn: () => get<ExecutionAccount[]>("/api/execution/accounts"), refetchInterval: 30_000 });
-  // every LIVE account, as the book panels below list them (a LIVE account disabled mid-day can still hold positions)
-  const live = (accounts.data ?? []).filter((a) => a.mode === "LIVE");
+  // every LIVE account, as the book panels below list them (a LIVE account disabled mid-day can still hold positions), and
+  // one switched out of LIVE today that traded real money before (review 2 Dec 2026: its real P&L dropped out)
+  const live = (accounts.data ?? []).filter((a) => a.mode === "LIVE" || (a.today?.liveTrades ?? 0) + (a.today?.liveOpen ?? 0) > 0);
   const books = useQueries({ queries: live.map((a) => bookQuery(a.id)) });
   return { accounts, live, books: live.map((a, i) => ({ account: a, book: books[i]?.data })) };
 }
@@ -109,36 +126,44 @@ export function KpiRow({ s, equity }: { s: Status; equity?: Equity }) {
   const byIndex = ORDER.map((u) => ({ u, net: positions.filter((p) => p.underlying === u).reduce((a, p) => a + p.net, 0) }))
     .filter((x) => positions.some((p) => p.underlying === x.u));
   // trades as the index pages count them: a straddle's two legs are one trade
-  const closedTrades = tradeGroups(s.closedPositions ?? []), openTrades = tradeGroups(s.openPositions ?? []);
-  const won = closedTrades.filter((t) => t.net > 0).length;
+  // an entry that never filled is no trade (review 2 Dec 2026: it counted as a loss); a flat one is neither won nor lost
+  const closedTrades = tradeGroups((s.closedPositions ?? []).filter(filled)), openTrades = tradeGroups(s.openPositions ?? []);
+  const won = closedTrades.filter((t) => t.net > 0).length, lost = closedTrades.filter((t) => t.net < 0).length;
+  const flat = closedTrades.length - won - lost;
   const own = liveSetDay(s, equity);
-  const day = own ? s.dayPnl ?? 0 : 0;
+  const replay = s.mode === "PAPER_REPLAY";
   // a replay (or another account's session) never moves the live set's equity
-  const equityNow = equity ? (own ? (s.capital ?? equity.equity) + day : equity.equity) : null;
-  const high = equity ? Math.max(equity.startingCapital, ...(equity.days ?? []).map((d) => d.equityAfter), equityNow ?? 0) : null;
-  const fromStart = equity && equityNow != null ? (equityNow / equity.startingCapital - 1) * 100 : null;
-  const fromHigh = high && equityNow != null ? (equityNow / high - 1) * 100 : null;
-  const realToday = books.reduce((a, b) => a + (b.book ? b.book.summary.realisedToday + b.book.summary.openPnl : 0), 0);
+  const now = equity ? equityNow(equity, s, own) : null;
+  const high = equity ? Math.max(equity.startingCapital, ...(equity.days ?? []).map((d) => d.equityAfter), now ?? 0) : null;
+  const fromStart = equity && now != null ? (now / equity.startingCapital - 1) * 100 : null;
+  const fromHigh = high && now != null ? (now / high - 1) * 100 : null;
+  // real money only: a LIVE account's book; for one switched out of LIVE today, the part it entered with a LIVE intent
+  // (closed) and its book's open positions while it still holds LIVE ones
+  const realPart = (a: ExecutionAccount, b: LiveBook["summary"]) => a.mode === "LIVE" ? b.realisedToday + b.openPnl
+    : (a.today?.liveNet ?? 0) + ((a.today?.liveOpen ?? 0) > 0 ? b.openPnl : 0);
+  const holdsReal = (a: ExecutionAccount) => a.mode === "LIVE" || (a.today?.liveOpen ?? 0) > 0;
+  const realToday = books.reduce((a, b) => a + (b.book ? realPart(b.account, b.book.summary) : 0), 0);
   const realKnown = books.length > 0 && books.every((b) => b.book);
-  const realRisk = books.reduce((a, b) => a + (b.book?.summary.atRisk ?? 0), 0);
-  const realOpen = books.reduce((a, b) => a + (b.book?.open.length ?? 0), 0);
+  const realRisk = books.reduce((a, b) => a + (b.book && holdsReal(b.account) ? b.book.summary.atRisk : 0), 0);
+  const realOpen = books.reduce((a, b) => a + (b.book && holdsReal(b.account) ? b.book.open.length : 0), 0);
   const limit = s.dailyLossLimit ?? equity?.dailyLossLimit;
   const used = limit ? (Math.max(0, -(s.dayPnl ?? 0)) / limit) * 100 : null;
   return (
     <section aria-label="Key numbers" className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 xl:grid-cols-6">
-      <Kpi label={`Equity · ${equity?.account ?? "live set"}`} value={equityNow != null ? rupees(equityNow) : "–"}
-        sub={<><span className={fromStart != null && fromStart < 0 ? "text-down" : "text-up"}>{signedPct(fromStart)}</span>{equity?.equityFrom ? ` since ${equity.equityFrom.slice(5)}` : ""}
+      <Kpi label={`Equity · ${equity?.account ?? "live set"}`} value={now != null ? rupees(now) : "–"}
+        sub={<><span className={fromStart == null ? "" : fromStart < 0 ? "text-down" : "text-up"}>{signedPct(fromStart)}</span>{equity?.equityFrom ? ` since ${shortDate(equity.equityFrom)}` : ""}
           {" · "}from its high <span className={fromHigh != null && fromHigh < -0.05 ? "text-down" : ""}>{signedPct(fromHigh)}</span></>} />
       <Kpi label={own ? "Day P&L · live set (net)" : `Day P&L · ${s.mode === "PAPER_REPLAY" ? "replay" : s.account ?? "session"} (net)`} value={<Pnl value={s.dayPnl ?? 0} />}
         sub={byIndex.length ? byIndex.map((x) => `${x.u} ${x.net >= 0 ? "+" : "−"}${rupees(Math.abs(x.net)).slice(1)}`).join(" · ") : "no trades yet"} />
       <Kpi label={`Real money today · ${live.length} LIVE`} value={live.length === 0 ? "–" : realKnown ? <Pnl value={realToday} /> : "…"}
         sub={live.length ? live.map((a) => a.name).join(" · ") : "no LIVE account"} />
       <Kpi label="Open risk · real money (to the stops)" value={live.length === 0 ? "–" : rupees(realRisk)}
-        sub={`${realOpen} open real · ${openTrades.length} open in the session`} />
-      <Kpi label="Daily loss limit used" value={used != null ? `${used.toFixed(0)} %` : "–"} bar={used} barTone={used != null && used >= 75 ? "bg-down" : "bg-warn"}
+        sub={`${realOpen} real position${realOpen === 1 ? "" : "s"} · ${openTrades.length} open in the ${replay ? "replay" : "session"}`} />
+      {/* a replay's own figures say so (review 2 Dec 2026: they sat unlabelled beside the live set's equity) */}
+      <Kpi label={`Daily loss limit used${replay ? " · replay" : ""}`} value={used != null ? `${used.toFixed(0)} %` : "–"} bar={used} barTone={used != null && used >= 75 ? "bg-down" : "bg-warn"}
         sub={limit ? `of ${rupees(limit)}${(s.dayPnl ?? 0) < 0 ? ` · lost ${rupees(-(s.dayPnl ?? 0))}` : ""}` : undefined} />
-      <Kpi label="Trades today" value={`${closedTrades.length + openTrades.length}`}
-        sub={closedTrades.length ? `${won} won · ${closedTrades.length - won} lost · ${openTrades.length} open` : `${openTrades.length} open`}
+      <Kpi label={replay ? "Trades · replay" : "Trades today"} value={`${closedTrades.length + openTrades.length}`}
+        sub={closedTrades.length ? `${won} won · ${lost} lost${flat ? ` · ${flat} flat` : ""} · ${openTrades.length} open` : `${openTrades.length} open`}
         bar={closedTrades.length ? (won / closedTrades.length) * 100 : null} barTone="bg-up" />
     </section>
   );
@@ -154,14 +179,15 @@ export function EquityCurvePanel({ today }: { today?: Status }) {
   if (q.error) return <ErrorNote error={q.error} />;
   const e = { ...q.data!, days: q.data?.days ?? [] };
   const own = liveSetDay(today, e);
+  // the sizing line's capital (a fixed-capital risk file's is fixed); the curve is the equity (review 2 Dec 2026)
   const capital = own ? today?.capital ?? e.equity : e.equity;
   const points = [{ date: e.equityFrom ?? "start", v: e.startingCapital }, ...e.days.map((d) => ({ date: d.date, v: d.equityAfter }))];
   // the live set's running day only (a replay's capital and P&L are its own)
-  if (own && today?.date) points.push({ date: `${today.date} now`, v: capital + (today.dayPnl ?? 0) });
+  if (own && today?.date) points.push({ date: `${today.date} now`, v: equityNow(e, today, own) });
   let peak = -Infinity;
   const dd = points.map((p) => { peak = Math.max(peak, p.v); return peak > 0 ? (p.v / peak - 1) * 100 : 0; });
   const maxDd = Math.min(0, ...dd), maxAt = points[dd.indexOf(maxDd)]?.date;
-  const W = 1000, H = 300, L = 70, R = 990, T = 12, B = 220, DT = 236, DB = 290;
+  const W = 1000, H = 300, L = 12, R = 990, T = 12, B = 220, DT = 236, DB = 290;
   const lo = Math.min(...points.map((p) => p.v)), hi = Math.max(...points.map((p) => p.v));
   const pad = (hi - lo) * 0.08 || hi * 0.05 || 1;
   const X = (i: number) => L + (points.length > 1 ? i / (points.length - 1) : 0.5) * (R - L);
@@ -188,10 +214,12 @@ export function EquityCurvePanel({ today }: { today?: Status }) {
           <polyline points={line} fill="none" stroke="var(--color-accent)" strokeWidth={2.2} />
           {points.length <= 60 && points.map((p, i) => <circle key={i} cx={X(i)} cy={Y(p.v)} r={2.2} fill="var(--color-accent)" />)}
         </svg>
+        {/* each gridline's value sits on its line, inside the plot (review 2 Dec 2026: a left gutter in % of the width
+            was narrower than "₹19,50,000" on a phone and the labels ran into the curve) */}
         {ticks.map((v, i) => (
-          <div key={i} className="num absolute left-0 w-[6.5%] -translate-y-1/2 text-right text-[11px] text-muted" style={{ top: `${(Y(v) / H) * 100}%` }}>{rupees(v)}</div>
+          <div key={i} className="num absolute -translate-y-full rounded bg-panel/80 px-1 text-[11px] leading-tight text-muted" style={{ left: `${(L / W) * 100}%`, top: `${(Y(v) / H) * 100}%` }}>{lakhs(v)}</div>
         ))}
-        <div className="absolute text-[11px] text-down" style={{ left: "7.5%", top: `${(DT / H) * 100 + 1}%` }}>{maxDd < 0 ? <>drawdown · largest {maxDd.toFixed(1)} %{maxAt ? ` (${maxAt})` : ""}</> : "no drawdown"}</div>
+        <div className="absolute text-[11px] text-down" style={{ left: `${(L / W) * 100}%`, top: `${(DT / H) * 100 + 1}%` }}>{maxDd < 0 ? <>drawdown · largest {maxDd.toFixed(1)} %{maxAt ? ` (${maxAt})` : ""}</> : "no drawdown"}</div>
         {/* the first and last sessions' dates under the curve (points are sessions, not calendar days) */}
         <div className="num absolute bottom-0 text-[11px] text-muted" style={{ left: `${(L / W) * 100}%` }}>{points[0].date}</div>
         <div className="num absolute bottom-0 -translate-x-full whitespace-nowrap text-[11px] text-muted" style={{ left: `${(R / W) * 100}%` }}>{points.at(-1)!.date}</div>
@@ -249,7 +277,7 @@ function IndexCard({ u, view, date, live, pnl, traded, until }: { u: string; vie
         {ctx?.expiry && <span>{ctx.expiry.expiryDay ? "EXPIRY DAY" : `${ctx.expiry.expiry.slice(5)} · ${ctx.expiry.calendarDays} d`}</span>}
         {iv != null && <span>IV {nf(Number(iv), 1)} %</span>}
         {pcrNow != null && <span>PCR {nf(pcrNow)}</span>}
-        <span>{traded ? <>P&L <Pnl value={pnl} /></> : "not traded"}</span>
+        <span>{traded ? <>{until ? "replay " : ""}P&L <Pnl value={pnl} /></> : "no trades"}</span>
       </div>
     </Link>
   );
@@ -264,7 +292,7 @@ export function IndexCards({ s }: { s: Status }) {
       {list.map((u) => {
         const mine = positions.filter((p) => p.underlying === u);
         const until = s.mode === "PAPER_REPLAY" ? (s.lastEvent ? s.lastEvent.slice(0, 8).padEnd(8, ":00").slice(0, 8) : "09:00:00") : undefined;
-        return <IndexCard key={u} u={u} view={view(u)} date={s.date} live={s.status === "RUNNING"} traded={view(u) != null} until={until}
+        return <IndexCard key={u} u={u} view={view(u)} date={s.date} live={s.status === "RUNNING"} traded={mine.some(filled)} until={until}
           pnl={mine.length ? mine.reduce((a, p) => a + p.net, 0) : 0} />;
       })}
     </section>
@@ -304,7 +332,10 @@ export function BooksTable() {
                   <td><span className={`rounded px-1.5 py-0.5 text-[11px] font-bold ${a.mode === "LIVE" ? "bg-down/10 text-down" : "bg-accent/10 text-accent"}`}>{a.mode}</span>
                     {!a.enabled && <span className="ml-1 text-[11px] text-muted">disabled</span>}</td>
                   <td className="text-xs text-muted">{a.connection ?? "–"}</td>
-                  <td className="text-right"><Pnl value={realised} /></td>
+                  <td className="text-right"><Pnl value={realised} />
+                    {/* switched out of LIVE today: the real-money part of its day, never added to paper unsaid (review 2 Dec 2026) */}
+                    {a.mode !== "LIVE" && (a.today?.liveTrades ?? 0) + (a.today?.liveOpen ?? 0) > 0
+                      && <div className="text-[11px] text-down">of which LIVE <Pnl value={a.today!.liveNet} /></div>}</td>
                   <td className="text-right">{b ? <Pnl value={b.summary.openPnl} /> : <span className="text-muted">–</span>}</td>
                   <td className="num text-right">{open ?? "–"}</td>
                   <td className="num text-right">{b ? rupees(b.summary.atRisk) : "–"}</td>
@@ -334,7 +365,7 @@ export function StrategyTable({ s }: { s: Status }) {
     const cells = underlyings.map((u) => entries.find((e) => e.strategy === id && e.underlying === u)?.view);
     const active = cells.some((v) => v && (!QUIET_STAGES.has(parseSide(v.CE).stage) || !QUIET_STAGES.has(parseSide(v.PE).stage)));
     const openOnes = mine.filter((p) => p.quantity > 0);
-    return { id, cells, trades: tradeGroups(mine).length, net: mine.reduce((a, p) => a + p.net, 0), active, open: openOnes.length > 0,
+    return { id, cells, trades: tradeGroups(mine.filter(filled)).length, net: mine.reduce((a, p) => a + p.net, 0), active, open: openOnes.length > 0,
       openText: openOnes.map((p) => `${p.symbol.split(" ").slice(0, 3).join(" ")}${p.premiumPaid ? ` on ${rupees(p.premiumPaid)}` : ""}`).join(" + "),
       time: cells.find((v) => v)?.time };
   }).sort((a, b) => Number(b.open) - Number(a.open) || Number(b.active) - Number(a.active) || b.trades - a.trades || a.id.localeCompare(b.id));
@@ -378,18 +409,21 @@ export function EventStream({ s }: { s: Status }) {
   const [show, setShow] = useState({ buy: true, exit: true, refusal: true });
   const all: Event[] = [];
   const pos: PositionRow[] = [...(s.openPositions ?? []), ...(s.closedPositions ?? [])];
-  for (const p of pos) {
+  // an entry that never filled bought nothing: no BUY and no EXIT (review 2 Dec 2026)
+  for (const p of pos.filter(filled)) {
     const name = p.symbol.split(" ").slice(0, 3).join(" ");
-    if (p.opened) all.push({ t: p.opened.slice(-8), kind: "buy", what: `BUY ${name}`, detail: `${STRATEGY_INFO[stratId(p.strategy)]?.short ?? p.strategy ?? ""} · ${nf(p.averageCost)}` });
+    const short = p.direction === "SHORT";
+    if (p.opened) all.push({ t: hms(p.opened.slice(-8)), kind: "buy", what: `${short ? "SELL" : "BUY"} ${name}`, detail: `${STRATEGY_INFO[stratId(p.strategy)]?.short ?? p.strategy ?? ""} · ${nf(p.averageCost)}` });
     if (p.closed) {
-      const pct = p.exitPrice != null && p.averageCost > 0 ? (p.exitPrice / p.averageCost - 1) * 100 : null;
-      all.push({ t: p.closed.slice(-8), kind: "exit", what: `EXIT ${name}`,
+      const pct = p.exitPrice != null ? resultPct({ value: p.exitPrice, paid: p.averageCost, short }) : null;
+      all.push({ t: hms(p.closed.slice(-8)), kind: "exit", what: `${short ? "COVER" : "EXIT"} ${name}`,
         detail: `${STRATEGY_INFO[stratId(p.strategy)]?.short ?? p.strategy ?? ""} · ${nf(p.exitPrice)} · ${(p.exitReason ?? "").toLowerCase().replace(/_/g, " ")}${pct != null ? ` · ${signedPct(pct)}` : ""}` });
     }
   }
   for (const r of s.recentRejections ?? []) {
-    const m = /^(\d\d:\d\d:\d\d)\s+(.*)$/.exec(r);
-    all.push({ t: m ? m[1] : "", kind: "refusal", what: "Refused", detail: m ? m[2] : r });
+    // the server stamps HH:mm:ss, or HH:mm on a whole minute (Java's LocalTime)
+    const m = /^(\d\d:\d\d(?::\d\d)?)\s+(.*)$/.exec(r);
+    all.push({ t: m ? hms(m[1]) : "", kind: "refusal", what: "Refused", detail: m ? m[2] : r });
   }
   // every refusal the server keeps (its last 20) and the day's fills: nothing is cut but the oldest fills past 100
   const shown = all.filter((e) => show[e.kind]).sort((a, b) => b.t.localeCompare(a.t)).slice(0, 100);

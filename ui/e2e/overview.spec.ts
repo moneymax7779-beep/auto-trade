@@ -66,13 +66,16 @@ test.describe("desktop", () => {
     await expect(bar).toContainText("0.4 s");
     await expect(bar.getByRole("button", { name: "Kill switch" })).toBeVisible();
     await expect(bar.getByRole("button", { name: "Exit all" })).toBeVisible();
+    // the header (and its More menu) stacks above the sticky system bar (review 2 Dec 2026: the menu slid under it)
+    const z = await page.evaluate(() => [document.querySelector("header"), document.querySelector('section[aria-label="System"]')]
+      .map((e) => Number(getComputedStyle(e!).zIndex)));
+    expect(z[0]).toBeGreaterThan(z[1]);
 
     const kpis = page.getByRole("region", { name: "Key numbers" });
     await expect(kpis).toContainText("₹19,99,110");                    // 18.9 L capital + 1,09,110 today
-    await expect(kpis).toContainText("+299.8 % since 10-07");            // from 5 L on 7 Oct
+    await expect(kpis).toContainText("+299.8 % since 7 Oct");            // from 5 L on 7 Oct
     await expect(kpis).toContainText("from its high +0.0 %");           // today is the new high (19.99 L > 19.5 L)
     await expect(kpis).toContainText("NIFTY +1,09,110");
-    await expect(kpis).toContainText("2 won · 0 lost");
     await expect(kpis).toContainText("Real money today · 1 LIVE");
     await expect(kpis).toContainText("−₹3,149");                        // ZERODHA-1: realised −946 + open −2,203.50
     await expect(kpis).toContainText("₹11,407");                        // its open risk to the stops
@@ -109,6 +112,50 @@ test.describe("replay", () => {
     await expect(kpis).toContainText("Day P&L · replay (net)");
     await expect(page.getByText(/drawdown · largest -3\.1 % \(2026-11-27\)/)).toBeVisible();   // no replay point on the curve
     await expect(page.getByText("capital next session ₹18,90,000", { exact: false })).toBeVisible();
+    // the replay's own figures say so, and its index cards know only what the clock knew (PCR 1.05 at 09:15, not 0.65 at 14:13)
+    await expect(kpis).toContainText("Daily loss limit used · replay");
+    await expect(kpis).toContainText("Trades · replay");
+    const indices = page.getByRole("region", { name: "Indices" });
+    await expect(indices).toContainText("PCR 1.05");
+    await expect(indices).not.toContainText("0.65");
+    await expect(indices).toContainText("replay P&L");
+    expect(errors).toEqual([]);
+  });
+
+  test("a fixed-capital risk file: equity is start + realised, not the fixed capital", async ({ page }) => {
+    const errors = await overview(page, { capital: 500000 });
+    await page.route("**/api/equity", (r) => r.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({
+      account: "PAPER-1", riskVersion: "paper-risk.v9", equityMode: false, startingCapital: 500000, equityFrom: "2026-10-07",
+      realisedNet: 1390000, equity: 500000, budgetScale: 1, dailyLossLimit: 100000, asOf: DAY,
+      days: [{ date: "2026-11-26", equityBefore: 1700000, net: 250000, equityAfter: 1950000 }, { date: "2026-11-27", equityBefore: 1950000, net: -60000, equityAfter: 1890000 }] }) }));
+    await page.goto("/live");
+    const kpis = page.getByRole("region", { name: "Key numbers" });
+    await expect(kpis).toContainText("₹19,99,110");                     // 5 L + 13.9 L realised + 1,09,110 today, not 5 L + today
+    await expect(page.getByText(/drawdown · largest -3\.1 % \(2026-11-27\)/)).toBeVisible();   // no fall to 5 L on the curve
+    await expect(page.getByText("capital this session ₹5,00,000", { exact: false })).toBeVisible();   // sizing stays fixed
+    expect(errors).toEqual([]);
+  });
+
+  test("events and counts: an unfilled entry is no trade, a whole-minute refusal keeps its time, a short reads SELL", async ({ page }) => {
+    const errors = await overview(page, {
+      closedPositions: [POS({}),
+        POS({ symbol: "NIFTY 25600 CE 08 DEC 26", side: "CE", quantity: 0, boughtQuantity: 0, net: 0, exitReason: "ENTRY_NOT_FILLED", exitPrice: null, opened: "10:05", closed: "10:06" }),
+        POS({ symbol: "NIFTY 26000 CE 08 DEC 26", side: "CE", direction: "SHORT", averageCost: 100, exitPrice: 80, net: 1300, opened: "12:00", closed: "12:30:10", exitReason: "TARGET" })],
+      recentRejections: ["10:05 SENSEX ma-cross ENTER CE: whole-minute refusal", "09:59:59 NIFTY ma-cross ENTER PE: earlier refusal"],
+    });
+    await page.goto("/live");
+    const kpis = page.getByRole("region", { name: "Key numbers" });
+    await expect(kpis).toContainText("2 won · 0 lost · 0 open");        // the unfilled entry is neither a trade nor a loss
+    const stream = page.getByText("Event stream").locator("xpath=ancestor::section[1]");
+    await expect(stream).toContainText("SELL NIFTY 26000 CE");
+    await expect(stream).toContainText("COVER NIFTY 26000 CE");
+    await expect(stream).toContainText("+20.0 %");                        // sold at 100, bought back at 80
+    await expect(stream).not.toContainText("NIFTY 25600 CE");             // never filled: no BUY, no EXIT
+    const lines = await stream.locator("li").allTextContents();
+    const whole = lines.findIndex((l) => l.includes("whole-minute refusal")), earlier = lines.findIndex((l) => l.includes("earlier refusal"));
+    expect(lines[whole]).toContain("10:05:00");
+    expect(whole).toBeGreaterThanOrEqual(0);
+    expect(whole).toBeLessThan(earlier);                                  // 10:05:00 is newer than 09:59:59
     expect(errors).toEqual([]);
   });
 });

@@ -123,9 +123,9 @@ const toneText = { up: "text-up", down: "text-down", warn: "text-warn", muted: "
 function Kpi({ label, value, sub, tone: t = "plain", onClick, title }: { label: string; value: string; sub?: ReactNode;
   tone?: keyof typeof toneText; onClick?: () => void; title?: string }) {
   const body = <>
-    <div className="text-xs text-muted">{label}</div>
-    <div className={`num mt-0.5 truncate text-xl font-semibold ${toneText[t]}`}>{value}</div>
-    {sub != null && <div className="mt-0.5 truncate text-xs text-muted">{sub}</div>}
+    <span className="block text-xs text-muted">{label}</span>
+    <span className={`num mt-0.5 block truncate text-xl font-semibold ${toneText[t]}`}>{value}</span>
+    {sub != null && <span className="mt-0.5 block truncate text-xs text-muted">{sub}</span>}
   </>;
   const box = "min-w-0 rounded-lg border border-line bg-panel px-3.5 py-2.5 text-left";
   return onClick ? <button type="button" title={title} onClick={onClick} className={`${box} hover:border-accent/60`}>{body}</button>
@@ -134,15 +134,17 @@ function Kpi({ label, value, sub, tone: t = "plain", onClick, title }: { label: 
 
 /** What a trader checks first, across every account: real money today, paper today, what is open, logins, what needs a hand. */
 function AccountTotals({ rows, killed, onAttention }: { rows: ExecutionAccount[]; killed: Set<number>; onAttention: () => void }) {
-  // review 2 Dec 2026: a disabled LIVE account places no order and its capital is not at work
-  const live = rows.filter((a) => a.mode === "LIVE" && a.enabled);
+  // review 2 Dec 2026: a disabled LIVE account places no order and its capital is not at work; in a daily-switch
+  // workspace only today's LIVE broker trades real money (its other LIVE-eligible accounts do not)
+  const eligible = rows.filter((a) => a.mode === "LIVE" && a.enabled);
+  const live = eligible.filter((a) => a.dayRole == null || a.dayRole === "LIVE");
   const b = dayTotals(rows);
   const issues = rows.flatMap((a) => issuesOf(a, killed).map((t) => `${a.name}: ${t}`));
   const hasBooks = rows.some((a) => a.today);
   // real-money figures only where real money can trade (11 Nov 2026: a paper-only account showed "LIVE today ₹0" and
   // "LIVE-eligible capital ₹0"); paper-only shows its capital instead
-  const anyLive = live.length > 0 || b.liveTrades + b.liveOpen > 0;
-  const brokers = rows.filter((a) => a.enabled && a.broker !== "PAPER" && a.paperOf == null);
+  const anyLive = eligible.length > 0 || b.liveTrades + b.liveOpen > 0;
+  const brokers = rows.filter((a) => a.enabled && a.broker !== "PAPER" && a.paperOf == null && !a.mirrorOf);
   const loggedIn = brokers.filter((a) => a.connection === "ACTIVE").length;
   // an IDLE account (a workspace's broker that is not today's) needs no login today: no warning for it (as issuesOf)
   const missing = brokers.filter((a) => a.connection !== "ACTIVE" && a.lastTurn?.state !== "IDLE").length;
@@ -156,8 +158,9 @@ function AccountTotals({ rows, killed, onAttention }: { rows: ExecutionAccount[]
       {anyLive ? <>
         <Kpi label="Real money today" value={hasBooks ? signed(b.liveNet) : "–"} tone={tone(b.liveNet)}
           sub={`${b.liveTrades} closed · ${b.liveOpen} open`} />
-        <Kpi label={`LIVE-eligible capital · ${plural(live.length, "account")}`} value={rupees(live.reduce((s, a) => s + a.allocatedCapital, 0))}
-          sub={live.map((a) => a.name).join(" · ") || "–"} />
+        <Kpi label={`Real-money capital today · ${plural(live.length, "account")}`} value={rupees(live.reduce((s, a) => s + a.allocatedCapital, 0))}
+          sub={live.map((a) => a.name).join(" · ") || "no account trades real money today"}
+          title={eligible.length > live.length ? `LIVE-eligible but not today's broker: ${eligible.filter((a) => !live.includes(a)).map((a) => a.name).join(", ")}` : undefined} />
         <Kpi label={`${paperLabel} today`} value={hasBooks ? signed(b.net - b.liveNet) : "–"} tone={tone(b.net - b.liveNet)}
           sub={`${b.trades - b.liveTrades} closed · ${b.open - b.liveOpen} open`} />
         <Kpi label="Open positions" value={hasBooks ? `${b.liveOpen} · ${b.open - b.liveOpen}` : "–"}
@@ -166,7 +169,7 @@ function AccountTotals({ rows, killed, onAttention }: { rows: ExecutionAccount[]
         <Kpi label={`Today, ${paperLabel.toLowerCase()}`} value={hasBooks ? signed(b.net) : "–"} tone={tone(b.net)}
           sub={`${b.trades} closed`} />
         {/* a paper twin mirrors its real account's capital: counted once */}
-        <Kpi label="Capital" value={rupees(rows.filter((a) => a.enabled && a.paperOf == null).reduce((s, a) => s + a.allocatedCapital, 0))}
+        <Kpi label="Capital" value={rupees(rows.filter((a) => a.enabled && a.paperOf == null && !a.mirrorOf).reduce((s, a) => s + a.allocatedCapital, 0))}
           sub="enabled accounts" />
         <Kpi label="Open positions" value={hasBooks ? String(b.open) : "–"} tone={b.open > 0 ? "warn" : "muted"} />
       </>}
@@ -401,7 +404,10 @@ function Drawer({ label, onClose, children }: { label: string; onClose: () => vo
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const back = document.activeElement as HTMLElement | null;
-    ref.current?.focus();
+    // a field that took focus as the drawer opened (the Kill reason) keeps it (review 2 Dec 2026: typing went nowhere)
+    if (!ref.current?.contains(document.activeElement)) ref.current?.focus();
+    const scroll = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
     const key = (e: KeyboardEvent) => {
       const box = ref.current;
       if (!box) return;
@@ -421,7 +427,7 @@ function Drawer({ label, onClose, children }: { label: string; onClose: () => vo
       }
     };
     window.addEventListener("keydown", key);
-    return () => { window.removeEventListener("keydown", key); back?.focus?.(); };
+    return () => { window.removeEventListener("keydown", key); document.body.style.overflow = scroll; back?.focus?.({ preventScroll: true }); };
   }, [onClose]);
   return (
     <>
@@ -469,7 +475,8 @@ export function AccountsPage() {
   const [search, setSearch] = useState("");
   const navigate = useNavigate();
   const { select: selectWorkspace } = useWorkspace();
-  const [message, setMessage] = useState<{ ok: boolean; text: string } | null>(null);
+  // a result names its account: it shows in that account's drawer, never in another's (review 2 Dec 2026)
+  const [message, setMessage] = useState<{ ok: boolean; text: string; account?: number } | null>(null);
   const [rawAudit, setRawAudit] = useState(false);
   const [addRequest, setAddRequest] = useState(0);
   const phone = usePhone();
@@ -477,16 +484,26 @@ export function AccountsPage() {
     if (!discardOk()) return;
     dirty.current = false; setOpenAccount(null); setAction(null);
   }, []);
+  const openRef = useRef<number | null>(null);
+  openRef.current = openAccount;
+  // the open account gone from the list (removed, or no longer the caller's): close its drawer for good, so it does not
+  // come back by itself, flatten confirm and all, if the account reappears
+  useEffect(() => {
+    if (openAccount != null && accounts.data && !accounts.data.some((a) => a.id === openAccount)) {
+      dirty.current = false; setOpenAccount(null); setAction(null);
+    }
+  }, [accounts.data, openAccount]);
 
   const act = useMutation({
-    mutationFn: ({ path, body }: { path: string; body: unknown; done: string }) => postJson<unknown>(path, body),
+    mutationFn: ({ path, body }: { path: string; body: unknown; done: string; account?: number }) => postJson<unknown>(path, body),
     onSuccess: (data, v) => {
       const said = resultText(data);
-      setMessage({ ok: true, text: `${v.done}${said ? `: ${said}` : ""}` });
-      setAction(null);
+      setMessage({ ok: true, text: `${v.done}${said ? `: ${said}` : ""}`, account: v.account });
+      // only the drawer it was sent from closes its form (a late answer for A must not close B's)
+      if (v.account != null && v.account === openRef.current) setAction(null);
       ["exec-status", "exec-accounts", "exec-switches", "exec-audit"].forEach((k) => client.invalidateQueries({ queryKey: [k] }));
     },
-    onError: (e) => setMessage({ ok: false, text: e instanceof Error ? e.message : String(e) }),
+    onError: (e, v) => setMessage({ ok: false, text: e instanceof Error ? e.message : String(e), account: v.account }),
   });
 
   // until /me answers, nothing role-dependent is drawn (a viewer saw the "Execution worker" panel flash before)
@@ -536,8 +553,12 @@ export function AccountsPage() {
   const attention = rows.filter((a) => (issues.get(a.id) ?? []).length > 0).length;
   const real = (a: ExecutionAccount) => a.mode === "LIVE" || a.dayRole === "LIVE";
   const needle = search.trim().toLowerCase();
+  // nothing left to attend to: the filter falls back to every account (review 2 Dec 2026: one account, its login back,
+  // "No account matches" and no filter bar to undo it)
+  const showing: Show = show === "attention" && attention === 0 ? "all" : show;
+  const filtering = showing !== "all" || needle !== "";
   const visible = ordered.filter(({ a }) =>
-    (show === "all" || (show === "live" ? real(a) : show === "paper" ? !real(a) : (issues.get(a.id) ?? []).length > 0))
+    (showing === "all" || (showing === "live" ? real(a) : showing === "paper" ? !real(a) : (issues.get(a.id) ?? []).length > 0))
     && (needle === "" || [a.name, brokerName(a.broker), tenants.get(a.tenantId)?.name ?? "", a.mirrorOf ?? ""]
       .some((x) => x.toLowerCase().includes(needle))));
   // real money TODAY: a workspace account counts only on a day it is the LIVE broker (LIVE-ELIGIBLE alone places no order)
@@ -549,9 +570,10 @@ export function AccountsPage() {
     if (id !== openAccount) dirty.current = false;
     setOpenAccount(id); setAction(what);
   };
+  const say = (account?: number) => (text: string, ok: boolean) => setMessage({ ok, text, account });
   // review 2 Dec 2026: the reason is typed in the drawer, not a browser prompt
   const stopEntries = (a: ExecutionAccount, reason: string) => act.mutate({ path: "/api/execution/kill-switches",
-    body: { scope: "ACCOUNT", accountId: a.id, reason }, done: `${a.name}: entries stopped` });
+    body: { scope: "ACCOUNT", accountId: a.id, reason }, done: `${a.name}: entries stopped`, account: a.id });
   // a disabled account holding nothing can neither enter nor hold, and a mirror (V49) opens nothing of its own: no stop controls
   const stoppable = (a: ExecutionAccount) => canStop(a.tenantId) && !a.mirrorOf && (a.enabled || a.today == null || a.today.open > 0);
   const jump = (id: string) => document.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "start" });
@@ -564,6 +586,7 @@ export function AccountsPage() {
       <button className="ml-3 text-muted" onClick={() => setMessage(null)}>dismiss</button>
     </div>
   );
+  const drawerSays = opened != null && message?.account === opened.id;
 
   const rowLook = (o: Row) => {
     const flagged = (issues.get(o.a.id) ?? []).length > 0;
@@ -579,7 +602,9 @@ export function AccountsPage() {
         accounts={rows.filter((r) => r.tenantId === o.a.tenantId)} open={!folded.has(String(o.a.tenantId))}
         onToggle={() => fold(String(o.a.tenantId))} />
     : null;
-  const rowHidden = (o: Row) => openAccount !== o.a.id && ((several && folded.has(String(o.a.tenantId)))
+  // a filter or a search shows its matches in folded workspaces too (review 2 Dec 2026: "Needs attention" opened onto
+  // an empty, folded table)
+  const rowHidden = (o: Row) => openAccount !== o.a.id && ((several && !filtering && folded.has(String(o.a.tenantId)))
     || (!showDisabled && !o.a.enabled && !((o.a.today?.open ?? 0) > 0)));
   const accountCols = ([
           { key: "n", label: "Account", render: ({ a, twin }) => (
@@ -643,7 +668,7 @@ export function AccountsPage() {
           ) },
           { key: "a", label: "", render: ({ a }) => (
             <div className="flex flex-nowrap justify-end gap-1.5 whitespace-nowrap">
-              {mayAct(a.tenantId) && a.enabled && a.broker === "ZERODHA" && a.connection !== "ACTIVE" && (
+              {mayAct(a.tenantId) && (a.enabled || (a.today?.open ?? 0) > 0) && a.broker === "ZERODHA" && a.connection !== "ACTIVE" && (
                 <a className="whitespace-nowrap rounded bg-accent px-2.5 py-0.5 text-xs font-semibold text-white hover:opacity-90" target="_blank"
                   rel="noreferrer" href={`/api/execution/accounts/${a.id}/kite/login`}>Log in to Kite</a>
               )}
@@ -715,7 +740,7 @@ export function AccountsPage() {
         </section>
       )}
 
-      {opened == null && banner}
+      {!drawerSays && banner}
 
       <AccountTotals rows={rows} killed={killedAccounts} onAttention={() => { setShow("attention"); jump("acc-table"); }} />
 
@@ -734,22 +759,22 @@ export function AccountsPage() {
               : accountsNote}</div>
           </div>
         )}
-        {rows.length > 1 && (
+        {(rows.length > 1 || show !== "all" || needle !== "") && (
           <div className="mb-3 flex flex-wrap items-center gap-2">
             <input type="search" aria-label="Search accounts" placeholder="Search account, broker, workspace" value={search}
               onChange={(e) => setSearch(e.target.value)}
               className="min-h-9 w-full rounded-lg border border-line bg-bg px-3 text-sm sm:w-64" />
             <div role="group" aria-label="Show accounts" className="flex flex-wrap gap-0.5 rounded-lg bg-panel-2 p-0.5 text-xs">
               {showTabs.map(([v, label]) => (
-                <button key={v} type="button" aria-pressed={show === v} onClick={() => setShow(v)}
-                  className={`rounded-md px-2.5 py-1.5 font-semibold ${show === v ? "bg-panel text-text shadow-sm" : "text-muted hover:text-text"}`}>
+                <button key={v} type="button" aria-pressed={showing === v} onClick={() => setShow(v)}
+                  className={`rounded-md px-2.5 py-1.5 font-semibold ${showing === v ? "bg-panel text-text shadow-sm" : "text-muted hover:text-text"}`}>
                   {label}</button>
               ))}
             </div>
             {disabledCount > 0 && <label className="flex items-center gap-1 text-xs text-muted">
               <input type="checkbox" checked={showDisabled} onChange={(e) => setShowDisabled(e.target.checked)} />
               show disabled ({disabledCount})</label>}
-            {(show !== "all" || needle !== "") && <span className="text-xs text-muted">{visible.length} of {rows.length} shown</span>}
+            {filtering && <span className="text-xs text-muted">{visible.filter((o) => !rowHidden(o)).length} of {rows.length} shown</span>}
           </div>
         )}
         {!phone ? (
@@ -767,12 +792,15 @@ export function AccountsPage() {
                 <Fragment key={o.a.id}>
                   {h && <li className="pt-2">{h}</li>}
                   {!rowHidden(o) && (
-                  <li aria-label={o.a.name} onClick={(e) => { if (!(e.target as HTMLElement).closest("button, a, input, select, label")) open(o.a.id); }}
-                    className="cursor-pointer space-y-2 rounded-lg border border-line bg-panel p-3" style={rowLook(o)}>
+                  <li data-account={o.a.name} onClick={(e) => {
+                    if (!(e.target as HTMLElement).closest("button, a, input, select, label") && !window.getSelection()?.toString()) open(o.a.id);
+                  }} className="cursor-pointer space-y-2 rounded-lg border border-line bg-panel p-3" style={rowLook(o)}>
                     <div className="flex items-start justify-between gap-3">{cell("n")}<div className="num text-right">{cell("d")}</div></div>
                     {cell("st")}
                     <div className="flex items-start justify-between gap-3 text-xs">{cell("b")}
                       <span className="text-muted">Capital <span className="num text-text">{cell("cap")}</span></span></div>
+                    {/* the engine's state and a mirror's "takes none of its own" (review 2 Dec 2026: the card left them out) */}
+                    {!readOnly && <div className="border-t border-line/60 pt-1.5">{cell("e")}</div>}
                     <div className="flex justify-end">{cell("a")}</div>
                   </li>)}
                 </Fragment>
@@ -806,11 +834,13 @@ export function AccountsPage() {
       </Panel>
       </div>
 
-      {opened != null && (
+      {opened != null && (() => {
+        const stopping = action === "stop" && !killedAccounts.has(opened.id);
+        return (
         <Drawer label={`${opened.name} details`} onClose={closeDrawer}>
           {/* review 2 Dec 2026: what a flatten, a stop or a save inside the drawer did shows here, not behind the backdrop */}
-          {banner}
-          {action === "stop" && !killedAccounts.has(opened.id) && (
+          {drawerSays && banner}
+          {stopping && (
             <StopEntries key={opened.id} name={opened.name} busy={act.isPending} onCancel={() => setAction(null)}
               onStop={(reason) => stopEntries(opened, reason)} />
           )}
@@ -823,13 +853,14 @@ export function AccountsPage() {
               {/* review 24 Nov 2026: one per account, so an armed Confirm (or a reason) never carries to another account */}
               <ClickConfirm key={opened.id} label={`Flatten ${opened.name}`} busy={act.isPending} requireReason={adminOrSupport} onConfirm={(reason) =>
                 act.mutate({ path: `/api/execution/accounts/${opened.id}/flatten`, body: { confirm: "FLATTEN", reason },
-                  done: `${opened.name} flattened` })} />
+                  done: `${opened.name} flattened`, account: opened.id })} />
             </section>
           )}
           <AccountDetailPanel key={opened.id} accountId={opened.id} onClose={closeDrawer} onDirtyChange={onDirty}
             canManage={manages(opened.tenantId)} canAct={mayAct(opened.tenantId)} dailySwitch={daily(opened.tenantId)}
-            onDone={(text, ok) => setMessage({ ok, text })} />
-          {stoppable(opened) && action == null && (
+            onDone={say(opened.id)} />
+          {/* the stop bar whenever no stop or flatten form is up (an engaged switch elsewhere ends the stop form) */}
+          {stoppable(opened) && action !== "flatten" && !stopping && (
             <div className="flex flex-wrap items-center gap-2 rounded-lg border border-down/30 px-3 py-2">
               <span className="text-xs font-semibold text-down">Stop this account</span>
               {!killedAccounts.has(opened.id) && <button className="rounded border border-warn/60 px-2.5 py-1 text-xs text-warn hover:bg-warn/10"
@@ -840,7 +871,8 @@ export function AccountsPage() {
             </div>
           )}
         </Drawer>
-      )}
+        );
+      })()}
 
       {me.data?.admin && <div id="acc-strategies" className="scroll-mt-24">
         <GlobalLivePanel onDone={(text, ok) => setMessage({ ok, text })} /></div>}
@@ -859,8 +891,11 @@ export function AccountsPage() {
           <div id="acc-flatten" className="scroll-mt-24">
           <Panel title="Flatten all" collapsible="accounts-flatten">
             <p className="mb-2 text-sm text-muted">
-              Every follower account you may act on{several ? ` (${acting.map((t) => t.name).join(", ")})` : ""}: kill switch,
-              broker stops off, every open position sold.
+              {/* what the server does (review 2 Dec 2026): the admin's flatten-all covers every workspace, and only enabled
+                  accounts */}
+              Every enabled follower account {me.data?.admin ? "in every workspace" : <>you may act on{several ? ` (${acting.map((t) => t.name).join(", ")})` : ""}</>}:
+              kill switch, broker stops off, every open position sold. A disabled account still holding a position is not
+              included: flatten it from its row.
             </p>
             <ClickConfirm label="Flatten all accounts" busy={act.isPending} requireReason={adminOrSupport} onConfirm={(reason) =>
               act.mutate({ path: "/api/execution/flatten-all", body: { confirm: "FLATTEN ALL", reason }, done: "flatten all done" })} />

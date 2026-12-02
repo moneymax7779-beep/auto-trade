@@ -41,6 +41,10 @@ const AUDIT = [
 async function accounts(page: Page, me: Record<string, unknown> = { user: "owner", admin: true, tenants: [OWNER, MEMBER] }) {
   const errors: string[] = [];
   const posts: { url: string; body: unknown }[] = [];
+  // what the worker holds now: tests change it between polls (an account's login back, its details changed by someone else)
+  const server = { accounts: ACCOUNTS as Record<string, unknown>[], details: {} as Record<number, Record<string, unknown>>,
+    switches: [{ id: 7, tenantId: 2, scope: "ACCOUNT", accountId: 20, strategyId: null, instrumentKey: null, reason: "no login",
+      engagedBy: "owner", engagedAt: "2026-12-02T04:00:00Z" }] as Record<string, unknown>[] };
   page.on("pageerror", (e) => errors.push(e.message));
   const json = (body: unknown) => ({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
   await page.route("**/api/**", async (route) => {
@@ -51,25 +55,30 @@ async function accounts(page: Page, me: Record<string, unknown> = { user: "owner
       posts.push({ url: p, body: req.postDataJSON() });
       if (p.endsWith("/flatten")) return route.fulfill(json({ account: "ZERODHA-1", result: ["sold 130 NIFTY 25600 PE at 141.60"] }));
       if (p === "/api/execution/kill-switches") return route.fulfill(json({ id: 8 }));
+      const save = p.match(/^\/api\/execution\/accounts\/(\d+)\/settings$/);
+      if (save) {
+        const id = Number(save[1]), body = req.postDataJSON() as { allocation?: number };
+        server.details[id] = { ...server.details[id], ...(body.allocation != null ? { allocatedCapital: body.allocation } : {}) };
+        return route.fulfill(json({ ...DETAILS(id), ...server.details[id] }));
+      }
       return route.fulfill(json({}));
     }
     if (p === "/api/me") return route.fulfill(json({ mode: "none", user: "local-owner", operator: true }));
     if (p === "/api/execution/me") return route.fulfill(json(me));
-    if (p === "/api/execution/accounts") return route.fulfill(json(ACCOUNTS));
+    if (p === "/api/execution/accounts") return route.fulfill(json(server.accounts));
     if (p === "/api/execution/status") return route.fulfill(json({ worker: "exec-1", copyGroup: "*", day: "2026-12-02", lastTick: "2026-12-02T08:43:05Z", stale: false, accounts: [] }));
-    if (p === "/api/execution/kill-switches") return route.fulfill(json([{ id: 7, tenantId: 2, scope: "ACCOUNT", accountId: 20, strategyId: null,
-      instrumentKey: null, reason: "no login", engagedBy: "owner", engagedAt: "2026-12-02T04:00:00Z" }]));
+    if (p === "/api/execution/kill-switches") return route.fulfill(json(server.switches));
     if (p === "/api/execution/audit") return route.fulfill(json(AUDIT));
     if (p === "/api/execution/live-strategies") return route.fulfill(json({ available: ["ma-cross"], running: ["ma-cross"], global: null, off: [], accounts: [], canEdit: true }));
     const d = p.match(/^\/api\/execution\/accounts\/(\d+)\/details$/);
-    if (d) return route.fulfill(json(DETAILS(Number(d[1]))));
+    if (d) return route.fulfill(json({ ...DETAILS(Number(d[1])), ...server.details[Number(d[1])] }));
     if (/\/api\/execution\/accounts\/\d+\/(positions|ledger)$/.test(p)) return route.fulfill(json([]));
     if (/\/api\/execution\/accounts\/\d+\/live-strategies$/.test(p)) return route.fulfill(json({ id: 1, account: "x", riskFile: "x", available: [], defaults: [], chosen: null }));
     if (p === "/api/status") return route.fulfill(json({ status: "IDLE" }));
     if (p === "/api/alerts") return route.fulfill(json({ active: [] }));
     return route.fulfill(json([]));
   });
-  return { errors, posts };
+  return { errors, posts, server };
 }
 
 test.describe("desktop", () => {
@@ -94,7 +103,9 @@ test.describe("desktop", () => {
     await expect(totals).toContainText("+₹19,620");                        // paper: 1,200 twin + 18,420 PAPER-40
     await expect(totals).toContainText("1 / 3");                          // brokers logged in: ZERODHA-1 yes, myzerodha and Upstox no
     await expect(totals).toContainText("1 not needed today");             // Upstox is not today's broker
-    await expect(totals).toContainText("₹15,00,000");                     // LIVE-eligible: 10 L + 3 L + 2 L, not the disabled 99 L
+    // real-money capital today: ZERODHA-1 only (myzerodha and Upstox are not today's broker, OLD-LIVE is disabled)
+    await expect(totals).toContainText("Real-money capital today · 1 account");
+    await expect(totals).toContainText("₹10,00,000");
     // one account: myzerodha, login expired and entries stopped (its engine is RUNNING, not IDLE, so it needs the login)
     const attention = totals.getByRole("button", { name: /Needs attention/ });
     await expect(attention).toContainText("myzerodha: login expired · myzerodha: entries stopped");
@@ -115,6 +126,15 @@ test.describe("desktop", () => {
     await expect(table.getByText("PAPER-40")).toBeVisible();
     await expect(table.getByText("ZERODHA-1", { exact: true })).toHaveCount(0);
     await expect(table).toContainText("1 of 7 shown");
+    // a folded workspace still shows what a filter finds in it (review 2 Dec 2026: "Needs attention" opened onto nothing)
+    await table.getByRole("searchbox", { name: "Search accounts" }).fill("");
+    await table.getByRole("button", { name: "Family member", exact: false }).first().click();       // fold it
+    await expect(table.getByText("myzerodha", { exact: true })).toHaveCount(0);
+    await totals.getByRole("button", { name: /Needs attention/ }).click();
+    await expect(table.getByText("myzerodha", { exact: true })).toBeVisible();
+    await expect(table).toContainText("1 of 7 shown");
+    await table.getByRole("button", { name: "All", exact: true }).click();
+    await table.getByRole("button", { name: "Family member", exact: false }).first().click();       // unfold
     await table.getByRole("searchbox", { name: "Search accounts" }).fill("");
     await table.getByLabel(/show disabled/).check();
     await expect(table.getByText("OLD-1")).toBeVisible();
@@ -143,10 +163,15 @@ test.describe("desktop", () => {
     const drawer = page.getByRole("dialog", { name: "PAPER-40 details" });
     await expect(drawer).toBeVisible();
     await expect(drawer.getByText("Account PAPER-40")).toBeVisible();
-    // Escape in a settings field leaves the field and keeps the unsaved form; a second Escape closes the drawer
-    await drawer.locator("input").first().focus();
+    // Escape in a settings field leaves the field and keeps what was typed; Escape again (with the edit undone) closes
+    const allocation = drawer.getByLabel("Allocation (₹)");
+    await allocation.fill("550000");
+    await allocation.focus();
     await page.keyboard.press("Escape");
     await expect(drawer).toBeVisible();
+    await expect(allocation).toHaveValue("550000");
+    await allocation.fill("500000");
+    await page.keyboard.press("Escape");
     await page.keyboard.press("Escape");
     await expect(drawer).toHaveCount(0);
 
@@ -158,13 +183,19 @@ test.describe("desktop", () => {
     await flatten.getByPlaceholder(/reason/).fill("test");                 // the admin says why
     await flatten.getByRole("button", { name: "Flatten ZERODHA-1" }).click();
     await page.waitForTimeout(700);                                       // Confirm takes clicks only after 600 ms
-    await flatten.getByRole("button", { name: "Confirm: Flatten ZERODHA-1" }).click();
+    await flatten.getByRole("button", { name: "Confirm: Flatten ZERODHA-1" }).dblclick();   // a double click sends one
     await expect.poll(() => posts.map((x) => x.url)).toEqual(["/api/execution/accounts/1/flatten"]);
+    await page.waitForTimeout(500);
+    expect(posts.map((x) => x.url)).toEqual(["/api/execution/accounts/1/flatten"]);
     expect(posts[0].body).toEqual({ confirm: "FLATTEN", reason: "test" });
     // the result shows in the drawer, not behind it, and in words (not the worker's JSON)
     await expect(z.getByRole("status")).toHaveText(/ZERODHA-1 flattened: sold 130 NIFTY 25600 PE at 141\.60/);
     await expect(z.getByRole("status")).not.toContainText("{");
-    await expect(row).toBeVisible();
+    // that result belongs to ZERODHA-1: it does not follow into another account's drawer
+    await page.keyboard.press("Escape");
+    await row.click();
+    await expect(page.getByRole("dialog", { name: "ZERODHA-1 paper details" })).toBeVisible();
+    await expect(page.getByRole("dialog").getByRole("status")).toHaveCount(0);
     expect(errors).toEqual([]);
   });
 
@@ -178,7 +209,8 @@ test.describe("desktop", () => {
     const stop = page.getByRole("dialog", { name: "PAPER-40 details" }).getByRole("region", { name: "Stop entries on PAPER-40" });
     const go = stop.getByRole("button", { name: "Stop entries on PAPER-40" });
     await expect(go).toBeDisabled();                                        // no reason, no stop (the server refuses a blank one)
-    await stop.getByLabel("Reason").fill("testing");
+    await expect(stop.getByLabel("Reason")).toBeFocused();                  // typing goes straight into the reason
+    await page.keyboard.type("testing");
     await go.click();
     await expect.poll(() => posts).toEqual([{ url: "/api/execution/kill-switches", body: { scope: "ACCOUNT", accountId: 5, reason: "testing" } }]);
     await expect(page.getByRole("dialog").getByRole("status")).toHaveText(/^PAPER-40: entries stopped/);
@@ -210,6 +242,47 @@ test.describe("desktop", () => {
     await page.keyboard.press("Escape");
     await expect(page.getByRole("dialog", { name: "PAPER-40 details" })).toHaveCount(0);
     expect(again).toBe(false);
+    expect(errors).toEqual([]);
+  });
+
+  test("after a save, or a change on the server, closing does not ask", async ({ page }) => {
+    const { errors, posts, server } = await accounts(page);
+    let asked = 0;
+    page.on("dialog", (d) => { asked++; void d.dismiss(); });
+    await page.goto("/accounts");
+    await page.locator("#acc-table").getByText("PAPER-40").click();
+    const drawer = page.getByRole("dialog", { name: "PAPER-40 details" });
+    const allocation = drawer.getByLabel("Allocation (₹)");
+    await allocation.fill("600000");
+    await drawer.getByRole("button", { name: "Save settings" }).click();
+    await expect.poll(() => posts.map((x) => x.url)).toEqual(["/api/execution/accounts/5/settings"]);
+    await expect(drawer.getByRole("status")).toContainText("PAPER-40: settings saved");
+    await expect(allocation).toHaveValue("600000");                         // the saved value, not the one before the save
+    await page.keyboard.press("Escape");
+    await expect(drawer).toHaveCount(0);
+    // someone else changes the account while its drawer is open: nothing typed here, nothing to lose
+    await page.locator("#acc-table").getByText("PAPER-40").click();
+    await expect(drawer.getByLabel("Allocation (₹)")).toHaveValue("600000");
+    server.details[5] = { ...server.details[5], allocatedCapital: 700000, mode: "DRY_RUN" };
+    await page.waitForTimeout(10_500);                                      // the details' next read (every 10 s)
+    await page.keyboard.press("Escape");
+    await expect(drawer).toHaveCount(0);
+    expect(asked).toBe(0);
+    expect(errors).toEqual([]);
+  });
+
+  test("one account: the attention filter never hides it for good", async ({ page }) => {
+    const { errors, server } = await accounts(page, { user: "m", admin: false, tenants: [{ ...OWNER, id: 2, name: "Family member" }] });
+    const mine = { ...(ACCOUNTS[4] as Record<string, unknown>), name: "myzerodha", lastTurn: { state: "RUNNING", lastRun: "2026-12-02T08:43:05Z", route: "Kite MIS", lastResult: "", leaseEpoch: 1 } };
+    server.accounts = [mine];
+    await page.goto("/accounts");
+    await page.getByRole("region", { name: "Account totals" }).getByRole("button", { name: /Needs attention/ }).click();
+    const table = page.locator("#acc-table");
+    await expect(table.getByText("myzerodha", { exact: true })).toBeVisible();
+    server.accounts = [{ ...mine, connection: "ACTIVE" }];                  // its login is back and its entries allowed (next poll)
+    server.switches = [];
+    await expect(table.getByRole("button", { name: "All", exact: true })).toHaveAttribute("aria-pressed", "true", { timeout: 8_000 });
+    await expect(table.getByText("myzerodha", { exact: true })).toBeVisible();
     expect(errors).toEqual([]);
   });
 
@@ -246,8 +319,9 @@ test("phone: the accounts are cards and nothing is wider than the phone", async 
   await expect(page.getByRole("region", { name: "Account totals" })).toContainText("Real money today");
   // cards, not a table that scrolls sideways
   const cards = page.getByRole("list", { name: "Accounts" });
-  await expect(cards.getByRole("listitem", { name: "ZERODHA-1", exact: true })).toContainText("−₹3,150");
-  await expect(cards.getByRole("listitem", { name: "myzerodha" })).toContainText("LOGIN EXPIRED");
+  await expect(cards.locator('li[data-account="ZERODHA-1"]')).toContainText("−₹3,150");
+  await expect(cards.locator('li[data-account="myzerodha"]')).toContainText("LOGIN EXPIRED");
+  await expect(cards.locator('li[data-account="ZERODHA-1"]')).toContainText("RUNNING");   // the engine line
   await expect(page.locator("#acc-table table")).toHaveCount(0);
   const width = page.viewportSize()!.width;
   const outside = await page.evaluate((w) => [...document.querySelectorAll<HTMLElement>("main *")]
@@ -256,7 +330,7 @@ test("phone: the accounts are cards and nothing is wider than the phone", async 
       && getComputedStyle(p).overflowX !== "visible" && p.getBoundingClientRect().right <= w + 1))
     .slice(0, 5).map((e) => `${e.tagName.toLowerCase()} "${(e.textContent ?? "").slice(0, 30)}" right=${Math.round(e.getBoundingClientRect().right)}`), width);
   expect(outside).toEqual([]);
-  await cards.getByRole("listitem", { name: "PAPER-40" }).click();
+  await cards.locator('li[data-account="PAPER-40"]').click();
   const drawer = page.getByRole("dialog", { name: "PAPER-40 details" });
   await expect(drawer).toBeVisible();
   expect(Math.round((await drawer.boundingBox())!.width)).toBeLessThanOrEqual(width);

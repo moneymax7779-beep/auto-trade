@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "react-router";
 import {
@@ -21,6 +21,10 @@ export function LivePage({ canAct = true }: { canAct?: boolean }) {
   const queryClient = useQueryClient();
   const status = useQuery({ queryKey: ["status"], queryFn: () => get<Status>("/api/status"), refetchInterval: 2000 });
   const equity = useQuery({ queryKey: ["equity"], queryFn: () => get<Equity>("/api/equity"), refetchInterval: 60_000 });
+  // the session starting or ending changes what equity is (today's P&L in it or booked): read it again at once rather than
+  // up to a minute later (review 2 Dec 2026: equity dropped by the day's P&L at 15:30 until the next poll)
+  const sessionState = status.data ? `${status.data.session}|${status.data.status}` : null;
+  useEffect(() => { if (sessionState) void queryClient.invalidateQueries({ queryKey: ["equity"] }); }, [sessionState, queryClient]);
   const action = useMutation({
     mutationFn: (path: string) => post<Status>(path),
     onSuccess: (data) => queryClient.setQueryData(["status"], data),

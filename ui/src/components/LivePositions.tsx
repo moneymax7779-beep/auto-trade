@@ -17,6 +17,8 @@ interface LiveTrade {
   net: number;
   targetPct: number | null;
   stopPct: number | null;
+  /** a sold option (sell books, A-358): it gains when the value falls */
+  short: boolean;
 }
 
 function parse(symbol: string) {
@@ -30,6 +32,13 @@ const heldOrBought = (l: PositionRow) => (l.quantity > 0 ? l.quantity : l.bought
 
 /** Positions as trades (a straddle's two legs are one), for counts elsewhere (the Overview, 2 Dec 2026). */
 export const tradeGroups = (rows: PositionRow[]) => group(rows);
+
+/** An entry that bought something: the OMS closes a never-filled entry as ENTRY_NOT_FILLED with nothing bought (no trade). */
+export const filled = (p: PositionRow) => p.quantity > 0 || (p.boughtQuantity ?? 1) > 0;
+
+/** A trade's result as % of premium: a bought option gains when its value rises, a sold one when it falls. */
+export const resultPct = (t: { value: number | null; paid: number; short: boolean }) =>
+  t.value != null && t.paid > 0 ? (t.short ? 1 - t.value / t.paid : t.value / t.paid - 1) * 100 : null;
 
 function group(rows: PositionRow[]): LiveTrade[] {
   const groups = new Map<string, PositionRow[]>();
@@ -56,7 +65,7 @@ function group(rows: PositionRow[]): LiveTrade[] {
       opened: legs[0].opened, closed: open ? null : legs.map((l) => l.closed ?? "").sort().at(-1) ?? null,
       state: open ? [...new Set(legs.map((l) => l.state))].join("/") : [...new Set(legs.map((l) => l.exitReason ?? "–"))].join(" / "),
       legs, paid, value, net: legs.reduce((s, l) => s + l.net, 0),
-      targetPct: legs[0].targetPct ?? null, stopPct: legs[0].stopPct ?? null,
+      targetPct: legs[0].targetPct ?? null, stopPct: legs[0].stopPct ?? null, short: legs[0].direction === "SHORT",
     };
   });
 }
@@ -131,7 +140,7 @@ export function LivePositions({ rows, closed, empty, percentOnly = false }: { ro
         ]),
         {
           key: "pl", label: percentOnly ? "Result" : "P&L", width: "5.75rem", align: "right", render: (t: LiveTrade) => {
-            const pct = t.value != null && t.paid > 0 ? (t.value / t.paid - 1) * 100 : null;
+            const pct = resultPct(t);
             return (
               <div className="whitespace-nowrap">
                 {!percentOnly && <Pnl value={t.net} />}
@@ -161,7 +170,7 @@ export function LiveTradeList({ rows, closed, empty, percentOnly = false }: { ro
   return (
     <ul className="divide-y divide-line">
       {trades.map((t) => {
-        const pct = t.value != null && t.paid > 0 ? (t.value / t.paid - 1) * 100 : null;
+        const pct = resultPct(t);
         return (
           <li key={`${t.strategy}|${t.legs.map((l) => l.symbol).join("+")}|${t.opened}`} className="flex items-start justify-between gap-3 py-2 text-sm">
             <div className="min-w-0">

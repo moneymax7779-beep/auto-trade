@@ -177,6 +177,7 @@ export function Table<T>({ rows, columns, empty = "Nothing yet.", rowStyle, befo
   if (rows.length === 0) return <p className="text-sm text-muted">{empty}</p>;
   const click = (row: T, i: number) => (e: MouseEvent) => {
     if ((e.target as HTMLElement).closest("button, a, input, select, textarea, label")) return;
+    if (window.getSelection()?.toString()) return;        // a drag to select the row's text, not a click
     onRowClick?.(row, i);
   };
   return (

@@ -152,6 +152,11 @@ test.describe("desktop", () => {
     await expect(tape).not.toContainText("H 25,816");                  // nor its range
     await expect(tape).toContainText("1.05");                          // PCR known by then (09:15), not the 14:13 0.65
     await expect(tape).not.toContainText("0.65");
+    // the PCR panel under Details too (review 2 Dec 2026: it drew the replayed day's whole curve)
+    await page.getByText("Volatility regime · closing auction · PCR").click();
+    const pcr = page.getByRole("heading", { name: "PCR · NIFTY" }).locator("xpath=ancestor::section[1]");
+    await expect(pcr).toContainText("now 1.05 at 09:15");
+    await expect(pcr).not.toContainText("0.65");
     expect(errors).toEqual([]);
   });
 

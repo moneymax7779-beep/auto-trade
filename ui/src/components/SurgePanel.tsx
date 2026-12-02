@@ -354,7 +354,7 @@ function SettingsFold({ summary, children }: { summary: ReactNode; children: Rea
   const id = `chart-settings-${useId().replace(/:/g, "")}`;
   return (
     <div className="mb-2">
-      <button type="button" aria-expanded={open} aria-controls={id} onClick={() => setOpen(!open)}
+      <button type="button" aria-expanded={open} aria-controls={open ? id : undefined} onClick={() => setOpen(!open)}
         className="flex min-h-9 w-full items-center gap-2 rounded border border-line bg-panel-2/40 px-3 py-1.5 text-left text-xs hover:border-accent">
         <span className="inline-block w-3 text-muted">{open ? "▾" : "▸"}</span>
         <span className="font-semibold">Chart settings</span>
