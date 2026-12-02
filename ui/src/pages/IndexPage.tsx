@@ -206,6 +206,7 @@ function LiveDay({ underlying, s, nav, inspect, read, member }: { underlying: st
 }
 
 const istToday = () => new Date(Date.now() + 330 * 60_000).toISOString().slice(0, 10);
+const istClock = () => new Date(Date.now() + 330 * 60_000).toISOString().slice(11, 16);
 
 /** The side column's last panel: the volatility regime, the closing auction and the PCR, folded until asked for. */
 function Details({ children, title = "Volatility regime · closing auction · PCR" }: { children: ReactNode; title?: string }) {
@@ -238,7 +239,8 @@ function PastDay({ underlying, day, sessionId, nav, read, inspect, member }: { u
   const r = rows[0];
   return (
     <>
-      <IndexTape underlying={underlying} date={day} live={day === istToday()} />
+      {/* today with no session: live (refreshing) only while the market is open; after it the tape reads "at the close" */}
+      <IndexTape underlying={underlying} date={day} live={day === istToday() && istClock() < "15:31"} />
       <div className="flex flex-wrap items-start gap-4">
         <div className="min-w-0 flex-[999_1_40rem] space-y-4">
           <SurgePanel date={day} underlying={underlying} nav={nav} sessionId={read ? sessionId : undefined} percent={member} trades={chartTrades(trades, underlying, null, strategyShort, noSpot)} />
