@@ -80,7 +80,9 @@ public final class Topics {
             + "|fixed deposits?|\\bFD rates?\\b|credit card|personal loan|horoscope|\\bNFO\\b|mutual funds?"
             + "|\\bIPO\\b.{0,30}(GMP|allotment|subscription|listing date)|\\bGMP\\b|(gold|silver).{0,20}(rates?|prices?) today"
             + "|petrol|diesel price"
-            + "|index funds?|\\bETFs?\\b|holdings, smartscore|key metrics|\\bF&O (cues|strategy)|options strategy|stock market today");
+            + "|index funds?|\\bETFs?\\b|holdings, smartscore|key metrics|\\bF&O (cues|strategy)|options strategy|stock market today"
+            + "|explained|\\b\\d+ (big|key|major|important) (changes|things|rules|updates)|things to know|all you need to know"
+            + "|here'?s what|what it means|\\bmultibagg");
     /** Exchange / regulator enforcement notices about individuals: noise unless a NIFTY stock is named. */
     private static final Pattern ENFORCEMENT = Pattern.compile("(?i)recovery proceedings|notice of (attachment|demand)"
             + "|adjudication order|settlement order|show cause");
@@ -112,7 +114,8 @@ public final class Topics {
      */
     private static final Pattern COMMENTARY = Pattern.compile("(?i)\\bfaces?\\b|\\bpressures?\\b|\\bto (raise|hike|cut|hold"
             + "|keep|lower|tighten|ease)\\b|\\bplans?\\b|\\bcalls? for\\b|\\bcaution|\\btests?\\b|\\bconcerns?\\b|\\bworr"
-            + "|\\bwarns?\\b|\\bflags?\\b|\\bfears?\\b|\\bhopes?\\b|\\bsignals?\\b|\\bbraces?\\b"
+            + "|\\bwarns?\\b|\\bflags?\\b|\\bfears?\\b|\\bhopes?\\b|\\bsignals?\\b|\\bbraces?\\b|\\burges?\\b"
+            + "|\\bsays\\b|\\bsuggests?\\b|\\bcalls on\\b"
             + "|\\bCiti(group)?\\b|Goldman|Morgan Stanley|JPMorgan|J\\.?P\\.? Morgan|Nomura|\\bBofA\\b|Bank of America|Barclays"
             + "|\\bUBS\\b|\\bHSBC\\b|Jefferies|Macquarie|\\bCLSA\\b|Bernstein|Deutsche Bank|Societe Generale|economists?");
     /** Other countries' markets and central banks: context, not NIFTY news, unless India is in the headline. */
@@ -121,6 +124,9 @@ public final class Topics {
             + "|\\bPBOC\\b|\\bBuffett\\b|\\bJapan\\b|\\bChina's (stocks|shares)\\b|\\bEurope(an)? (stocks|shares)\\b");
     private static final Pattern INDIA = Pattern.compile("(?i)\\bIndia|\\bNifty|\\bSensex|\\bRBI\\b|\\brupee|\\bFIIs?\\b"
             + "|\\bFPIs?\\b|\\bSEBI\\b|\\bNSE\\b|\\bBSE\\b|Dalal Street");
+    /** Market-wide flows (not one company's FII holding). */
+    private static final Pattern MARKET_FLOWS = Pattern.compile("(?i)net (buyers?|sellers?)|\\b(inflows?|outflows?)\\b"
+            + "|\\b(bought|sold|pulled out|pumped|invested|offloaded|withdrew)\\b|\\bselling\\b|\\bbuying\\b");
     /** A number or percentage: with a policy or data topic, the headline reports the decision or the print. */
     private static final Pattern FIGURE = Pattern.compile("\\d+(\\.\\d+)?\\s?(%|bps|basis points|per ?cent|crore|cr\\b"
             + "|billion|bn\\b|lakh)");
@@ -171,7 +177,7 @@ public final class Topics {
         String text = title + " \n " + (summary == null ? "" : summary);
         EnumSet<Topic> topics = matching(text), inTitle = matching(title);
         // a NIFTY 50 stock named in the title with a real event: kept, weighted by its share of the index
-        List<Constituents.Stock> named = stocks.named(title);
+        List<Constituents.Stock> named = stocks.named(mainClause(title));
         boolean result = RESULT.matcher(title).find(), corporate = CORPORATE.matcher(title).find();
         if (!named.isEmpty() && (result || corporate)) {
             topics.add(Topic.INDEX_WEIGHTS);
@@ -208,7 +214,8 @@ public final class Topics {
         boolean decision = policy && DECISION.matcher(title).find();
         boolean shockToCause = MACRO_HIGH.matcher(title).find() && !java.util.Collections.disjoint(inTitle,
                 EnumSet.of(Topic.GEOPOLITICS, Topic.CRUDE, Topic.TRADE_TARIFF, Topic.RUPEE));
-        boolean flows = inTitle.contains(Topic.FLOWS) && figure;
+        boolean flows = inTitle.contains(Topic.FLOWS) && figure && MARKET_FLOWS.matcher(title).find()
+                && !title.toLowerCase(java.util.Locale.ROOT).contains("stake");
         boolean globalShock = inTitle.contains(Topic.GLOBAL_MARKETS) && GLOBAL_SHOCK.matcher(title).find();
         boolean wrap = WRAP.matcher(title).find() || inTitle.equals(EnumSet.of(Topic.MARKET_MOVE));
         if ((data || decision) && (!wrap || figure)) {
@@ -218,6 +225,20 @@ public final class Topics {
             return new Tagged(kept, 2);
         }
         return new Tagged(kept, 1);
+    }
+
+    /**
+     * The headline's subject part: without a leading label ("Nifty 500: …") and before the first "as" / "despite" /
+     * "amid" / ";" (2 Dec 2026: "APL Apollo rises as Tata Steel scales back deal" is APL Apollo's news, not Tata Steel's).
+     */
+    static String mainClause(String title) {
+        String t = Stories.bareTitle(title);
+        int colon = t.indexOf(':');
+        if (colon > 0 && colon <= 25 && t.length() > colon + 10) {
+            t = t.substring(colon + 1);
+        }
+        java.util.regex.Matcher m = Pattern.compile("(?i);|\\s(as|despite|amid|after|while|even as|on|over)\\s").matcher(t);
+        return m.find() && m.start() > 8 ? t.substring(0, m.start()) : t;
     }
 
     private static EnumSet<Topic> matching(String text) {
