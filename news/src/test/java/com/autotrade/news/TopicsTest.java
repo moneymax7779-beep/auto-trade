@@ -81,6 +81,10 @@ class TopicsTest {
                 .isEmpty();
         assertThat(Topics.tag(Tier.MEDIA, "L&T wins major order for Bengaluru airport Terminal 2 expansion", "", STOCKS)
                 .importance()).as("a routine order, even at 4.3 %").isEqualTo(2);
+        assertThat(Topics.tag(Tier.MEDIA, "Tata Steel scraps Rs 28,000-crore APL Apollo asset sale; cuts acquisition outlay", "",
+                STOCKS).stocks()).singleElement().asString().startsWith("NIFTY:TATASTEEL:");
+        assertThat(Topics.tag(Tier.MEDIA, "FIIs remain net buyers of Indian equities at Rs 604 crore", "", STOCKS).importance())
+                .isEqualTo(2);
         assertThat(Topics.tag(Tier.MEDIA, "Airtel launches new prepaid plan", "", STOCKS).importance())
                 .as("a stock named, but no event that moves it").isLessThan(2);
     }
@@ -100,6 +104,11 @@ class TopicsTest {
                 "Bank of Japan faces pressure on messaging, rate-hike plans from hawkish Fed and strong dollar",
                 "Canadian dollar steadies against US counterpart as oil prices jump",
                 "Citigroup adds January Fed hike after run of hawkish data",
+                "Ratnaveer Precision Engineering FII Stake Falls to 3.25% - Multibagg AI",
+                "7 Big Financial Changes in December 2026: RBI, SBI, ICICI, Aadhaar & SEBI Updates Explained",
+                "SEBI Chief Urges Greater Margin Model Transparency for Market Safety",
+                "Nifty 500: APL Apollo rises as Tata Steel scales back deal; Emcure, Paytm fall on block deals",
+                "APL Apollo shares gives up gains of as much as 6% despite multiple upgrades on Tata Steel deal",
                 "Nifty's December Rally Faces Two Policy Tests as RBI Rate Decision and Fed Signals Raise Caution",
                 "SEBI Extends IT And Cybersecurity Frameworks To Subsidiaries Of Market Infrastructure Institutions")) {
             assertThat(Topics.tag(Tier.MEDIA, title, "", STOCKS).importance()).as(title).isLessThan(2);
