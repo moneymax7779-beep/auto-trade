@@ -5,6 +5,7 @@ import { get, type ExecMe, type ExecutionAccount } from "./api";
 import { MobileNav, type NavItem } from "./components/MobileNav";
 import { AppUpdate } from "./components/AppUpdate";
 import { AdminExitBanner } from "./components/AdminExitBanner";
+import { EventBanner } from "./components/EventBanner";
 import { PageBoundary } from "./components/PageBoundary";
 import { WorkspaceProvider, WorkspaceSwitcher } from "./workspace";
 
@@ -52,6 +53,7 @@ const StrategiesScreen = page(() => import("./mobile/StrategiesScreen"), "Strate
 const NotificationsScreen = page(() => import("./mobile/NotificationsScreen"), "NotificationsScreen");
 const AdminPositionsPage = page(() => import("./pages/AdminPositionsPage"), "AdminPositionsPage");
 const DeskPage = page(() => import("./pages/DeskPage"), "DeskPage");
+const NewsPage = page(() => import("./pages/NewsPage"), "NewsPage");
 
 /** Below the md breakpoint "/" opens the phone's Home instead of the desktop's first page. */
 const phone = () => typeof window !== "undefined" && window.matchMedia?.("(max-width: 767px)").matches;
@@ -68,6 +70,7 @@ const NAV: readonly NavItem[] = [
   ["/replay", "Replay"],
   ["/accounts", "Accounts"],          // live execution: accounts, kill switches, flatten (feature/live-execution)
   ["/household", "Family"],           // trader workspaces (7 Nov 2026): every member's day at a glance, members
+  ["/news", "News"],                  // news awareness (2 Dec 2026): events, unusual moves, the feed; never a signal
   ["/config", "Config"],
 ];
 
@@ -83,6 +86,7 @@ const MEMBER_NAV: readonly NavItem[] = [
   ["/index/BANKNIFTY", "BANKNIFTY"],
   ["/day", "Today's plan"],           // trader day link (30 Nov 2026): broker login, capital, loss limit, strategies
   ["/today", "Today"],
+  ["/news", "News"],                  // news awareness (2 Dec 2026)
   ["/brokers", "Brokers"],
   ["/accounts", "My accounts"],
   ["/settings", "Settings"],
@@ -93,11 +97,11 @@ const MEMBER_NAV: readonly NavItem[] = [
  * edge were hidden): the daily pages stay in the bar, the rest go under More, with the platform admin's pages under it.
  * The phone menu (MobileNav) keeps the whole list.
  */
-const BAR_KEEP = new Set(["/live", "/index/NIFTY", "/index/SENSEX", "/index/BANKNIFTY", "/accounts", "/household"]);
+const BAR_KEEP = new Set(["/live", "/index/NIFTY", "/index/SENSEX", "/index/BANKNIFTY", "/accounts", "/household", "/news"]);
 const BAR_NAV = NAV.filter(([to]) => BAR_KEEP.has(to));
 /** Below the xl width (1280 px) these leave the bar for More too, so nothing is ever cut off at the edge (with the
  * workspace selector the whole bar needs about 1,180 px). */
-const BAR_WIDE_ONLY = new Set(["/index/BANKNIFTY", "/accounts", "/household"]);
+const BAR_WIDE_ONLY = new Set(["/index/BANKNIFTY", "/accounts", "/household", "/news"]);
 const MORE_NAV = NAV.filter(([to]) => !BAR_KEEP.has(to));
 
 /** The platform admin's exit desk (20 Nov 2026): every open position of every workspace; shown to them only. */
@@ -252,6 +256,7 @@ export function App() {
       </header>
       <main className="mx-auto max-w-7xl pb-[calc(5rem+env(safe-area-inset-bottom))] pl-[max(1rem,env(safe-area-inset-left))] pr-[max(1rem,env(safe-area-inset-right))] pt-4 md:pb-4">
         <AdminExitBanner />
+        <EventBanner />
         <PageBoundary key={location.pathname}>
         <Suspense fallback={<p className="text-sm text-muted">Loading…</p>}>
         {member ? (
@@ -266,6 +271,7 @@ export function App() {
             <Route path="/index/:underlying" element={<IndexPage />} />
             <Route path="/day" element={<DayPage />} />
             <Route path="/today" element={<TodayPage />} />
+            <Route path="/news" element={<NewsPage />} />
             <Route path="/brokers" element={<BrokersPage />} />
             <Route path="/brokers/add" element={<BrokerWizard />} />
             <Route path="/settings" element={<SettingsPage />} />
@@ -291,6 +297,7 @@ export function App() {
           <Route path="/accounts" element={<AccountsPage />} />
           <Route path="/household" element={<HouseholdPage />} />
           <Route path="/day" element={<DayPage />} />
+          <Route path="/news" element={<NewsPage />} />
           <Route path="/today" element={<TodayPage />} />
           <Route path="/brokers" element={<BrokersPage />} />
             <Route path="/brokers/add" element={<BrokerWizard />} />

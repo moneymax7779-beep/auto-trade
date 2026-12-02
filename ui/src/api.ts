@@ -911,6 +911,26 @@ export interface BatchResult {
 export interface AdminExitNotice { id: number; at: string; action: string; account: string; reason: string | null;
   positions: string | null }
 
+/** A scheduled market event (news plan N0): awareness only, nothing in trading reads it. */
+export interface MarketEvent { id: string; at: string; name: string; kind: string; windowMin: number; confirmed: boolean }
+export interface MarketEvents { active: MarketEvent[]; upcoming: MarketEvent[]; version: string;
+  /** unusual moves of the last 15 minutes (news service) */
+  moves?: { underlying: string; minute: string; message: string }[] }
+
+/** The News page (news-awareness plan): awareness only, nothing in trading reads it. */
+export type NewsTier = "OFFICIAL" | "WIRE" | "MEDIA";
+export interface NewsItem { id: number; tier: NewsTier; publisher: string; title: string; link: string; summary: string;
+  at: string; importance: number; topics: string; story: number; sources: number }
+export interface NewsMove { id: number; underlying: string; minute: string; kind: string; message: string }
+export interface NewsSourceHealth { id: string; publisher: string; tier: NewsTier; lastOk: string | null; failures: number;
+  lastError: string | null }
+export interface NewsAlert { key: string; kind: string; message: string; sent: string }
+export interface NewsPageData { running: boolean; reason?: string; items?: NewsItem[]; moves?: NewsMove[];
+  events: { id: string; at: string; name: string; kind: string; confirmed: boolean }[]; alerts?: NewsAlert[];
+  sources?: NewsSourceHealth[]; topics?: string[]; level?: "ALL" | "IMPORTANT" | "OFF";
+  /** held back today (night hours, hourly cap): shown so nothing important is invisible */
+  held?: NewsAlert[]; admin?: boolean; hourlyCap?: number; telegramLinked?: boolean; canSubscribe?: boolean }
+
 export interface LiveClosedPosition extends LiveBookRow {
   /** best and worst captured bid while it was held; missed: left vs the best, saved: kept vs the worst (rupees) */
   bestBid?: number;

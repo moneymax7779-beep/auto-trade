@@ -41,6 +41,7 @@
         <module>broker-groww</module>
         <module>account</module>
         <module>execution</module>
+        <module>news</module>
         <module>app-trading-core</module>
         <module>app-execution</module>
         <module>autotrade-tools</module>
@@ -82,6 +83,11 @@
             <dependency>
                 <groupId>com.autotrade</groupId>
                 <artifactId>execution-sim</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.autotrade</groupId>
+                <artifactId>news</artifactId>
                 <version>${project.version}</version>
             </dependency>
             <dependency>
