@@ -36,6 +36,21 @@ public final class Messages {
                 + " since " + HM.format(h.at()) + ", first " + h.publisher() + ". Not confirmed officially yet.\n" + h.link();
     }
 
+    /** "HDFCBANK 9.85% of NIFTY" for the NIFTY stocks an item names ({@code NIFTY:SYMBOL:weight} tags), or "". */
+    public static String stocks(Headline h) {
+        return h.topics().stream().filter(t -> t.startsWith("NIFTY:")).map(t -> t.split(":"))
+                .filter(f -> f.length == 3)
+                .sorted(java.util.Comparator.comparingDouble((String[] f) -> Double.parseDouble(f[2])).reversed())
+                .map(f -> f[1] + " " + f[2] + "% of NIFTY").collect(java.util.stream.Collectors.joining(", "));
+    }
+
+    /** News at a NIFTY 50 stock (results, a deal, a regulator, management, a rating, an accident, a ban). */
+    public static String stock(Headline h) {
+        return "NIFTY STOCK · " + stocks(h) + "\n" + Stories.bareTitle(h.title()) + "\n" + (h.sources() > 1
+                ? h.sources() + " outlets" : h.publisher()) + " · " + HM.format(h.at()) + (h.tier() == Tier.OFFICIAL ? ""
+                : ". Not confirmed by the company yet.") + "\n" + h.link();
+    }
+
     /** The first wire report on an official story already sent: usually the decision in plain words. */
     public static String detail(Headline h) {
         return "DETAIL (" + h.publisher() + " · " + HM.format(h.at()) + "): " + Stories.bareTitle(h.title()) + "\n" + h.link();
@@ -114,8 +129,9 @@ public final class Messages {
         }
         b.append(title).append(':');
         for (Headline h : top) {
+            String st = stocks(h);
             b.append("\n• ").append(HM.format(h.at())).append(' ').append(shortSource(h)).append(": ")
-                    .append(Stories.bareTitle(h.title()));
+                    .append(st.isEmpty() ? "" : "[" + st + "] ").append(Stories.bareTitle(h.title()));
         }
     }
 

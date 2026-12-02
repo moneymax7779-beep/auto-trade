@@ -1,0 +1,60 @@
+# NIFTY 50 constituents as headlines name them (news awareness, 2 Dec 2026; user: "important things about Nifty stocks
+# having derivatives any major news should be reported"). Every NIFTY 50 stock trades in F&O; SENSEX's 30 are among
+# them. Weights are not here: the news service reads the newest config/reference/weights/nifty-50-*.csv (official
+# month-end factsheets). A change of constituents is a new version of this file.
+#   names: a case-insensitive regex of the names a headline uses (word-bounded where a short name could match other words)
+version: nifty-stocks-v1
+name: nifty-stocks
+status: UNCALIBRATED
+
+stocks:
+  - { symbol: HDFCBANK,   names: "HDFC Bank" }
+  - { symbol: ICICIBANK,  names: "ICICI Bank" }
+  - { symbol: RELIANCE,   names: "Reliance Industries|\\bRIL\\b|Reliance Jio|Jio Platforms|Reliance Retail|Mukesh Ambani" }
+  - { symbol: BHARTIARTL, names: "Bharti Airtel|\\bAirtel\\b" }
+  - { symbol: LT,         names: "Larsen (&|and) Toubro|\\bL&T\\b" }
+  - { symbol: SBIN,       names: "State Bank of India|\\bSBI\\b(?!\\s+(Life|Card|Mutual|MF|Research|Funds|General|Securities|Caps))" }
+  - { symbol: INFY,       names: "Infosys" }
+  - { symbol: AXISBANK,   names: "Axis Bank" }
+  - { symbol: KOTAKBANK,  names: "Kotak Mahindra Bank|Kotak Bank" }
+  - { symbol: "M&M",      names: "Mahindra (&|and) Mahindra|\\bM&M\\b" }
+  - { symbol: BAJFINANCE, names: "Bajaj Finance\\b" }
+  - { symbol: ITC,        names: "\\bITC\\b" }
+  - { symbol: TCS,        names: "\\bTCS\\b|Tata Consultancy" }
+  - { symbol: ETERNAL,    names: "\\bEternal\\b|\\bZomato\\b|\\bBlinkit\\b" }
+  - { symbol: TITAN,      names: "\\bTitan\\b" }
+  - { symbol: SUNPHARMA,  names: "Sun Pharma" }
+  - { symbol: MARUTI,     names: "\\bMaruti\\b" }
+  - { symbol: HINDUNILVR, names: "Hindustan Unilever|\\bHUL\\b" }
+  - { symbol: SHRIRAMFIN, names: "Shriram Finance" }
+  - { symbol: NTPC,       names: "\\bNTPC\\b" }
+  - { symbol: TATASTEEL,  names: "Tata Steel" }
+  - { symbol: BEL,        names: "Bharat Electronics|\\bBEL\\b" }
+  - { symbol: HINDALCO,   names: "Hindalco" }
+  - { symbol: HCLTECH,    names: "HCL ?Tech" }
+  - { symbol: ULTRACEMCO, names: "UltraTech" }
+  - { symbol: BAJAJ-AUTO, names: "Bajaj Auto" }
+  - { symbol: GRASIM,     names: "\\bGrasim\\b" }
+  - { symbol: JSWSTEEL,   names: "JSW Steel" }
+  - { symbol: ASIANPAINT, names: "Asian Paints" }
+  - { symbol: POWERGRID,  names: "Power Grid" }
+  - { symbol: INDIGO,     names: "InterGlobe|\\bIndiGo\\b" }
+  - { symbol: ADANIPORTS, names: "Adani Ports" }
+  - { symbol: BAJAJFINSV, names: "Bajaj Finserv" }
+  - { symbol: EICHERMOT,  names: "Eicher Motors|Royal Enfield" }
+  - { symbol: NESTLEIND,  names: "Nestle India" }
+  - { symbol: TECHM,      names: "Tech Mahindra" }
+  - { symbol: TRENT,      names: "\\bTrent\\b|\\bZudio\\b" }
+  - { symbol: COALINDIA,  names: "Coal India" }
+  - { symbol: APOLLOHOSP, names: "Apollo Hospitals" }
+  - { symbol: ONGC,       names: "\\bONGC\\b" }
+  - { symbol: ADANIENT,   names: "Adani Enterprises|Adani Group|Gautam Adani" }
+  - { symbol: JIOFIN,     names: "Jio Financial" }
+  - { symbol: CIPLA,      names: "\\bCipla\\b" }
+  - { symbol: SBILIFE,    names: "SBI Life" }
+  - { symbol: MAXHEALTH,  names: "Max Healthcare" }
+  - { symbol: DRREDDY,    names: "Dr\\.? ?Reddy" }
+  - { symbol: TATACONSUM, names: "Tata Consumer" }
+  - { symbol: TMPV,       names: "Tata Motors" }
+  - { symbol: HDFCLIFE,   names: "HDFC Life" }
+  - { symbol: WIPRO,      names: "\\bWipro\\b" }

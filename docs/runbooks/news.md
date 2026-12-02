@@ -19,6 +19,23 @@ Awareness only: no strategy, risk, kill-switch or order code reads news (`NewsBo
 | `config/news/news-sources.vN.yaml` | feeds, tier, poll interval; a change is a new version (and `autotrade.news.sources-file`) |
 | `config/events/market-events.vN.yaml` | scheduled events (RBI, Fed, US CPI, Budget); update monthly from the official calendars |
 
+## What is kept
+
+Only items of importance 2 or 3 are stored (user 2 Dec 2026: "keep only the important ones"); on the 2 Dec live feeds that
+was 18 of 496 in 30 hours. Never kept: stock tips and picks, outlooks and "bias above" levels, previews, questions,
+speculation and brokerage forecasts, commentary ("faces", "warns", "concerns"), other countries' markets, gold / silver
+prices, ETFs and funds, and market wraps (the chart shows how the index moved).
+
+- **3:** an RBI / Fed policy decision from the institution itself; a market-wide halt; results or a major event (deal,
+  regulator, management, rating, accident, ban, block deal) at a NIFTY 50 stock of 4 %+ weight (HDFC Bank, ICICI Bank,
+  Reliance, Bharti Airtel, L&T).
+- **2:** other official releases (not routine notices); macro prints (US / India data, Budget, SEBI F&O rules) and
+  policy decisions in the press; real shocks to crude, the rupee, trade or geopolitics; sharp global sell-offs; FII / DII
+  flow figures; any event at the other NIFTY 50 stocks (all are F&O stocks), including orders and dividends.
+
+NIFTY 50 names: `config/news/nifty-stocks.vN.yaml`; weights: the newest `config/reference/weights/nifty-50-*.csv`. When
+the rules change, the stored items are re-tagged at the next start (what no longer qualifies is removed).
+
 ## What gets sent
 
 To the owner's admin chat (`autotrade.news.owner-chat`, default true; it never goes to the admin phone push, which carries
@@ -30,7 +47,7 @@ admin chat is not sent it twice).
 | OFFICIAL | RBI / Fed release of importance 2+, not routine, with its own summary | ALL |
 | IMPORTANT | importance 3: a policy decision, a market-wide halt | ALL, IMPORTANT |
 | DETAIL | the first Reuters report on an official story sent in the last 15 min (says what was decided) | ALL, IMPORTANT |
-| DEVELOPING | importance 2+ story carried by 3+ outlets within the hour | ALL |
+| DEVELOPING | importance 2+ story carried by 3+ outlets within the hour (2+ for a NIFTY 50 stock's event) | ALL |
 | MOVE | NIFTY / SENSEX future, VIX or volume beyond its usual for that minute; both indices in one message; what came out just before | ALL, IMPORTANT |
 | BRIEF | 07:00 overnight digest (only if something was held), 08:45 pre-open (GIFT Nifty implied gap, today's events, stories), 15:45 post-close; event reminders 15 min before | ALL, IMPORTANT |
 | SOURCE | a feed unreadable for 30 min in market hours (once a day per feed) | owner only |

@@ -59,6 +59,53 @@ class TopicsTest {
                 .isLessThan(3);
     }
 
+    private static final Constituents STOCKS = Constituents.load(java.nio.file.Path.of("../config/news/nifty-stocks.v1.yaml"),
+            java.nio.file.Path.of("../config/reference/weights"));
+
+    @Test
+    void niftyStockEventsAreKeptByWeightAndTipsAboutThemAreNot() {
+        assertThat(STOCKS.size()).isEqualTo(50);
+        Topics.Tagged reliance = Topics.tag(Tier.WIRE, "Reliance Industries Q3 profit rises 9% on retail, Jio - Reuters", "",
+                STOCKS);
+        assertThat(reliance.importance()).as("4 %+ of NIFTY").isEqualTo(3);
+        assertThat(reliance.stocks()).singleElement().asString().startsWith("NIFTY:RELIANCE:");
+        assertThat(Topics.tag(Tier.MEDIA, "Wipro CEO resigns; company names interim chief", "", STOCKS).importance())
+                .isEqualTo(2);
+        assertThat(Topics.tag(Tier.MEDIA, "Nifty bias bullish above 25,600; Vinay Rajani picks BHEL, GE Vernova", "", STOCKS)
+                .importance()).isZero();
+        assertThat(Topics.tag(Tier.MEDIA, "Infosys shares: target price Rs 1,900, buy, says brokerage", "", STOCKS)
+                .importance()).isZero();
+        assertThat(Topics.tag(Tier.MEDIA, "Infosys Q3 results preview: what to expect", "", STOCKS).importance())
+                .as("a preview").isEqualTo(1);
+        assertThat(Topics.tag(Tier.MEDIA, "SBI Research says RBI may cut rates", "", STOCKS).stocks()).as("not the bank")
+                .isEmpty();
+        assertThat(Topics.tag(Tier.MEDIA, "L&T wins major order for Bengaluru airport Terminal 2 expansion", "", STOCKS)
+                .importance()).as("a routine order, even at 4.3 %").isEqualTo(2);
+        assertThat(Topics.tag(Tier.MEDIA, "Airtel launches new prepaid plan", "", STOCKS).importance())
+                .as("a stock named, but no event that moves it").isLessThan(2);
+    }
+
+    @Test
+    void theScreenshotsNoiseIsNotKept() {
+        for (String title : java.util.List.of("Gold, silver prices today: Factors driving the latest decline",
+                "Can Dalal Street recover losses today? GIFT NIFTY futures signal weak open on Dec 2",
+                "Buffett's big bet on Japan trading companies helped launch world-beating Nikkei rally",
+                "Nifty Outlook for December 2: Index faces resistance at higher levels ahead of expiry, RBI policy",
+                "Crude oil remains stubborn around $95 as West Asia tensions persist",
+                "Asian markets rise for fifth consecutive session as US chip rally revives AI optimism",
+                "Closing auction session: did Nifty 50 index funds track better?",
+                "S&P 500, Nasdaq extend rebound as AI trade continues to find buyers",
+                "Invesco India Nifty Bank ETF — Holdings, SmartScore & Key Metrics",
+                "Fed to raise interest rates this month and again early next year - Reuters",
+                "Bank of Japan faces pressure on messaging, rate-hike plans from hawkish Fed and strong dollar",
+                "Canadian dollar steadies against US counterpart as oil prices jump",
+                "Citigroup adds January Fed hike after run of hawkish data",
+                "Nifty's December Rally Faces Two Policy Tests as RBI Rate Decision and Fed Signals Raise Caution",
+                "SEBI Extends IT And Cybersecurity Frameworks To Subsidiaries Of Market Infrastructure Institutions")) {
+            assertThat(Topics.tag(Tier.MEDIA, title, "", STOCKS).importance()).as(title).isLessThan(2);
+        }
+    }
+
     @Test
     void unrelatedNewsIsDropped() {
         assertThat(Topics.tag(Tier.MEDIA, "Realty firms must focus on building affordable housing projects", "").topics())
