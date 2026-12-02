@@ -18,4 +18,15 @@ class TradingDaysTest {
         assertThat(TradingDays.load(file)).containsExactlyInAnyOrder(LocalDate.of(2026, 11, 10),
                 LocalDate.of(2026, 11, 24));
     }
+
+    @Test
+    void aYearWithoutHolidaysIsAGapAndDecemberChecksTheNextYear() {
+        java.util.Set<LocalDate> only2026 = java.util.Set.of(LocalDate.of(2026, 1, 26), LocalDate.of(2026, 12, 25));
+        assertThat(TradingDays.calendarGap(only2026, LocalDate.of(2026, 11, 30))).isNull();
+        assertThat(TradingDays.calendarGap(only2026, LocalDate.of(2026, 12, 1))).contains("2027").doesNotContain("2026 and");
+        assertThat(TradingDays.calendarGap(only2026, LocalDate.of(2027, 1, 4))).contains("2027");
+        java.util.Set<LocalDate> both = java.util.Set.of(LocalDate.of(2026, 1, 26), LocalDate.of(2027, 1, 26));
+        assertThat(TradingDays.calendarGap(both, LocalDate.of(2026, 12, 1))).isNull();
+        assertThat(TradingDays.calendarGap(java.util.Set.of(), LocalDate.of(2026, 12, 1))).contains("2026 and 2027");
+    }
 }

@@ -37,6 +37,31 @@ class TradingDays {
                 && !holidays.contains(day);
     }
 
+    /**
+     * Review 2 Dec 2026: what the exchange file is missing on {@code today}, or null. A year with no holiday listed means
+     * the file was not updated for it (every weekday would count as a session); from 1 December the next year is checked
+     * too, since NSE publishes its list in December.
+     */
+    String calendarGap(LocalDate today) {
+        return calendarGap(holidays, today);
+    }
+
+    static String calendarGap(Set<LocalDate> holidays, LocalDate today) {
+        List<Integer> missing = new java.util.ArrayList<>();
+        missing.add(today.getYear());
+        if (today.getMonthValue() == 12) {
+            missing.add(today.getYear() + 1);
+        }
+        missing.removeIf(year -> holidays.stream().anyMatch(d -> d.getYear() == year));
+        if (missing.isEmpty()) {
+            return null;
+        }
+        return "The exchange file has no trading holidays for " + missing.stream().map(String::valueOf)
+                .collect(Collectors.joining(" and ")) + ": every weekday of " + (missing.size() == 1 ? "that year" : "those "
+                + "years") + " counts as a session (login links, the login board). Add NSE's holiday list as a new version of "
+                + "config/exchange/nse-bse-sessions (and point trading-core and execution at it) once NSE publishes it.";
+    }
+
     static Set<LocalDate> load(Path file) {
         try (Reader in = Files.newBufferedReader(file)) {
             Object root = new Yaml().load(in);

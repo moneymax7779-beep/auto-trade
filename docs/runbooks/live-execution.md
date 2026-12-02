@@ -138,7 +138,7 @@ only until Keycloak.
 
 ## End-of-day square-off and contract checks (code review, 24 Oct 2026)
 
-- **Each broker's square-off time, weekdays** (`config/brokers/broker-rules.v1.yaml`, 16 Nov 2026: ZERODHA and UPSTOX
+- **Each broker's square-off time, weekdays** (`config/brokers/broker-rules.v2.yaml`; v1 16 Nov 2026: ZERODHA and UPSTOX
   15:20, KOTAK_NEO and GROWW 15:15, PAPER 15:20; a minute tick from 15:00 to 15:30 runs each broker once its time has
   come, retried until flat): the worker flattens any follower position still open. The rules also hold each broker's
   last LIVE entry (ZERODHA 15:10) and costs file. Every live-set strategy is flat by 15:15, so this only acts when the signal source stopped sending (its failure also

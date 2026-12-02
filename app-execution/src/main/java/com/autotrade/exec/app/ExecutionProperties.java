@@ -17,7 +17,7 @@ public record ExecutionProperties(String tenant, String copyGroup, long pollMs, 
         tenant = tenant == null || tenant.isBlank() ? "owner" : tenant;
         copyGroup = copyGroup == null || copyGroup.isBlank() ? "LIVE-SET" : copyGroup;
         pollMs = pollMs <= 0 ? 1000 : pollMs;
-        brokerRulesFile = brokerRulesFile == null || brokerRulesFile.isBlank() ? "config/brokers/broker-rules.v1.yaml"
+        brokerRulesFile = brokerRulesFile == null || brokerRulesFile.isBlank() ? "config/brokers/broker-rules.v2.yaml"
                 : brokerRulesFile;
         brokerFunds = brokerFunds <= 0 ? 1e9 : brokerFunds;
         workerId = workerId == null || workerId.isBlank() ? "exec-" + ProcessHandle.current().pid() : workerId;

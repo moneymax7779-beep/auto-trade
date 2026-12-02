@@ -159,6 +159,28 @@ public final class FollowerSimulator {
         return this;
     }
 
+    /**
+     * Why new entries and adds are held this turn (null: not held). Set by the execution worker before each turn from its
+     * reconciliation state (review 2 Dec 2026, from zt-mcp-forecast's F-12: a failed broker read still counted as a
+     * reconciliation, so entries went on while hand trades could not be seen). Exits, stops and restops are never held.
+     */
+    private volatile String entryHold;
+
+    /** The broker's positions at the worker's last reconciliation (null: not known); see {@link #brokerDayNet}. */
+    private volatile BrokerReconciler.BrokerDay brokerDay;
+
+    /** The execution worker's latest broker positions for this account, read by the daily loss stop. */
+    public FollowerSimulator withBrokerDay(BrokerReconciler.BrokerDay day) {
+        this.brokerDay = day;
+        return this;
+    }
+
+    /** Holds new entries and adds with {@code reason} (null releases them); see {@link #entryHold}. */
+    public FollowerSimulator holdEntries(String reason) {
+        this.entryHold = reason;
+        return this;
+    }
+
     private java.time.Duration protectBackOff = PROTECT_BACK_OFF;
 
     /** Tests: how long a stop place that failed waits before it is tried again (the waits now running end). */
@@ -424,7 +446,8 @@ public final class FollowerSimulator {
         List<Map<String, Object>> open = jdbc.queryForList("select id, instrument_token, instrument_key, symbol, "
                 + "quantity_open, average_entry from exec.position where broker_account_id = ? and status = 'OPEN' "
                 + "and quantity_open > 0 order by id", day.account.id());
-        if (open.isEmpty()) {
+        double brokerNet = risk.dailyLossCountsOpen() ? brokerDayNet(day) : Double.NaN;
+        if (open.isEmpty() && Double.isNaN(brokerNet)) {
             return null;
         }
         double limit = day.dailyLossLimit > 0 ? day.dailyLossLimit : day.equity * risk.limits().dailyLossPct() / 100;
@@ -440,9 +463,14 @@ public final class FollowerSimulator {
                     * ((Number) pos.get("quantity_open")).longValue();
         }
         double closedNet = day.todayNet();
-        boolean accountHit = risk.dailyLossCountsOpen() && limit > 0 && closedNet + openNet <= -limit;
+        // review 2 Dec 2026 (zt-mcp-forecast's broker-M2M gate): the worse of our books and the broker's own day, so trades
+        // made by hand (released at reconciliation, or not yet seen) count toward the account's limit too
+        double ourNet = closedNet + openNet;
+        boolean brokerWorse = !Double.isNaN(brokerNet) && brokerNet < ourNet;
+        double accountNet = brokerWorse ? brokerNet : ourNet;
+        boolean accountHit = risk.dailyLossCountsOpen() && limit > 0 && accountNet <= -limit;
         double memberDay = Double.NaN;
-        if (memberLimit != null && memberLimit > 0) {
+        if (memberLimit != null && memberLimit > 0 && !open.isEmpty()) {   // as before: only with open positions here
             // the workspace's LIVE day: closed LIVE trades of every broker + this account's open + its other real brokers'
             // open LIVE positions (each account sells its own on its own turn; they all see the same total)
             double others = 0;
@@ -473,6 +501,10 @@ public final class FollowerSimulator {
         }
         detail.put("closed", Math.round(closedNet));
         detail.put("open", Math.round(openNet));
+        if (!Double.isNaN(brokerNet)) {
+            detail.put("broker_day", Math.round(brokerNet));     // the broker's own day (gross of charges), hand trades in
+            detail.put("basis", brokerWorse ? "BROKER" : "OURS");
+        }
         detail.put("positions", open.size());
         if (!unmarked.isEmpty()) {
             detail.put("unmarked", unmarked);
@@ -480,10 +512,52 @@ public final class FollowerSimulator {
         kills.audit(day.account, "execution", "DAILY_LOSS_STOP", detail);
         log.warn("account {} ({}): {} daily loss {} (account closed {} + open {}) reached the limit {}: selling every open "
                 + "position, no entries today", day.account.id(), day.account.displayName(), accountHit ? "the account's"
-                : "the member workspace's", Math.round(accountHit ? closedNet + openNet : memberDay), Math.round(closedNet),
+                : "the member workspace's", Math.round(accountHit ? accountNet : memberDay), Math.round(closedNet),
                 Math.round(openNet), Math.round(accountHit ? limit : memberLimit));
-        flatten(day.account, day.date, this::markOrEntry, "DAILY_LOSS_STOP", null, null, Map.of());
+        if (!open.isEmpty()) {
+            flatten(day.account, day.date, this::markOrEntry, "DAILY_LOSS_STOP", null, null, Map.of());
+        }
         return "DAILY_LOSS_STOP";
+    }
+
+    /** The broker positions read longer ago than this are not used (the worker reconciles every 30 s). */
+    static final java.time.Duration BROKER_DAY_FRESH = java.time.Duration.ofMinutes(2);
+
+    /**
+     * Review 2 Dec 2026: today's net as the broker reports it for this account's product, hand trades included: what it
+     * sold minus what it bought today, plus today's still-open quantity at its mark ({@link #mark}; unknown: at the
+     * broker's average, i.e. flat). Gross of charges (ours is net, so with no hand trades ours is the worse and decides).
+     * NaN when not known: no positions read, read over {@link #BROKER_DAY_FRESH} ago or on another day, or an adapter
+     * that does not report the day's values (the paper broker).
+     */
+    private double brokerDayNet(Day day) {
+        BrokerReconciler.BrokerDay read = brokerDay;
+        if (read == null || !venue.broker() || read.at().isBefore(clock.instant().minus(BROKER_DAY_FRESH))
+                || !LocalDate.ofInstant(read.at(), java.time.ZoneId.of("Asia/Kolkata")).equals(day.date)) {
+            return Double.NaN;
+        }
+        double net = 0;
+        for (com.autotrade.broker.BrokerPosition p : read.positions()) {
+            if (!Double.isFinite(p.dayBuyValue()) || !Double.isFinite(p.daySellValue())) {
+                return Double.NaN;
+            }
+            net += p.daySellValue() - p.dayBuyValue();
+            long stillOpen = p.dayBuyQuantity() - p.daySellQuantity();
+            if (stillOpen != 0) {
+                Map<String, Object> pos = new java.util.HashMap<>();
+                pos.put("instrument_token", p.instrumentToken());
+                pos.put("instrument_key", p.instrumentKey());
+                pos.put("symbol", p.symbol());
+                double mark;
+                try {
+                    mark = mark(day.account, pos);
+                } catch (RuntimeException e) {
+                    mark = Double.NaN;
+                }
+                net += stillOpen * (mark > 0 ? mark : p.averagePrice());
+            }
+        }
+        return net;
     }
 
     /**
@@ -938,6 +1012,10 @@ public final class FollowerSimulator {
         String killed = kills.engaged(day.account, p.strategyId(), p.instrumentKey());
         if (killed != null) {
             return reject(p, "KILL_SWITCH", killed);
+        }
+        String held = entryHold;
+        if (held != null) {
+            return reject(p, "RECONCILIATION_UNVERIFIED", held);
         }
         if (!ManualOrders.STRATEGY.equals(p.strategyId()) && !DeskOrders.STRATEGY.equals(p.strategyId())
                 && !indices.trades(day.account.id(), p.underlying())) {
