@@ -1,6 +1,6 @@
 import { INDICES, IndexPicker } from "../components/IndexPicker";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   get, postJson, type AccountDetails, type CredentialProfile, type ExecMe, type ExecPosition, type LedgerRow,
   type GlobalLiveStrategies, type LiveStrategyChoice, type Status,
@@ -68,12 +68,14 @@ const amount = (s: string) => {
   return s.trim() === "" || !Number.isFinite(n) ? null : n;
 };
 
-export function AddAccountPanel({ tenants, members = [], onDone }: {
+export function AddAccountPanel({ tenants, members = [], onDone, openRequest = 0 }: {
   /** The caller's own workspaces it manages (not a member's daily-switch one): an account is created here. */
   tenants: ExecMe["tenants"];
   /** Members' daily-switch workspaces the caller sees: their broker is added on their Brokers page, not here. */
   members?: ExecMe["tenants"];
   onDone: (text: string, ok: boolean) => void;
+  /** Bumped by the page's "+ Add account" button: opens the form (once per bump). */
+  openRequest?: number;
 }) {
   const navigate = useNavigate();
   const { current, select } = useWorkspace();
@@ -95,6 +97,12 @@ export function AddAccountPanel({ tenants, members = [], onDone }: {
   const defaultTenant = (): number | "" =>
     current && members.some((m) => m.id === current.id) ? current.id : tenants.length === 1 ? tenants[0].id : "";
   const [tenantId, setTenantId] = useState<number | "">(defaultTenant);
+  // review 2 Dec 2026: a request opens a closed form; an open one (a workspace already picked, fields filled) stays as it is
+  const opened = useRef(open);
+  opened.current = open;
+  useEffect(() => {
+    if (openRequest > 0 && !opened.current) { setTenantId(defaultTenant()); setOpen(true); }
+  }, [openRequest]);
   const member = members.find((m) => m.id === tenantId);
   const zerodhaProfiles = (profiles.data ?? []).filter((p) => p.broker_type === "ZERODHA" && p.status === "ACTIVE"
     && (tenantId === "" || p.tenant_id === tenantId));
@@ -206,7 +214,7 @@ export function AddAccountPanel({ tenants, members = [], onDone }: {
   );
 }
 
-export function AccountDetailPanel({ accountId, canManage, canAct, onClose, onDone, dailySwitch = false }: {
+export function AccountDetailPanel({ accountId, canManage, canAct, onClose, onDone, dailySwitch = false, onDirtyChange }: {
   accountId: number;
   /** A member's workspace (trader workspaces): PAPER/LIVE is the day's switch, not a mode of the account; no Kite button here. */
   dailySwitch?: boolean;
@@ -216,6 +224,8 @@ export function AccountDetailPanel({ accountId, canManage, canAct, onClose, onDo
   canAct: boolean;
   onClose: () => void;
   onDone: (text: string, ok: boolean) => void;
+  /** Whether the settings form holds changes not saved yet (the Accounts drawer asks before it throws them away). */
+  onDirtyChange?: (dirty: boolean) => void;
 }) {
   const client = useQueryClient();
   const details = useQuery({ queryKey: ["exec-details", accountId], refetchInterval: 10000,
@@ -240,20 +250,26 @@ export function AccountDetailPanel({ accountId, canManage, canAct, onClose, onDo
       quantity_open: p.quantity, average_entry: p.averageCost, opened: (p.opened ?? "").slice(-8), closed: null,
       exit_reason: null, realised_gross: null, charges: null, status: "OPEN" }))
     : [];
-  const [form, setForm] = useState<{ allocation: string; equityMode: string; loss: string; mode: string; enabled: boolean;
-    clientId: string; strategies: string[]; size: number; indices: string[] } | null>(null);
+  type Form = { allocation: string; equityMode: string; loss: string; mode: string; enabled: boolean;
+    clientId: string; strategies: string[]; size: number; indices: string[] };
+  const [form, setForm] = useState<Form | null>(null);
+  // what the form was filled with: "unsaved changes" are the user's edits against it, not the account changing on the
+  // server underneath (a LIVE switch, another admin's save) while the drawer is open (review 2 Dec 2026)
+  const [base, setBase] = useState<Form | null>(null);
   useEffect(() => {
     if (d && form == null) {
-      setForm({ allocation: String(d.allocatedCapital), equityMode: d.equityMode, loss: d.dailyLossLimit == null ? "" : String(d.dailyLossLimit),
+      const filledIn: Form = { allocation: String(d.allocatedCapital), equityMode: d.equityMode, loss: d.dailyLossLimit == null ? "" : String(d.dailyLossLimit),
         mode: d.mode, enabled: d.enabled, clientId: d.clientId ?? "", size: d.sizeStepPct,
         strategies: d.strategies.filter((s) => s.enabled).map((s) => s.strategy_id),
-        indices: d.underlyings ?? INDICES });
+        indices: d.underlyings ?? INDICES };
+      setForm(filledIn);
+      setBase(filledIn);
     }
   }, [d, form]);
 
-  const save = useMutation({
-    mutationFn: () => {
-      if (!d || !form) throw new Error("not loaded");
+  // what the form changes against the saved account: the save's body, and "unsaved changes" while it is not empty
+  const changes = (): Record<string, unknown> => {
+      if (!d || !form) return {};
       const body: Record<string, unknown> = {};
       const alloc = amount(form.allocation);
       if (alloc != null && alloc !== d.allocatedCapital) body.allocation = alloc;
@@ -268,11 +284,24 @@ export function AccountDetailPanel({ accountId, canManage, canAct, onClose, onDo
       const before = d.strategies.filter((s) => s.enabled).map((s) => s.strategy_id).sort().join(",");
       if ([...form.strategies].sort().join(",") !== before) body.strategies = form.strategies;
       if ([...form.indices].sort().join(",") !== [...(d.underlyings ?? INDICES)].sort().join(",")) body.underlyings = form.indices;
+      return body;
+  };
+  // only someone who may change it has a form to lose; any edit counts, typed text that is not an amount yet included
+  const dirty = canManage && form != null && base != null && JSON.stringify(form) !== JSON.stringify(base);
+  useEffect(() => { onDirtyChange?.(dirty); }, [dirty, onDirtyChange]);
+  useEffect(() => () => onDirtyChange?.(false), [onDirtyChange]);
+  const save = useMutation({
+    mutationFn: () => {
+      if (!d || !form) throw new Error("not loaded");
+      const body = changes();
       if (Object.keys(body).length === 0) throw new Error("nothing changed");
       return postJson<AccountDetails>(`/api/execution/accounts/${accountId}/settings`, body);
     },
     onSuccess: (r) => {
       onDone(`${r.name}: settings saved`, true);
+      // the saved account is the form's new start at once (review 2 Dec 2026: the form refilled from the cached details,
+      // showed the old values and called them unsaved, so a second Save would have put them back)
+      client.setQueryData(["exec-details", accountId], r);
       setForm(null);
       ["exec-details", "exec-accounts", "exec-members", "exec-audit"].forEach((k) => client.invalidateQueries({ queryKey: [k] }));
     },

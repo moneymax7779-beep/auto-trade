@@ -190,6 +190,8 @@ export function App() {
   const execMe = useQuery({ queryKey: ["exec-me"], queryFn: () => get<ExecMe>("/api/execution/me"), staleTime: 30_000,
     retry: false, enabled: me.data != null && !me.data.dayLink });     // not on a day-link session's list
   const location = useLocation();
+  // the cockpit pages (the index pages, the Overview at /live and /) are wider than the rest, header included
+  const wide = location.pathname.startsWith("/index/") || location.pathname === "/live" || location.pathname === "/" || location.pathname === "/accounts";
   // offline, React Query pauses the call (it never fails): show the shell then, and let each page say it is offline
   if (me.isPending && me.fetchStatus !== "paused") return null;
   // a Telegram day-link session (30 Nov 2026): today's page only, whatever the address (the server refuses the rest);
@@ -206,7 +208,7 @@ export function App() {
   if (me.data?.dayLink) {
     return (
       <div className="min-h-full">
-        <header className="sticky top-0 z-10 border-b border-line bg-bg/90 pt-[env(safe-area-inset-top)] backdrop-blur">
+        <header className="sticky top-0 z-20 border-b border-line bg-bg/90 pt-[env(safe-area-inset-top)] backdrop-blur">
           <div className="mx-auto flex max-w-5xl items-center justify-between gap-3 px-4 py-2.5">
             <span className="font-semibold">auto-trade · today</span>
             <span className="text-sm text-muted">{me.data.user}</span>
@@ -229,8 +231,8 @@ export function App() {
   return (
     <WorkspaceProvider>
     <div className="min-h-full">
-      <header className="sticky top-0 z-10 border-b border-line bg-bg/90 pt-[env(safe-area-inset-top)] backdrop-blur">
-        <div className="mx-auto flex max-w-7xl items-center gap-3 py-2.5 pl-[max(1rem,env(safe-area-inset-left))] pr-[max(1rem,env(safe-area-inset-right))] sm:gap-6">
+      <header className="sticky top-0 z-20 border-b border-line bg-bg/90 pt-[env(safe-area-inset-top)] backdrop-blur">
+        <div className={`mx-auto flex ${wide ? "max-w-[96rem]" : "max-w-7xl"} items-center gap-3 py-2.5 pl-[max(1rem,env(safe-area-inset-left))] pr-[max(1rem,env(safe-area-inset-right))] sm:gap-6`}>
           <div className="flex shrink-0 items-center gap-2">
             <span className="font-semibold">auto-trade</span>
             <MoneyBadge />
@@ -254,7 +256,8 @@ export function App() {
           </div>
         </div>
       </header>
-      <main className="mx-auto max-w-7xl pb-[calc(5rem+env(safe-area-inset-bottom))] pl-[max(1rem,env(safe-area-inset-left))] pr-[max(1rem,env(safe-area-inset-right))] pt-4 md:pb-4">
+      {/* the index pages are a cockpit with a side column (2 Dec 2026): wider than the rest */}
+      <main className={`mx-auto ${wide ? "max-w-[96rem]" : "max-w-7xl"} pb-[calc(5rem+env(safe-area-inset-bottom))] pl-[max(1rem,env(safe-area-inset-left))] pr-[max(1rem,env(safe-area-inset-right))] pt-4 md:pb-4`}>
         <AdminExitBanner />
         <EventBanner />
         <PageBoundary key={location.pathname}>

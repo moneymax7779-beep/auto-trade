@@ -1,4 +1,3 @@
-import { PhoneFold } from "./PhoneFold";
 import { Fragment, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { get, type SessionStructure } from "../api";
@@ -286,20 +285,26 @@ function UnderlyingSurgesPanel({ date, data: polled, live, until, sessionId, fil
       right={<span className="text-xs text-muted num">{data.surges.length} surges · {count("bullish")} bullish · {count("bearish")} bearish · {count("mixed")} mixed</span>}
     >
       {!data.historyAvailable && <p className="mb-2 text-xs text-warn">No futures volume history for the previous sessions (zt-tiger-v2 or own capture), so surges cannot be ranked.</p>}
-      {/* mobile phase 3: on a phone the filters and layer toggles fold behind one button so the chart is on the first
-          screen; their state stays here, so folding loses nothing */}
-      <div className="mb-2 flex flex-wrap items-center gap-1 text-xs">{tradesToggle}</div>
-      <div className="mb-2"><PhoneFold label="Chart settings: levels, layers, surge filters">
-      <Toolbar filters={filters} onFilters={onFilters} data={data} />
-      <div className="mb-2 flex flex-wrap items-center gap-3">
-        <LevelTogglesBar toggles={toggles} onChange={setToggles} />
-        <StructureTogglesBar toggles={structureToggles} onChange={setStructureToggles} stops={sessionId != null} candles={false} />
-      </div>
-      <HitRate surges={data.surges} />
-      </PhoneFold></div>
-      {data.underlying === "SENSEX" && (
-        <p className="mb-2 text-xs text-warn">SENSEX futures trade thinly (hundreds to a few thousand contracts a minute), so its surges rest on small volumes.</p>
-      )}
+      {/* the chart's settings (trades, surge filters, levels, ma-cross layers, the hit rate) close to one line and open again
+          (user 2 Dec 2026: "is it possible to minimize like close and expand"); the choice is kept in the browser and the
+          settings themselves stay as set while closed */}
+      <SettingsFold summary={<>
+        <span>trades {showTrades ? `shown (${trades.length + (drawing?.boxes?.length ?? 0)})` : "hidden"}</span>
+        <span>surges {filters.flows.length === 3 ? "all" : filters.flows.join(" + ")} ≥ {filters.minX}×</span>
+        <span>levels {levelsOn(toggles)} on</span>
+        <span>ma-cross {[structureToggles.emas && "EMAs", sessionId != null && structureToggles.stops && "stops"].filter(Boolean).join(" + ") || "off"}</span>
+      </>}>
+        <div className="mb-2 flex flex-wrap items-center gap-1 text-xs">{tradesToggle}</div>
+        <Toolbar filters={filters} onFilters={onFilters} data={data} />
+        <div className="mb-2 flex flex-wrap items-center gap-3">
+          <LevelTogglesBar toggles={toggles} onChange={setToggles} />
+          <StructureTogglesBar toggles={structureToggles} onChange={setStructureToggles} stops={sessionId != null} candles={false} />
+        </div>
+        <HitRate surges={data.surges} />
+        {data.underlying === "SENSEX" && (
+          <p className="mb-2 text-xs text-warn">SENSEX futures trade thinly (hundreds to a few thousand contracts a minute), so its surges rest on small volumes.</p>
+        )}
+      </SettingsFold>
       {desk}
       <SurgeChart date={date} live={live} until={until} nav={nav} waiting={waiting} data={data} shown={shown} groups={groups} selected={selected} percent={percent}
         onSelect={setSelected} levels={levels.data} toggles={toggles} trades={shownTrades} onPickTrade={sessionId != null ? setPicked : undefined}
@@ -332,6 +337,32 @@ function UnderlyingSurgesPanel({ date, data: polled, live, until, sessionId, fil
         </>
       )}
     </Panel>
+  );
+}
+
+const SETTINGS_KEY = "surge-chart-settings";            // "open" / "closed" (default closed)
+
+/** How many of the level layers are on (each toggle, zones unless off). */
+function levelsOn(t: LevelToggles): number {
+  return Object.entries(t).filter(([k, v]) => (k === "zones" ? v !== "off" : v === true)).length;
+}
+
+/** The chart's settings rows behind one line that opens and closes; closed, the line says what is set. */
+function SettingsFold({ summary, children }: { summary: ReactNode; children: ReactNode }) {
+  const [open, setOpenState] = useState(() => { try { return localStorage.getItem(SETTINGS_KEY) === "open"; } catch { return false; } });
+  const setOpen = (v: boolean) => { setOpenState(v); try { localStorage.setItem(SETTINGS_KEY, v ? "open" : "closed"); } catch { /* not kept */ } };
+  const id = `chart-settings-${useId().replace(/:/g, "")}`;
+  return (
+    <div className="mb-2">
+      <button type="button" aria-expanded={open} aria-controls={open ? id : undefined} onClick={() => setOpen(!open)}
+        className="flex min-h-9 w-full items-center gap-2 rounded border border-line bg-panel-2/40 px-3 py-1.5 text-left text-xs hover:border-accent">
+        <span className="inline-block w-3 text-muted">{open ? "▾" : "▸"}</span>
+        <span className="font-semibold">Chart settings</span>
+        {!open && <span className="flex min-w-0 flex-1 flex-wrap gap-x-3 text-muted">{summary}</span>}
+        <span className="ml-auto shrink-0 text-accent">{open ? "close" : "open"}</span>
+      </button>
+      {open && <div id={id} className="mt-2">{children}</div>}
+    </div>
   );
 }
 

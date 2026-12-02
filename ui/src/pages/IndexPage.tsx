@@ -1,17 +1,19 @@
 import { useQuery } from "@tanstack/react-query";
+import { type ReactNode, useState } from "react";
 import { Link, NavLink, useParams, useSearchParams } from "react-router";
 import { get, parseSide, type LastDecisionRow, type PositionRow, type SessionRow, type Status, type TradePositionRow, isPrimaryLive } from "../api";
 import { AlertBanner } from "../components/AlertBanner";
 import { DayContextCard } from "../components/DayContextPanels";
 import { LiveBooks } from "../components/LiveBookPanel";
-import { LivePositions } from "../components/LivePositions";
-import { MarketCard } from "../components/MarketCard";
-import { splitDecisionKey, storedScores, StrategyMatrix, strategyShort } from "../components/strategies";
+import { filled, LivePositions, LiveTradeList, tradeGroups } from "../components/LivePositions";
+import { FactPanel, MarketRead } from "../components/MarketCard";
+import { splitDecisionKey, storedScores, StrategyList, strategyShort } from "../components/strategies";
+import { IndexTape } from "../components/IndexTape";
 import { SurgePanel, type DayNav } from "../components/SurgePanel";
 import { chartTrades, TradesTable } from "../components/TradesTable";
 import { PcrPanel } from "../components/PcrPanel";
 import { OiTapePanel, type TapeTrade } from "../components/OiTapePanel";
-import { ErrorNote, Loading, Panel, Pnl } from "../components/ui";
+import { ErrorNote, Loading, Panel } from "../components/ui";
 import { ReplayControls } from "../components/TradeInspector";
 import { ChartOrdersPanel, useChartDesk } from "../components/ChartOrdersPanel";
 import { PhoneFold } from "../components/PhoneFold";
@@ -149,41 +151,74 @@ function LiveDay({ underlying, s, nav, inspect, read, member }: { underlying: st
     ? `Replay ${s.date} is reading the day's ticks from the capture (${(s.events ?? 0).toLocaleString("en-IN")} events so far). `
       + "On this Mac that takes a few minutes; the chart, OI tape and PCR fill in by themselves, no reload needed."
     : "No index data yet: the chart starts with the first index tick (from 09:15).";
+  const cells = entries.map((e) => ({ strategy: e.strategy, underlying, time: e.view.time, ce: parseSide(e.view.CE), pe: parseSide(e.view.PE) }));
+  // the closing auction comes forward in its own window (15:00-15:30); the rest of the day it waits under Details
+  const auctionNow = !!market?.cas && (market.cas.indicative !== undefined || market.cas.iepPressurePct !== undefined)
+    && market.time.slice(0, 5) >= "15:00" && market.time.slice(0, 5) <= "15:31";
+  /*
+   * The index cockpit (user 2 Dec 2026: "Give me the best UI for this page"): the tape on top; the chart and the OI tape
+   * (with the strike ladder) on the left; on the right what to act on (position, trade), then what the strategies are
+   * doing, the market read, the day's context and the details. On a phone the right column follows the chart.
+   */
   return (
     <>
-      {/* the model account's rupees are the owner's; a member reads each trade as % of premium (23 Nov 2026) */}
-      <p className="text-xs text-muted">session {s.session} · {s.date}{member ? "" : <> · {underlying} P&L <Pnl value={Math.round(pnl)} /></>}</p>
-      {market && (
-        <MarketCard title={underlying} spot={market.spot} time={market.time} state={market.state}
-          volatility={market.volatility} cas={market.cas} />
-      )}
-      {/* one-click manual buy on this index (user 1 Dec 2026); renders nothing for someone who may not act on an account */}
-      {MANUAL_INDICES.has(underlying) && s.mode !== "PAPER_REPLAY" && <ManualTradePanel index={underlying} />}
-      {/* on a phone the chart comes before the day's context cards (mobile phase 3) */}
-      <div className="flex flex-col gap-4">
-      <div className="order-2 md:order-1">{s.date && <DayContextCard date={s.date} underlying={underlying} live until={until} />}</div>
-      <div className="order-1 md:order-2"><SurgePanel live date={s.date} underlying={underlying} nav={nav} until={until} sessionId={read ? s.session : undefined} percent={member} waiting={waiting}
-        drawing={tradable ? desk.drawing : undefined} desk={controls || tradable ? <>{controls}{tradable && <ChartOrdersPanel desk={desk} embedded />}</> : undefined}
-        trades={chartTrades([...open, ...closed].filter((p) => p.opened).map((p) => liveAsStored(p, s.date!)), underlying, null, strategyShort, noSpot)} /></div>
-      </div>
-      <PhoneFold label="OI tape and strikes">
-      {s.date && <OiTapePanel underlying={underlying} date={s.date} live until={until}
-        trades={[...open, ...closed].filter((p) => p.opened).map((p): TapeTrade => ({ label: `${p.strategy ?? ""} ${p.side}`, opened: p.opened!, closed: p.closed, net: p.net }))} />}
-      </PhoneFold>
-      <PhoneFold label="PCR"><PcrPanel underlying={underlying} live /></PhoneFold>
-      {entries.length > 0 && (
-        <Panel title={`Strategies on ${underlying}`}>
-          <StrategyMatrix underlyings={[underlying]} positions={open}
-            cells={entries.map((e) => ({ strategy: e.strategy, underlying, time: e.view.time, ce: parseSide(e.view.CE), pe: parseSide(e.view.PE) }))} />
-        </Panel>
-      )}
-      {/* one above the other (11 Nov 2026): side by side each 11-column table scrolled sideways in half the width */}
-      <div className="grid gap-4">
-        <p className="text-xs text-muted">{SIGNAL_NOTE}</p>
-        <Panel title="Open positions"><LivePositions rows={open} closed={false} empty="Flat." percentOnly /></Panel>
-        <Panel title="Closed today"><LivePositions rows={closed} closed empty="No closed positions yet." percentOnly /></Panel>
+      {s.date && <IndexTape underlying={underlying} date={s.date} live until={until} spot={market?.spot} time={market?.time}
+        volatility={market?.volatility} status={s.status} pnl={member ? undefined : { net: Math.round(pnl), open: tradeGroups(open).length, closed: tradeGroups(closed.filter(filled)).length }} />}
+      <div className="flex flex-wrap items-start gap-4">
+        <div className="min-w-0 flex-[999_1_40rem] space-y-4">
+          <SurgePanel live date={s.date} underlying={underlying} nav={nav} until={until} sessionId={read ? s.session : undefined} percent={member} waiting={waiting}
+            drawing={tradable ? desk.drawing : undefined} desk={controls || tradable ? <>{controls}{tradable && <ChartOrdersPanel desk={desk} embedded />}</> : undefined}
+            trades={chartTrades([...open, ...closed].filter((p) => p.opened).map((p) => liveAsStored(p, s.date!)), underlying, null, strategyShort, noSpot)} />
+          <PhoneFold label="OI tape and strikes">
+            {s.date && <OiTapePanel underlying={underlying} date={s.date} live until={until}
+              trades={[...open, ...closed].filter((p) => p.opened).map((p): TapeTrade => ({ label: `${p.strategy ?? ""} ${p.side}`, opened: p.opened!, closed: p.closed, net: p.net }))} />}
+          </PhoneFold>
+        </div>
+        <aside aria-label={`${underlying}: position, trade and context`} className="flex min-w-0 flex-[1_1_24rem] flex-col gap-4 lg:max-w-[27rem]">
+          {/* the model account's rupees are the owner's; every trade reads as % of premium here (23 Nov 2026) */}
+          <Panel title="Position" right={<span className="text-xs text-muted">session {s.session}</span>}>
+            <LiveTradeList rows={open} closed={false} empty="Flat." percentOnly />
+            {closed.length > 0 && (
+              <>
+                <div className="mt-3 text-xs font-semibold text-muted">Closed today</div>
+                <LiveTradeList rows={closed} closed empty="" percentOnly />
+              </>
+            )}
+            <p className="mt-2 text-xs text-muted">{SIGNAL_NOTE}</p>
+          </Panel>
+          {/* one-click manual buy on this index (user 1 Dec 2026); renders nothing for someone who may not act on an account */}
+          {MANUAL_INDICES.has(underlying) && s.mode !== "PAPER_REPLAY" && <ManualTradePanel index={underlying} />}
+          {auctionNow && <div className="[&>div]:mt-0 [&>div]:rounded-lg [&>div]:bg-panel"><FactPanel title="Closing auction · now" facts={market!.cas} /></div>}
+          {cells.length > 0 && <Panel title={`Strategies on ${underlying}`}><StrategyList cells={cells} positions={open} underlying={underlying} percentOnly={member} /></Panel>}
+          {market && <MarketRead state={market.state} time={market.time} />}
+          {s.date && <DayContextCard date={s.date} underlying={underlying} live until={until} rail />}
+          <Details>
+            <FactPanel title="Volatility regime" facts={market?.volatility} />
+            {!auctionNow && market?.cas && (market.cas.indicative !== undefined || market.cas.iepPressurePct !== undefined)
+              && <FactPanel title="Closing auction" facts={market.cas} />}
+            {/* a replay's own day (review 2 Dec 2026: the panel showed today's PCR beside the replay) */}
+            <div className="mt-4"><PcrPanel underlying={underlying} date={until ? s.date : undefined} until={until} live /></div>
+          </Details>
+        </aside>
       </div>
     </>
+  );
+}
+
+const istToday = () => new Date(Date.now() + 330 * 60_000).toISOString().slice(0, 10);
+
+/** The side column's last panel: the volatility regime, the closing auction and the PCR, folded until asked for. */
+function Details({ children, title = "Volatility regime · closing auction · PCR" }: { children: ReactNode; title?: string }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <details className="group rounded-lg border border-line bg-panel" onToggle={(e) => setOpen((e.target as HTMLDetailsElement).open)}>
+      <summary className="flex min-h-11 cursor-pointer list-none items-center justify-between gap-2 px-4 text-sm font-semibold">
+        <span>{title}</span>
+        <span className="text-xs font-normal text-muted group-open:hidden">show</span>
+        <span className="hidden text-xs font-normal text-muted group-open:inline">hide</span>
+      </summary>
+      {open && <div className="px-4 pb-4">{children}</div>}
+    </details>
   );
 }
 
@@ -203,30 +238,36 @@ function PastDay({ underlying, day, sessionId, nav, read, inspect, member }: { u
   const r = rows[0];
   return (
     <>
-      {r && (
-        <MarketCard spot={r.spot} time={r.t} state={r.state}
-          title={<>{underlying} <span className="ml-1 text-xs font-normal text-muted">{day} at close ·{" "}
-            {inspect ? <Link to={`/sessions/${sessionId}`} className="hover:underline">session #{sessionId}</Link>
-              : <>session #{sessionId}</>}</span></>} />
-      )}
-      <div className="flex flex-col gap-4">
-      <div className="order-2 md:order-1"><DayContextCard date={day} underlying={underlying} /></div>
-      <div className="order-1 md:order-2"><SurgePanel date={day} underlying={underlying} nav={nav} sessionId={read ? sessionId : undefined} percent={member} trades={chartTrades(trades, underlying, null, strategyShort, noSpot)} /></div>
+      <IndexTape underlying={underlying} date={day} live={day === istToday()} />
+      <div className="flex flex-wrap items-start gap-4">
+        <div className="min-w-0 flex-[999_1_40rem] space-y-4">
+          <SurgePanel date={day} underlying={underlying} nav={nav} sessionId={read ? sessionId : undefined} percent={member} trades={chartTrades(trades, underlying, null, strategyShort, noSpot)} />
+          <PhoneFold label="OI tape and strikes"><OiTapePanel underlying={underlying} date={day}
+            trades={trades.map((p): TapeTrade => ({ label: `${p.strategy_id ?? ""} ${p.option_side}`, opened: p.opened_at, closed: p.closed_at, net: p.net }))} /></PhoneFold>
+          <Panel title={`Trades on ${underlying} · ${day}`}>
+            {member && <p className="mb-2 text-xs text-muted">{SIGNAL_NOTE}</p>}
+            <TradesTable rows={trades} showStrategy percentOnly={member} empty={sessionId == null ? "No live session of this day is recorded on this server (its market data is)."
+              : positions.isLoading ? "Loading…" : "No trades on this index that day."} />
+          </Panel>
+        </div>
+        <aside aria-label={`${underlying}: how the day ended and its context`} className="flex min-w-0 flex-[1_1_24rem] flex-col gap-4 lg:max-w-[27rem]">
+          {r && (
+            <Panel title="Session" right={<span className="text-xs text-muted">{day} at close</span>}>
+              <p className="text-sm">{inspect ? <Link to={`/sessions/${sessionId}`} className="text-accent hover:underline">session #{sessionId}</Link>
+                : <>session #{sessionId}</>} · {trades.length} trade{trades.length === 1 ? "" : "s"} on {underlying}</p>
+            </Panel>
+          )}
+          {rows.length > 0 && (
+            <Panel title={`How each strategy ended on ${underlying}`}>
+              <StrategyList underlying={underlying} cells={rows.map((x) => ({ strategy: x.strategy_id, underlying, time: x.t,
+                ce: storedScores(x.ce_scores, x.ce_stage), pe: storedScores(x.pe_scores, x.pe_stage) }))} />
+            </Panel>
+          )}
+          {r && <MarketRead state={r.state} time={r.t} />}
+          <DayContextCard date={day} underlying={underlying} rail />
+          <Details title="PCR through the day"><PcrPanel underlying={underlying} date={day} /></Details>
+        </aside>
       </div>
-      <PhoneFold label="OI tape and strikes"><OiTapePanel underlying={underlying} date={day}
-        trades={trades.map((p): TapeTrade => ({ label: `${p.strategy_id ?? ""} ${p.option_side}`, opened: p.opened_at, closed: p.closed_at, net: p.net }))} /></PhoneFold>
-      <PhoneFold label="PCR"><PcrPanel underlying={underlying} date={day} /></PhoneFold>
-      {rows.length > 0 && (
-        <Panel title={`How each strategy ended on ${underlying}`}>
-          <StrategyMatrix underlyings={[underlying]} cells={rows.map((x) => ({ strategy: x.strategy_id, underlying, time: x.t,
-            ce: storedScores(x.ce_scores, x.ce_stage), pe: storedScores(x.pe_scores, x.pe_stage) }))} />
-        </Panel>
-      )}
-      <Panel title={`Trades on ${underlying} · ${day}`}>
-        {member && <p className="mb-2 text-xs text-muted">{SIGNAL_NOTE}</p>}
-        <TradesTable rows={trades} showStrategy percentOnly={member} empty={sessionId == null ? "No live session of this day is recorded on this server (its market data is)."
-          : positions.isLoading ? "Loading…" : "No trades on this index that day."} />
-      </Panel>
     </>
   );
 }
@@ -243,8 +284,9 @@ function PlainLiveDay({ underlying, s, nav }: { underlying: string; s: Status; n
         trades={chartTrades([...open, ...closed].filter((p) => p.opened).map((p) => liveAsStored(p, s.date!)), underlying, null, strategyShort, noSpot)} />
       {/* one above the other (11 Nov 2026): side by side each 11-column table scrolled sideways in half the width */}
       <div className="grid gap-4">
-        <Panel title="Open positions"><LivePositions rows={open} closed={false} empty="Flat." /></Panel>
-        <Panel title="Closed today"><LivePositions rows={closed} closed empty="No closed positions yet." /></Panel>
+        {/* % of premium only, as everywhere a member reads the model account's trades (review 2 Dec 2026) */}
+        <Panel title="Open positions"><LivePositions rows={open} closed={false} empty="Flat." percentOnly /></Panel>
+        <Panel title="Closed today"><LivePositions rows={closed} closed empty="No closed positions yet." percentOnly /></Panel>
       </div>
     </>
   );
