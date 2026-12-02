@@ -1,0 +1,93 @@
+# News sources for awareness (news-awareness plan, docs/plans/2026-12-02-news-awareness-plan.md). Nothing in strategy,
+# risk, kill-switch or order code reads news. A change is a new version of this file.
+#
+#   tier      OFFICIAL (the institution itself: never wrong, often slower) | WIRE (Reuters via Google News: fast,
+#             checked) | MEDIA (Indian business press: fast, noisy)
+#   poll_sec  seconds between reads in market hours (09:00-15:45 IST weekdays); 3x slower outside, never under 60
+#   zone      the zone of a feed date that carries none (RBI's)
+#   require_topic  keep only items that match a market topic (news-topics in the code); OFFICIAL feeds post much
+#             that is not market news (SEBI recovery notices), so every source requires a topic
+# Checked 2 Dec 2026 from the Mac with the worker's own fetcher (HTTP 200, items parsed): every url below. Not used:
+# bls.gov (403 to readers), pib.gov.in (feed answers in Hindi / redirects), moneycontrol business (stale items), and
+# sebi.gov.in/sebirss.xml: its server sends an incomplete certificate chain, which Java refuses (curl / macOS fill it in);
+# SEBI's market-rule news comes through the press query "sebi-press" (MEDIA) instead of loosening TLS checks.
+version: news-sources-v1
+name: news-sources
+status: UNCALIBRATED
+
+user_agent: "Mozilla/5.0 (compatible; market-news-reader/1.0)"
+timeout_sec: 10
+
+sources:
+  - id: rbi-press
+    url: "https://www.rbi.org.in/pressreleases_rss.xml"
+    tier: OFFICIAL
+    publisher: "RBI"
+    poll_sec: 60
+    zone: "Asia/Kolkata"
+  - id: rbi-notifications
+    url: "https://www.rbi.org.in/notifications_rss.xml"
+    tier: OFFICIAL
+    publisher: "RBI"
+    poll_sec: 300
+    zone: "Asia/Kolkata"
+  - id: sebi-press
+    url: "https://news.google.com/rss/search?q=SEBI+(F%26O+OR+derivatives+OR+%22weekly+expiry%22+OR+circular+OR+%22lot+size%22+OR+margin)+when:2d&hl=en-IN&gl=IN&ceid=IN:en"
+    tier: MEDIA
+    publisher: "Google News"
+    poll_sec: 180
+    zone: "UTC"
+  - id: fed-monetary
+    url: "https://www.federalreserve.gov/feeds/press_monetary.xml"
+    tier: OFFICIAL
+    publisher: "US Federal Reserve"
+    poll_sec: 120
+    zone: "UTC"
+  - id: reuters-india
+    url: "https://news.google.com/rss/search?q=site:reuters.com+(India+OR+Nifty+OR+Sensex+OR+RBI+OR+rupee)+when:1d&hl=en-IN&gl=IN&ceid=IN:en"
+    tier: WIRE
+    publisher: "Reuters"
+    poll_sec: 120
+    zone: "UTC"
+  - id: reuters-global
+    url: "https://news.google.com/rss/search?q=site:reuters.com+(Fed+OR+Treasury+yields+OR+oil+prices+OR+Wall+Street+OR+tariffs)+when:1d&hl=en-IN&gl=IN&ceid=IN:en"
+    tier: WIRE
+    publisher: "Reuters"
+    poll_sec: 180
+    zone: "UTC"
+  - id: et-markets
+    url: "https://economictimes.indiatimes.com/markets/rssfeeds/1977021501.cms"
+    tier: MEDIA
+    publisher: "Economic Times"
+    poll_sec: 60
+    zone: "Asia/Kolkata"
+  - id: et-economy
+    url: "https://economictimes.indiatimes.com/news/economy/rssfeeds/1373380680.cms"
+    tier: MEDIA
+    publisher: "Economic Times"
+    poll_sec: 180
+    zone: "Asia/Kolkata"
+  - id: bs-markets
+    url: "https://www.business-standard.com/rss/markets-106.rss"
+    tier: MEDIA
+    publisher: "Business Standard"
+    poll_sec: 60
+    zone: "Asia/Kolkata"
+  - id: mint-markets
+    url: "https://www.livemint.com/rss/markets"
+    tier: MEDIA
+    publisher: "Mint"
+    poll_sec: 60
+    zone: "Asia/Kolkata"
+  - id: cnbctv18-market
+    url: "https://www.cnbctv18.com/commonfeeds/v1/cne/rss/market.xml"
+    tier: MEDIA
+    publisher: "CNBC-TV18"
+    poll_sec: 60
+    zone: "Asia/Kolkata"
+  - id: gnews-markets
+    url: "https://news.google.com/rss/search?q=(Nifty+OR+Sensex+OR+%22India+VIX%22+OR+%22FII%22)+when:1d&hl=en-IN&gl=IN&ceid=IN:en"
+    tier: MEDIA
+    publisher: "Google News"
+    poll_sec: 120
+    zone: "UTC"

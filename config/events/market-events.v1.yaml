@@ -1,0 +1,81 @@
+# Scheduled market events for awareness only (news-awareness plan N0, docs/plans/2026-12-02-news-awareness-plan.md).
+# Nothing in strategy, risk, kill-switch or order code reads this file: it feeds Telegram reminders and the trading
+# screen's event banner (app-execution MarketEvents). A change is a new version of this file.
+#
+#   at                 IST date and time the number or decision comes out ("YYYY-MM-DDTHH:mm")
+#   window_min         minutes after `at` the banner stays up (the market's reaction window)
+#   confirmed          true: date and time read on the source below; false: date from the source, time by convention
+#                      or the date itself still to be confirmed
+# Reminders: 15 minutes before an event that falls 09:00-15:30 IST on a weekday; an event outside market hours is in
+# the 15:35 "tonight" message before it and the 08:40 "today" message after it.
+#
+# US times converted with US Eastern Standard Time (UTC-5, early Nov - early Mar): 08:30 ET = 19:00 IST,
+# 14:00 ET = 00:30 IST the next day.
+version: market-events-v1
+name: market-events
+status: UNCALIBRATED
+
+events:
+  - id: rbi-mpc-2026-12
+    at: "2026-12-04T10:00"
+    name: "RBI monetary policy decision (MPC 2-4 Dec)"
+    kind: CENTRAL_BANK
+    window_min: 45
+    confirmed: false
+    source: "rbi.org.in press release on the 2026-27 MPC schedule (2-4 Dec); 10:00 announcement on the last day by convention"
+  - id: rbi-presser-2026-12
+    at: "2026-12-04T12:00"
+    name: "RBI Governor's press conference"
+    kind: CENTRAL_BANK
+    window_min: 45
+    confirmed: false
+    source: "by convention two hours after the policy announcement; confirm on rbi.org.in"
+  - id: us-jobs-2026-11
+    at: "2026-12-04T19:00"
+    name: "US jobs report for November (08:30 ET)"
+    kind: MACRO_DATA
+    window_min: 30
+    confirmed: true
+    source: "bls.gov/schedule/news_release/empsit.htm (Fri 4 Dec 2026, 8:30 a.m. ET)"
+  - id: us-cpi-2026-11
+    at: "2026-12-10T19:00"
+    name: "US CPI for November (08:30 ET)"
+    kind: MACRO_DATA
+    window_min: 30
+    confirmed: true
+    source: "bls.gov/schedule/news_release/cpi.htm (Thu 10 Dec 2026, 8:30 a.m.)"
+  - id: fomc-2026-12
+    at: "2026-12-10T00:30"
+    name: "FOMC decision (8-9 Dec, 14:00 ET on 9 Dec)"
+    kind: CENTRAL_BANK
+    window_min: 60
+    confirmed: true
+    source: "federalreserve.gov FOMC calendar 2026 (8-9 Dec); statement 2:00 p.m. ET"
+  - id: us-cpi-2026-12
+    at: "2027-01-13T19:00"
+    name: "US CPI for December (08:30 ET)"
+    kind: MACRO_DATA
+    window_min: 30
+    confirmed: true
+    source: "bls.gov/schedule/news_release/cpi.htm (13 Jan 2027)"
+  - id: fomc-2027-01
+    at: "2027-01-28T00:30"
+    name: "FOMC decision (26-27 Jan, 14:00 ET on 27 Jan)"
+    kind: CENTRAL_BANK
+    window_min: 60
+    confirmed: true
+    source: "federalreserve.gov press release 12 Nov 2026, revised 2027 FOMC schedule (tentative until the meeting before)"
+  - id: union-budget-2027
+    at: "2027-02-01T11:00"
+    name: "Union Budget 2027-28 (speech from 11:00)"
+    kind: FISCAL
+    window_min: 240
+    confirmed: false
+    source: "1 Feb by convention; confirm when the Finance Ministry announces"
+  - id: rbi-mpc-2027-02
+    at: "2027-02-05T10:00"
+    name: "RBI monetary policy decision (February MPC)"
+    kind: CENTRAL_BANK
+    window_min: 45
+    confirmed: false
+    source: "nse-bse-sessions.v3 events list; confirm on rbi.org.in's 2026-27 MPC schedule"

@@ -38,6 +38,12 @@ management:
         include: health,info
 
 autotrade:
+  # Market news for awareness (docs/plans/2026-12-02-news-awareness-plan.md): feeds, unusual moves, Telegram alerts and
+  # briefs to the owner's chat and subscribed people. Nothing in trading reads it. Off until trading-core applied V68.
+  news:
+    enabled: ${AUTOTRADE_NEWS:false}   # on in docker-compose.gcp.yml only: one worker sends, never the Mac and GCP both
+    sources-file: config/news/news-sources.v1.yaml
+    hourly-cap: 10                    # alerts an hour at most (briefs and source warnings not counted)
   execution:
     tenant: owner
     copy-group: LIVE-SET
@@ -52,6 +58,9 @@ autotrade:
     # Holidays for the 08:30 login links and the 09:10 login board. Keep equal to trading-core's
     # autotrade.trading.exchange-file: a new exchange file version is changed in both places.
     exchange-file: config/exchange/nse-bse-sessions.v3.yaml
+    # Scheduled market events for awareness (news plan N0, 2 Dec 2026): Telegram reminders and the screen banner only;
+    # nothing in trading reads it. A change is a new version of the file.
+    events-file: config/events/market-events.v1.yaml
     broker-funds: 1000000000         # DRY_RUN in L1: simulated broker funds (L2 reads the broker)
     # READ_LIVE probe (code review 8 Nov 2026; Zerodha too from 16 Nov 2026): a broker's DRY_RUN route on dry_run_market BROKER reads the
     # real session's orders, trades and positions at its open and every `every` (ISO-8601; blank = off), audits a

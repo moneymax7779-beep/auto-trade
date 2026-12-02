@@ -43,6 +43,8 @@ services:
       KITE_API_KEY: ${KITE_API_KEY:-}
       KITE_API_SECRET: ${KITE_API_SECRET:-}
       AUTOTRADE_EXECUTION_COPY_GROUP: LIVE-SET
+      # news awareness (2 Dec 2026): feeds, unusual moves, Telegram alerts and briefs; only this worker sends them
+      AUTOTRADE_NEWS: ${AUTOTRADE_NEWS:-true}
       # mobile phase 0: the site's address in one place (.env AUTOTRADE_PUBLIC_HOST); today's sslip.io name by default
       AUTOTRADE_PUBLIC_BASE_URL: https://${AUTOTRADE_PUBLIC_HOST:-autotrade.136-82-45-194.sslip.io}
       AUTOTRADE_EXECUTION_KEYCLOAK_URL: http://keycloak:8180/auth
