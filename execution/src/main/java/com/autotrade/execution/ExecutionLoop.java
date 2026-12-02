@@ -95,6 +95,24 @@ public final class ExecutionLoop implements AutoCloseable {
     private final Map<Long, AccountLease> leases = new ConcurrentHashMap<>();
     private final Map<Long, FollowerSimulator> simulators = new ConcurrentHashMap<>();
     private final Map<Long, Instant> reconciled = new ConcurrentHashMap<>();
+    /**
+     * Review 2 Dec 2026: the last reconciliation that actually read the broker (whatever it found), per account.
+     * {@link #reconciled} is the last attempt; a failed read updates only that one. Entries are held while this is missing
+     * (after a takeover, a restart or a new route) or older than {@link #ENTRY_HOLD_AFTER}.
+     */
+    private final Map<Long, Instant> reconciledOk = new ConcurrentHashMap<>();
+    /** Failed reconciliation reads in a row, per account (the alert goes out once, at {@link #FAILING_ALERT_AFTER}). */
+    private final Map<Long, Integer> reconcileFailures = new ConcurrentHashMap<>();
+    /** One failed read is let through; a second in a row holds entries (2 checks + a turn's slack). */
+    static final java.time.Duration ENTRY_HOLD_AFTER = RECONCILE_EVERY.multipliedBy(2).plusSeconds(15);
+    static final int FAILING_ALERT_AFTER = 3;
+    private volatile java.time.Duration entryHoldAfter = ENTRY_HOLD_AFTER;
+
+    /** Tests: how old the last successful reconciliation may be before entries are held. */
+    ExecutionLoop withEntryHoldAfter(java.time.Duration after) {
+        this.entryHoldAfter = after;
+        return this;
+    }
     private final Map<Long, FollowerRisk> risks = new ConcurrentHashMap<>();
     private final Map<Long, String> signatures = new ConcurrentHashMap<>();
     private final Map<Long, AccountStatus> status = new ConcurrentHashMap<>();
@@ -325,6 +343,51 @@ public final class ExecutionLoop implements AutoCloseable {
         reconciled.remove(accountId);
     }
 
+    /** Forgets the account's reconciliations, so it reconciles, and holds entries until that succeeds. */
+    private void forgetReconciliation(long accountId) {
+        reconciled.remove(accountId);
+        reconciledOk.remove(accountId);
+    }
+
+    /**
+     * Why the account's new entries are held now (null: not held): no broker read has succeeded since the lease, the
+     * route or the worker began, or the last one is older than {@link #ENTRY_HOLD_AFTER}.
+     */
+    String entryHold(long accountId, Instant now) {
+        Instant ok = reconciledOk.get(accountId);
+        if (ok == null) {
+            return "no reconciliation with the broker has succeeded yet on this worker (after a start, takeover or new "
+                    + "route): entries wait for one; exits continue";
+        }
+        if (ok.plus(entryHoldAfter).isBefore(now)) {
+            return "the broker's positions and orders could not be read for " + java.time.Duration.between(ok, now)
+                    .toSeconds() + " s (" + reconcileFailures.getOrDefault(accountId, 0) + " failed reads in a row): "
+                    + "hand trades cannot be seen, so entries wait; exits continue";
+        }
+        return null;
+    }
+
+    /** A reconciliation read failed: counted, and audited once when it reaches {@link #FAILING_ALERT_AFTER} in a row. */
+    private void reconcileFailed(BrokerAccount account, BrokerException e) {
+        int n = reconcileFailures.merge(account.id(), 1, Integer::sum);
+        if (n == FAILING_ALERT_AFTER) {
+            Instant ok = reconciledOk.get(account.id());
+            new KillSwitches(dataSource).audit(account, workerId, "RECONCILIATION_FAILING", Map.of(
+                    "failed_in_a_row", n, "kind", String.valueOf(e.kind()), "message", String.valueOf(e.getMessage()),
+                    "last_success", ok == null ? "none on this worker" : ok.toString()));
+        }
+    }
+
+    /** A reconciliation read succeeded: the failure count ends (audited when it had alerted). */
+    private void reconcileSucceeded(BrokerAccount account, Instant at) {
+        reconciledOk.put(account.id(), at);
+        Integer failed = reconcileFailures.remove(account.id());
+        if (failed != null && failed >= FAILING_ALERT_AFTER) {
+            new KillSwitches(dataSource).audit(account, workerId, "RECONCILIATION_RESTORED", Map.of(
+                    "failed_in_a_row", failed));
+        }
+    }
+
     /**
      * An idle account's READ_LIVE probe: open while the account has today's ACTIVE session (a new login opens a fresh one),
      * closed otherwise; a failed open is tried again after {@link #PROBE_RETRY}. Returns the status line.
@@ -373,7 +436,7 @@ public final class ExecutionLoop implements AutoCloseable {
                 risks.remove(account.id());
                 simulators.remove(account.id());
                 connections.drop(account.id());
-                reconciled.remove(account.id());                     // the new route is reconciled before it trades
+                forgetReconciliation(account.id());                  // the new route is reconciled before it trades
                 log.info("account {} ({}) changed ({} -> {}): route rebuilt", account.id(), account.displayName(), before,
                         signature);
             }
@@ -420,7 +483,7 @@ public final class ExecutionLoop implements AutoCloseable {
                 }
                 lease = acquired.get();
                 leases.put(account.id(), lease);
-                reconciled.remove(account.id());                     // recovery: reconcile before the first order
+                forgetReconciliation(account.id());                  // recovery: reconcile before the first order
                 log.info("lease taken for account {} ({}), epoch {}", account.id(), account.displayName(), lease.epoch());
             }
             long epoch = lease.epoch();
@@ -431,7 +494,9 @@ public final class ExecutionLoop implements AutoCloseable {
                     try {
                         BrokerReconciler.Check c = reconciler(account).check(account, route.connection());
                         check = c.matched() ? "" : ", RECONCILIATION " + c.differences();
+                        reconcileSucceeded(account, Instant.now());     // read; a difference is the reconciler's kill
                     } catch (BrokerException e) {
+                        reconcileFailed(account, e);
                         if (e.isNoMarketData()) {
                             // 23 Nov 2026: the app may not read prices; the login is valid and stays (see BrokerException)
                             new KillSwitches(dataSource).noMarketData(account, workerId,
@@ -447,7 +512,8 @@ public final class ExecutionLoop implements AutoCloseable {
                         } else {
                             // review 8 Nov 2026: a failed read (positions, orders) was rethrown, so the turn skipped the
                             // simulator and no exit went out while the read kept failing. Now it is noted and the turn
-                            // goes on; the next check is RECONCILE_EVERY later
+                            // goes on; the next check is RECONCILE_EVERY later. Review 2 Dec 2026: the attempt is noted
+                            // (reconciled) but not the success (reconciledOk), so entries are held once it stays failed
                             log.warn("account {}: reconciliation not done ({}): {}", account.id(), e.kind(), e.getMessage());
                             check = ", RECONCILIATION NOT DONE (" + e.kind() + ": " + e.getMessage() + ")";
                         }
@@ -457,6 +523,14 @@ public final class ExecutionLoop implements AutoCloseable {
             }
             FollowerSimulator simulator = simulators.computeIfAbsent(account.id(), id -> follower(account, risk, route,
                     epoch));
+            String hold = route.connection() != null ? entryHold(account.id(), Instant.now()) : null;
+            simulator.holdEntries(hold);
+            if (route.connection() != null) {
+                simulator.withBrokerDay(reconciler(account).brokerDay(account.id()));
+            }
+            if (hold != null) {
+                check += ", ENTRIES HELD (" + hold + ")";
+            }
             int executed = 0, skipped = 0, rejected = 0;
             double net = 0;
             Map<String, Integer> reasons = new LinkedHashMap<>();

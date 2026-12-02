@@ -455,6 +455,61 @@ class ExecutionLoopIT {
     }
 
     @Test
+    void entriesWaitWhileTheBrokerCannotBeReadAndExitsDoNot() throws Exception {
+        // review 2 Dec 2026 (zt-mcp-forecast F-12): a failed reconciliation read was still counted as a reconciliation, so
+        // entries went on while hand trades could not be seen. Now: no success yet on a worker -> held; the last success
+        // too old -> held, alerted once at 3 failed reads in a row, and released (alerted) by the next success
+        LocalDate today = LocalDate.now(ZoneId.of("Asia/Kolkata"));
+        Kite k = enteredKiteFollower("hal", today);
+        QuoteSource none = (d, u, t, at) -> Double.NaN;
+        try (ExecutionLoop loop = new ExecutionLoop(dataSource, "t-hal", "SET-hal", "worker-H", k.costs(), none, 1e9)) {
+            assertThat(loop.entryHold(k.follower(), Instant.now())).as("no reconciliation yet").contains("no reconciliation");
+            loop.withEntryHoldAfter(java.time.Duration.ofSeconds(1));
+            loop.tick(today, 20_000);
+            assertThat(positionState(k.follower())).as("reconciled first, then entered").isEqualTo("OPEN");
+            assertThat(loop.entryHold(k.follower(), Instant.now())).isNull();
+
+            Thread.sleep(1_500);                                       // the last success is now older than the hold
+            KiteSimulator kite = loop.connections().simulator(k.follower(), KiteSimulator.class);
+            for (int i = 0; i < 3; i++) {
+                loop.reconcileNextTurn(k.follower());
+                kite.failNext("positions", KiteSimulator.Fault.HTTP_500);
+                if (i == 2) {                                          // the held one exits; another contract enters
+                    new SignalDecisionStore(dataSource).insert(new SignalDecision(k.group(), 9501, today,
+                            Instant.now().minusSeconds(5), "opening-drive", 2, "NIFTY", SignalDecision.Action.EXIT, "PE",
+                            null, "EXIT", "TARGET", 3000047168L, "NSE_FO|47168", "NIFTY 23100 PE", 65, 120, 0, 500_000, 20,
+                            "hal:exit", Map.of()));
+                    jdbc.update("insert into ref.instrument (snapshot_id, instrument_key, exchange_token, segment, exchange, "
+                            + "type, underlying, trading_symbol, expiry, strike, lot_size, tick_size, freeze_quantity, weekly) "
+                            + "values (900, 'NSE_FO|47169', '47169', 'NSE_FO', 'NSE', 'PE', 'NIFTY', 'NIFTY 23150 PE', ?, "
+                            + "23150, 65, 0.05, 1755, true) on conflict do nothing", java.sql.Date.valueOf(today.plusDays(4)));
+                    new SignalDecisionStore(dataSource).insert(new SignalDecision(k.group(), 9502, today,
+                            Instant.now().minusSeconds(5), "opening-drive", 2, "NIFTY", SignalDecision.Action.ENTER, "PE",
+                            null, "CONFIRMED", "IT", 3000047169L, "NSE_FO|47169", "NIFTY 23150 PE", 65, 100, 130_000,
+                            500_000, 20, "hal:enter2", Map.of("strategy_lots", 1.0, "intended_lots", 1.0, "stop_pct", 25.0)));
+                }
+                loop.tick(today, 20_000);
+            }
+            assertThat(positionState(k.follower())).as("the exit is not held").isEqualTo("CLOSED:TARGET");
+            assertThat(jdbc.queryForObject("select reject_code from exec.trade_intent where broker_account_id = ? "
+                    + "order by id desc limit 1", String.class, k.follower())).isEqualTo("RECONCILIATION_UNVERIFIED");
+            assertThat(jdbc.queryForObject("select count(*) from exec.audit_log where broker_account_id = ? "
+                    + "and action = 'RECONCILIATION_FAILING'", Integer.class, k.follower())).isEqualTo(1);
+            assertThat(loop.status()).filteredOn(st -> st.accountId() == k.follower()).singleElement()
+                    .satisfies(st -> assertThat(st.lastResult()).contains("ENTRIES HELD"));
+
+            loop.withEntryHoldAfter(ExecutionLoop.ENTRY_HOLD_AFTER);
+            loop.reconcileNextTurn(k.follower());
+            loop.tick(today, 20_000);
+            assertThat(loop.entryHold(k.follower(), Instant.now())).isNull();
+            assertThat(jdbc.queryForObject("select count(*) from exec.audit_log where broker_account_id = ? "
+                    + "and action = 'RECONCILIATION_RESTORED'", Integer.class, k.follower())).isEqualTo(1);
+        } finally {
+            jdbc.update("update acct.copy_group set enabled = false where id = ?", k.group());
+        }
+    }
+
+    @Test
     void aLiveAccountThatNoWorkerTradesIsSaidAtTheSquareOffNeverSkipped() throws Exception {
         // review 16 Nov 2026 (D9): the square-off walked this worker's leases only; a LIVE account whose route was refused
         // takes no lease, so its open positions were skipped in silence and its broker dropped from the retries

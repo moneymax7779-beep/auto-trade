@@ -51,6 +51,21 @@ public final class BrokerReconciler {
     public record Check(boolean matched, List<String> differences) {
     }
 
+    /**
+     * The broker's positions (our product) as read at {@code at} by the last {@link #check} (review 2 Dec 2026: the
+     * daily loss stop also counts what the broker says the account traded today, hand trades included).
+     */
+    public record BrokerDay(Instant at, List<BrokerPosition> positions) {
+    }
+
+    /** Each account's broker positions at its last successful check. */
+    private final Map<Long, BrokerDay> brokerDays = new java.util.concurrent.ConcurrentHashMap<>();
+
+    /** The account's broker positions at its last successful check (null: none on this worker). */
+    public BrokerDay brokerDay(long accountId) {
+        return brokerDays.get(accountId);
+    }
+
     public record EndOfDay(LedgerDay ledger, List<String> differences) {
     }
 
@@ -93,7 +108,9 @@ public final class BrokerReconciler {
                     ours.put(String.valueOf(rs.getString(1)), rs.getLong(2));
                 }, account.id());
         Map<String, Long> theirs = new TreeMap<>();
-        for (BrokerPosition p : broker.positions()) {
+        List<BrokerPosition> positions = broker.positions();
+        brokerDays.put(account.id(), new BrokerDay(now, List.copyOf(positions)));
+        for (BrokerPosition p : positions) {
             if (p.netQuantity() != 0) {
                 theirs.merge(p.instrumentKey() == null ? p.symbol() : p.instrumentKey(), p.netQuantity(), Long::sum);
             }

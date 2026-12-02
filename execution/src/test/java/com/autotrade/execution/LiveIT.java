@@ -30,6 +30,7 @@ import com.autotrade.account.BrokerAccount;
 import com.autotrade.account.BrokerType;
 import com.autotrade.account.EquityMode;
 import com.autotrade.account.TradeMode;
+import com.autotrade.broker.BrokerPosition;
 import com.autotrade.broker.BrokerException;
 import com.autotrade.broker.OrderRequest;
 import com.autotrade.broker.OrderSide;
@@ -408,6 +409,45 @@ class LiveIT {
             enter(group, signalSession(group), "ma-cross", 2);
             follower(registry, a).withClock(Clock.fixed(CLOCK.instant().plusSeconds(7), IST)).run(a, group, DAY);
             assertThat(intentState(a)).isEqualTo("REJECTED_DAILY_LOSS");
+        }
+    }
+
+    /**
+     * Review 2 Dec 2026: the daily loss stop counts the broker's own day too. Rs 10,000 limit; our 16 lots are 1 a unit
+     * down (1,040 open loss), far from it; a hand trade the broker reports closed at -12,000 today takes the broker's day
+     * past the limit, so ours are sold and entries stop (basis BROKER). Without the broker's day nothing happens.
+     */
+    @Test
+    void aHandTradeLossTheBrokerReportsCountsTowardTheDailyLossStop() {
+        long group = group();
+        BrokerAccount a = account(group, true, V11, 100, "ma-cross", "oi-burst-cross");
+        jdbc.update("update acct.broker_account set daily_loss_limit = 10000 where id = ?", a.id());
+        a = new AccountStore(dataSource).byId(a.id()).orElseThrow();
+        enter(group, signalSession(group), "ma-cross", 0);
+        try (BrokerConnections registry = registry()) {
+            FollowerSimulator follower = follower(registry, a);
+            follower.run(a, group, DAY);
+            Map<String, Object> ours = jdbc.queryForMap("select quantity_open, average_entry from exec.position "
+                    + "where broker_account_id = ?", a.id());
+            long held = ((Number) ours.get("quantity_open")).longValue();
+            double average = ((Number) ours.get("average_entry")).doubleValue();
+            kite.depth(KEYS[0], List.of(new Quote.Level(average - 1, 65_000)), List.of(new Quote.Level(average - 0.5,
+                    65_000)), average - 0.8);
+            FollowerSimulator later = follower.withClock(Clock.fixed(CLOCK.instant().plusSeconds(6), IST));
+            later.run(a, group, DAY);
+            assertThat(jdbc.queryForObject("select status from exec.position where broker_account_id = ?", String.class,
+                    a.id())).as("ours alone: about 1,040 down").isEqualTo("OPEN");
+
+            BrokerReconciler.BrokerDay brokerDay = new BrokerReconciler.BrokerDay(CLOCK.instant().plusSeconds(10), List.of(
+                    new BrokerPosition(3000047168L, KITE_SYMBOLS[0], held, average, KEYS[0], held, 0, held * average, 0),
+                    new BrokerPosition(3000047170L, KITE_SYMBOLS[2], 0, 0, KEYS[2], 650, 650, 78_000, 66_000)));
+            FollowerSimulator withBroker = later.withBrokerDay(brokerDay)
+                    .withClock(Clock.fixed(CLOCK.instant().plusSeconds(12), IST));
+            withBroker.run(a, group, DAY);
+            assertThat(jdbc.queryForObject("select status || ' ' || quantity_open from exec.position "
+                    + "where broker_account_id = ?", String.class, a.id())).isEqualTo("CLOSED 0");
+            assertThat(jdbc.queryForObject("select detail ->> 'basis' from exec.audit_log where broker_account_id = ? "
+                    + "and action = 'DAILY_LOSS_STOP'", String.class, a.id())).isEqualTo("BROKER");
         }
     }
 
