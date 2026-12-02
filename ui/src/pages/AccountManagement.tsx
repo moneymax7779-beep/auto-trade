@@ -68,12 +68,14 @@ const amount = (s: string) => {
   return s.trim() === "" || !Number.isFinite(n) ? null : n;
 };
 
-export function AddAccountPanel({ tenants, members = [], onDone }: {
+export function AddAccountPanel({ tenants, members = [], onDone, openRequest = 0 }: {
   /** The caller's own workspaces it manages (not a member's daily-switch one): an account is created here. */
   tenants: ExecMe["tenants"];
   /** Members' daily-switch workspaces the caller sees: their broker is added on their Brokers page, not here. */
   members?: ExecMe["tenants"];
   onDone: (text: string, ok: boolean) => void;
+  /** Bumped by the page's "+ Add account" button: opens the form (once per bump). */
+  openRequest?: number;
 }) {
   const navigate = useNavigate();
   const { current, select } = useWorkspace();
@@ -95,6 +97,9 @@ export function AddAccountPanel({ tenants, members = [], onDone }: {
   const defaultTenant = (): number | "" =>
     current && members.some((m) => m.id === current.id) ? current.id : tenants.length === 1 ? tenants[0].id : "";
   const [tenantId, setTenantId] = useState<number | "">(defaultTenant);
+  useEffect(() => {
+    if (openRequest > 0) { setTenantId(defaultTenant()); setOpen(true); }
+  }, [openRequest]);
   const member = members.find((m) => m.id === tenantId);
   const zerodhaProfiles = (profiles.data ?? []).filter((p) => p.broker_type === "ZERODHA" && p.status === "ACTIVE"
     && (tenantId === "" || p.tenant_id === tenantId));
@@ -206,7 +211,7 @@ export function AddAccountPanel({ tenants, members = [], onDone }: {
   );
 }
 
-export function AccountDetailPanel({ accountId, canManage, canAct, onClose, onDone, dailySwitch = false }: {
+export function AccountDetailPanel({ accountId, canManage, canAct, onClose, onDone, dailySwitch = false, onDirtyChange }: {
   accountId: number;
   /** A member's workspace (trader workspaces): PAPER/LIVE is the day's switch, not a mode of the account; no Kite button here. */
   dailySwitch?: boolean;
@@ -216,6 +221,8 @@ export function AccountDetailPanel({ accountId, canManage, canAct, onClose, onDo
   canAct: boolean;
   onClose: () => void;
   onDone: (text: string, ok: boolean) => void;
+  /** Whether the settings form holds changes not saved yet (the Accounts drawer asks before it throws them away). */
+  onDirtyChange?: (dirty: boolean) => void;
 }) {
   const client = useQueryClient();
   const details = useQuery({ queryKey: ["exec-details", accountId], refetchInterval: 10000,
@@ -251,9 +258,9 @@ export function AccountDetailPanel({ accountId, canManage, canAct, onClose, onDo
     }
   }, [d, form]);
 
-  const save = useMutation({
-    mutationFn: () => {
-      if (!d || !form) throw new Error("not loaded");
+  // what the form changes against the saved account: the save's body, and "unsaved changes" while it is not empty
+  const changes = (): Record<string, unknown> => {
+      if (!d || !form) return {};
       const body: Record<string, unknown> = {};
       const alloc = amount(form.allocation);
       if (alloc != null && alloc !== d.allocatedCapital) body.allocation = alloc;
@@ -268,6 +275,17 @@ export function AccountDetailPanel({ accountId, canManage, canAct, onClose, onDo
       const before = d.strategies.filter((s) => s.enabled).map((s) => s.strategy_id).sort().join(",");
       if ([...form.strategies].sort().join(",") !== before) body.strategies = form.strategies;
       if ([...form.indices].sort().join(",") !== [...(d.underlyings ?? INDICES)].sort().join(",")) body.underlyings = form.indices;
+      return body;
+  };
+  // typed text that is not a valid amount yet is a change too (the save would refuse it, a close would lose it)
+  const dirty = Object.keys(changes()).length > 0 || (d != null && form != null && (form.allocation !== String(d.allocatedCapital)
+    || form.loss !== (d.dailyLossLimit == null ? "" : String(d.dailyLossLimit))));
+  useEffect(() => { onDirtyChange?.(dirty); }, [dirty, onDirtyChange]);
+  useEffect(() => () => onDirtyChange?.(false), [onDirtyChange]);
+  const save = useMutation({
+    mutationFn: () => {
+      if (!d || !form) throw new Error("not loaded");
+      const body = changes();
       if (Object.keys(body).length === 0) throw new Error("nothing changed");
       return postJson<AccountDetails>(`/api/execution/accounts/${accountId}/settings`, body);
     },

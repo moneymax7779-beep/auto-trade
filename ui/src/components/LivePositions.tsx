@@ -28,6 +28,9 @@ const px = (v: number | null | undefined) => (v == null || !Number.isFinite(v) ?
 const hhmm = (t: string | null) => (t ? t.slice(0, 5) : null);
 const heldOrBought = (l: PositionRow) => (l.quantity > 0 ? l.quantity : l.boughtQuantity ?? l.quantity);
 
+/** Positions as trades (a straddle's two legs are one), for counts elsewhere (the Overview, 2 Dec 2026). */
+export const tradeGroups = (rows: PositionRow[]) => group(rows);
+
 function group(rows: PositionRow[]): LiveTrade[] {
   const groups = new Map<string, PositionRow[]>();
   for (const row of rows) {
@@ -144,5 +147,40 @@ export function LivePositions({ rows, closed, empty, percentOnly = false }: { ro
         { key: "t", label: "IST", width: "6.75rem", render: (t: LiveTrade) => <span className="num whitespace-nowrap">{hhmm(t.opened)}–{hhmm(t.closed) ?? "now"}</span> },
       ]}
     />
+  );
+}
+
+/**
+ * The same trades as a compact list (the index page's side column, 2 Dec 2026): what, when, entry to now / exit, the
+ * result (and the stop-to-target bar of an open straddle). {@code percentOnly}: a member's view, no rupees.
+ */
+export function LiveTradeList({ rows, closed, empty, percentOnly = false }: { rows: PositionRow[]; closed: boolean; empty: string;
+  percentOnly?: boolean }) {
+  const trades = group(rows);
+  if (trades.length === 0) return <p className="text-sm text-muted">{empty}</p>;
+  return (
+    <ul className="divide-y divide-line">
+      {trades.map((t) => {
+        const pct = t.value != null && t.paid > 0 ? (t.value / t.paid - 1) * 100 : null;
+        return (
+          <li key={`${t.strategy}|${t.legs.map((l) => l.symbol).join("+")}|${t.opened}`} className="flex items-start justify-between gap-3 py-2 text-sm">
+            <div className="min-w-0">
+              <div className="truncate font-medium">{t.title}</div>
+              <div className="truncate text-xs text-muted" title={`${t.strategy} · ${hhmm(t.opened)}–${hhmm(t.closed) ?? "now"} · ${t.state}`}>
+                <span className="font-medium text-text">{t.strategy}</span> · {hhmm(t.opened)}–{hhmm(t.closed) ?? "now"} · {t.state}
+              </div>
+            </div>
+            <div className="shrink-0 text-right">
+              <PerLeg trade={t} value={(l) => `${px(l.averageCost)} → ${px(closed ? l.exitPrice : l.bid)}`} />
+              <div className="flex items-baseline justify-end gap-2">
+                {pct != null && <span className={`num text-xs font-semibold ${pct >= 0 ? "text-up" : "text-down"}`}>{pct >= 0 ? "+" : ""}{pct.toFixed(1)}%</span>}
+                {!percentOnly && <Pnl value={t.net} />}
+              </div>
+              {!closed && pct != null && t.targetPct != null && t.stopPct != null && <BracketBar pct={pct} stop={t.stopPct} target={t.targetPct} />}
+            </div>
+          </li>
+        );
+      })}
+    </ul>
   );
 }

@@ -7,13 +7,19 @@ interface PcrData { date: string; underlying: string; expiry?: string | null; co
 
 const num = (v: number) => v.toLocaleString("en-IN");
 
-/** Put/call OI ratio through the day (display only): above 1 more put OI than call OI (writers below the market). */
-export function PcrPanel({ underlying, date, live }: { underlying: string; date?: string; live?: boolean }) {
-  const q = useQuery({
+/** /api/pcr for one index and day (no date: today), shared by the PCR panel and the index tape. */
+export function usePcr(underlying: string, date?: string, live?: boolean) {
+  return useQuery({
     queryKey: ["pcr", underlying, date ?? "today"],
     queryFn: () => get<PcrData>(`/api/pcr?underlying=${underlying}${date ? `&date=${date}` : ""}`),
-    refetchInterval: live ? 60_000 : false,
+    // an earlier day (a replay's) does not change: read once (review 2 Dec 2026)
+    refetchInterval: live && !date ? 60_000 : false,
   });
+}
+
+/** Put/call OI ratio through the day (display only): above 1 more put OI than call OI (writers below the market). */
+export function PcrPanel({ underlying, date, live }: { underlying: string; date?: string; live?: boolean }) {
+  const q = usePcr(underlying, date, live);
   if (q.error) return <ErrorNote error={q.error} />;
   const d = q.data;
   if (!d || d.series.length === 0) {

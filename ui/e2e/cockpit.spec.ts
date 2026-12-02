@@ -1,0 +1,190 @@
+import { expect, type Page, test } from "@playwright/test";
+import { ACCOUNTS } from "./mocks";
+
+// The index cockpit (2 Dec 2026, user: "build it into the real page"): the tape on top, the chart and OI tape on the
+// left, the side column (position, trade, strategies, market read, day context, details) on the right. A live NIFTY
+// session from stored answers only: nothing reaches a server or a broker.
+
+const DAY = "2026-12-02";
+const hhmm = (m: number) => `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
+
+const VIEW = (ce: string, pe: string) => ({
+  time: "14:13", spot: 25599.25, CE: ce, PE: pe,
+  state: { direction: -0.4, participation: 0.6, structure: -0.2, continuation: 0.1, regime: "TREND_DOWN", label: "down" },
+  volatility: { atmIvPct: 14.89, ivTrend: "FLAT", vix: 16.04, vixPercentile252d: 70.63, futuresRvol: 1.35, dte: 4 },
+  cas: { phase: "OPEN" },
+});
+const POS = (over: Record<string, unknown>) => ({
+  underlying: "NIFTY", strategy: "oi-burst-cross", leg: "", side: "PE", symbol: "NIFTY 25700 PE 08 DEC 26", state: "CLOSED",
+  quantity: 0, boughtQuantity: 650, lotSize: 65, averageCost: 207.73, stages: ["CONFIRMED"], net: 69100, exitReason: "PREEMPTED",
+  exitPrice: 234.15, premiumPaid: 135024, opened: "09:18:04", closed: "11:30:02", ...over,
+});
+
+async function mock(page: Page, opts: { member?: boolean; replay?: boolean } = {}) {
+  const errors: string[] = [];
+  page.on("pageerror", (e) => errors.push(e.message));
+  const json = (body: unknown, status = 200) => ({ status, contentType: "application/json", body: JSON.stringify(body) });
+  await page.route("**/api/**", async (route) => {
+    const req = route.request();
+    const url = new URL(req.url());
+    const p = url.pathname;
+    if (p === "/api/presence") return route.fulfill({ status: 204 });
+    if (req.method() !== "GET") return route.fulfill(json({}));
+    if (p === "/api/me") return route.fulfill(json(opts.member ? { mode: "oidc", user: "m", operator: false, fullView: true } : { mode: "none", user: "local-owner", operator: true }));
+    if (p === "/api/execution/me") return route.fulfill(json({ user: "owner", admin: true, tenants: [{ id: 1, name: "Owner", role: "OWNER", mayAct: true, manages: true, canStop: true }] }));
+    if (p === "/api/execution/accounts") return route.fulfill(json(ACCOUNTS));
+    if (p === "/api/status") {
+      if (opts.replay) {
+        // a replay at 10:00:30 whose snapshot carries no VIX: the tape must not fall back to the day's close
+        const v = { ...VIEW("WATCH", "WATCH"), volatility: { atmIvPct: 14.89 } };
+        return route.fulfill(json({ session: 1300, status: "RUNNING", mode: "PAPER_REPLAY", date: DAY, lastEvent: "10:00:30", killSwitches: [],
+          strategy: { "NIFTY · ma-cross": v }, openPositions: [], closedPositions: [] }));
+      }
+      return route.fulfill(json({ session: 1292, status: "RUNNING", mode: "PAPER", date: DAY, killSwitches: [],
+        strategy: { "NIFTY · ma-cross": VIEW("WATCH", "WATCH"), "NIFTY · oi-burst-cross": VIEW("ARMED", "WATCH"), "NIFTY · expiry-trend-rider": VIEW("IDLE", "IDLE"),
+          "NIFTY · chart-line": VIEW("IDLE", "IDLE"), "SENSEX · ma-cross": VIEW("WATCH", "WATCH") },
+        openPositions: [POS({ strategy: "ma-cross", state: "OPEN", quantity: 650, net: 4200, exitReason: null, exitPrice: null, bid: 214.1, value: 139165, closed: null, opened: "13:02:11", symbol: "NIFTY 25600 PE 08 DEC 26", averageCost: 207.6 })],
+        closedPositions: [POS({}), POS({ net: 40000, averageCost: 215.77, premiumPaid: 140250.5, exitPrice: 227.86, opened: "09:21:30", closed: "15:15:00", exitReason: "FLAT_BY" })] }));
+    }
+    if (p === "/api/sessions" || p === "/api/oi-tape/days") return route.fulfill(json([]));
+    if (p === "/api/alerts") return route.fulfill(json({ active: [] }));
+    if (p === "/api/day-context") {
+      return route.fulfill(json({ date: DAY, underlying: "NIFTY", vix: [["09:15", 15.73], ["09:59", 15.91], ["10:30", 16.6], ["15:29", 17.2]],
+        vixDay: { open: 15.73, last: 17.2, percentile1y: 68, prevClose: 15.6, historyDays: 250 },
+        index: { open: 25801, high: 25816, low: 25545, last: 25599.25, lastAt: "14:13:00", prevClose: 25893, gapPct: -0.36 },
+        expectedMoveVix: 256, shape: { range: 271, bodyPct: 48, rangeVsExpected: 1.06, direction: "down", type: "mixed", final: false },
+        expiry: { expiry: "2026-12-08", calendarDays: 6, expiryDay: false }, straddle: [["09:20", 429.05, 25700, 16.0]],
+        participants: [{ who: "FII", asOf: "2026-12-01", indexFutLongPct: 23.9, indexFutLongPctChange: 0.2, indexCallNet: 0, indexPutNet: 0 }] }));
+    }
+    if (p === "/api/levels") {
+      return route.fulfill(json({ date: DAY, underlying: "NIFTY", tolerancePct: 0.04, zones: [], lines: { vwap: [], ema20: [] },
+        levels: [{ name: "ORH", group: "today", price: 25810, from: "09:30" }, { name: "ORL", group: "today", price: 25655, from: "09:30" }] }));
+    }
+    if (p === "/api/pcr") return route.fulfill(json({ date: DAY, underlying: "NIFTY", expiry: "2026-12-08", contracts: 82, series: [["09:15:00", 1.05, 1, 1], ["14:13:00", 0.65, 6.6e7, 1.0e8]] }));
+    if (p === "/api/surges") {
+      const index: [string, number][] = [];
+      for (let m = 555; m <= 853; m++) index.push([hhmm(m), 25800 - (m - 555) * 0.67]);
+      return route.fulfill(json({ date: DAY, underlyings: [{ underlying: "NIFTY", index, volume: [], surges: [], historyAvailable: true, futuresExpiry: "2026-12-29", optionsExpiry: "2026-12-08" }] }));
+    }
+    return route.fulfill(json({ message: "not mocked" }, 404));
+  });
+  return errors;
+}
+
+test.describe("desktop", () => {
+  test.use({ viewport: { width: 1536, height: 960 }, isMobile: false, hasTouch: false });
+  test.beforeEach(({}, info) => { test.skip(info.project.name !== "small-375", "desktop checks run once"); });
+
+  test("the tape, the chart on the left and the side column on the right", async ({ page }) => {
+    const errors = await mock(page);
+    await page.goto("/index/NIFTY");
+    const tape = page.getByRole("region", { name: "NIFTY now" });
+    await expect(tape).toContainText("25,599.25");
+    await expect(tape).toContainText("−293.75 (−1.13 %)");            // against the previous close 25,893
+    await expect(tape).toContainText("live · 14:13");
+    await expect(tape).toContainText("14.9 %");                       // ATM IV
+    await expect(tape).toContainText("16.04");                        // VIX
+    await expect(tape).toContainText("0.65");                         // PCR now
+    await expect(tape).toContainText("/ 1.05");
+    await expect(tape).toContainText("1.35 ×");                       // futures RVOL
+    await expect(tape).toContainText("1 open");
+    await expect(tape).toContainText("OR 25,655–25,810");
+    await tape.screenshot({ path: "e2e-out/cockpit_tape.png" });
+    expect((await tape.boundingBox())!.height).toBeLessThan(110);   // one row at 1536 px: it follows the page
+
+    const side = page.getByRole("complementary", { name: /NIFTY: position, trade and context/ });
+    await expect(side).toBeVisible();
+    await expect(side).toContainText("NIFTY 25600 PE");                // the open one
+    await expect(side).toContainText("Closed today");
+    await expect(side).toContainText("+12.7%");                        // 207.73 → 234.15
+    await expect(side).toContainText("+5.6%");
+    await expect(side).toContainText("Strategies on NIFTY");
+    await expect(side).toContainText("Idle on both sides: ETR, CHT");
+    await expect(side).toContainText("Market read");
+    await expect(side).toContainText("Gap at the open");
+    await expect(side.getByText("Volatility regime · closing auction · PCR")).toBeVisible();
+
+    // the chart is left of the side column, side by side
+    const chart = page.locator('svg[aria-roledescription="chart"]');
+    await expect(chart).toBeVisible();
+    const c = (await chart.boundingBox())!, s = (await side.boundingBox())!;
+    expect(c.x + c.width).toBeLessThanOrEqual(s.x);
+    expect(s.width).toBeGreaterThan(350);
+
+    // the tape stays under the header while the page scrolls
+    await page.mouse.wheel(0, 0);
+    await page.evaluate(() => window.scrollTo(0, 1200));
+    const header = (await page.locator("header").first().boundingBox())!;
+    const t = (await tape.boundingBox())!;
+    expect(t.y).toBeGreaterThanOrEqual(header.y + header.height - 1);
+    expect(t.y).toBeLessThan(header.y + header.height + 12);
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await page.screenshot({ path: "e2e-out/cockpit_desktop.png", fullPage: true });
+    expect(errors).toEqual([]);
+  });
+
+  test("the chart settings close to one line and open again, remembered", async ({ page }) => {
+    const errors = await mock(page);
+    await page.goto("/index/NIFTY");
+    const fold = page.getByRole("button", { name: /Chart settings/ });
+    await expect(fold).toHaveAttribute("aria-expanded", "false");       // closed at first
+    await expect(fold).toContainText("trades shown (3)");
+    await expect(fold).toContainText("surges all ≥ 5×");
+    await expect(page.getByRole("group", { name: "Chart levels" })).toHaveCount(0);
+    await fold.click();
+    await expect(fold).toHaveAttribute("aria-expanded", "true");
+    await expect(page.getByRole("group", { name: "Chart levels" })).toBeVisible();
+    await expect(page.getByRole("group", { name: "Flow filter" })).toBeVisible();
+    await page.reload();
+    await expect(page.getByRole("button", { name: /Chart settings/ })).toHaveAttribute("aria-expanded", "true");
+    await page.getByRole("button", { name: /Chart settings/ }).click();
+    await expect(page.getByRole("group", { name: "Chart levels" })).toHaveCount(0);
+    expect(errors).toEqual([]);
+  });
+
+  test("a replay's tape shows only what was known by its clock", async ({ page }) => {
+    const errors = await mock(page, { replay: true });
+    await page.goto("/index/NIFTY");
+    const tape = page.getByRole("region", { name: "NIFTY now" });
+    await expect(tape).toContainText("replay · 10:00");
+    await expect(tape).toContainText("15.91");                         // VIX at 09:59, the last minute closed by 10:00:30
+    await expect(tape).not.toContainText("17.20");                     // never the replayed day's close
+    await expect(tape).not.toContainText("H 25,816");                  // nor its range
+    await expect(tape).toContainText("1.05");                          // PCR known by then (09:15), not the 14:13 0.65
+    await expect(tape).not.toContainText("0.65");
+    expect(errors).toEqual([]);
+  });
+
+  test("a member with the full view: no P&L in the tape", async ({ page }) => {
+    const errors = await mock(page, { member: true });
+    await page.goto("/index/NIFTY");
+    const tape = page.getByRole("region", { name: "NIFTY now" });
+    await expect(tape).toContainText("25,599.25");
+    await expect(tape).not.toContainText("P&L");
+    expect(errors).toEqual([]);
+  });
+});
+
+test("phone: the side column follows the chart and nothing is wider than the phone", async ({ page }, info) => {
+  test.skip(info.project.name !== "small-375", "one phone is enough");
+  const errors = await mock(page);
+  await page.goto("/index/NIFTY");
+  await expect(page.getByRole("region", { name: "NIFTY now" })).toContainText("25,599.25");
+  const chart = page.locator('svg[aria-roledescription="chart"]');
+  const side = page.getByRole("complementary", { name: /NIFTY: position, trade and context/ });
+  await expect(side).toBeVisible();
+  expect((await side.boundingBox())!.y).toBeGreaterThan((await chart.boundingBox())!.y);
+  const width = page.viewportSize()!.width;
+  // the cockpit's own parts (the chart-order desk's Account select is known to be wider: not part of this change)
+  // every element of the tape and the side column inside the phone's width (not only their outer boxes)
+  const outside = await page.evaluate((w) => [...document.querySelectorAll<HTMLElement>('section[aria-label="NIFTY now"] *, aside *')]
+    .filter((e) => e.getBoundingClientRect().width > 0 && e.getBoundingClientRect().right > w + 1)
+    .filter((e) => ![...document.querySelectorAll<HTMLElement>("*")].some((p) => p !== e && p.contains(e)
+      && getComputedStyle(p).overflowX !== "visible" && p.getBoundingClientRect().right <= w + 1))
+    .slice(0, 5).map((e) => `${e.tagName.toLowerCase()} "${(e.textContent ?? "").slice(0, 30)}" right=${Math.round(e.getBoundingClientRect().right)}`), width);
+  expect(outside).toEqual([]);
+  const sideBox = (await side.boundingBox())!;
+  expect(sideBox.x + sideBox.width).toBeLessThanOrEqual(width + 1);
+  await page.screenshot({ path: "e2e-out/cockpit_phone.png", fullPage: true });
+  expect(errors).toEqual([]);
+});

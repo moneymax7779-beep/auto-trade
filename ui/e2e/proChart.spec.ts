@@ -408,10 +408,12 @@ test.describe("desktop", () => {
     for (let i = 0; i < 30; i++) await page.keyboard.press("+");
     await expect.poll(() => ticks(svg)).toMatch(/^\d\d:\d\d\.\.\d\d:\d\d$/);
     const labels = await svg.evaluate((el) => [...el.querySelectorAll('text[font-size="11"]')].map((x) => x.textContent ?? "").filter((x) => /^\d\d:\d\d$/.test(x)));
-    // zoomed in to the limit: about 15 minutes, labelled every minute
-    expect(labels.length).toBeGreaterThanOrEqual(14);
+    // zoomed in to the limit: about 15 minutes, labelled as densely as the chart's width allows (every minute from
+    // ~830 px of plot; since the index cockpit's side column (2 Dec 2026) a 1280 px window gives every 2 minutes)
     const mins = labels.map((t) => Number(t.slice(0, 2)) * 60 + Number(t.slice(3)));
-    expect(mins[1] - mins[0]).toBe(1);
+    const plotPx = (await svg.boundingBox())!.width * 0.84;
+    expect(mins[1] - mins[0]).toBe(plotPx >= 780 ? 1 : 2);
+    expect(labels.length).toBeGreaterThanOrEqual(plotPx >= 780 ? 14 : 7);
     expect(mins[mins.length - 1] - mins[0]).toBeLessThanOrEqual(16);
     // hovering a minute: the legend follows it, the time axis tags it
     await centre(page);

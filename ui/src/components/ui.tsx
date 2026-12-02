@@ -1,4 +1,4 @@
-import { type CSSProperties, Fragment, type ReactNode, useState } from "react";
+import { type CSSProperties, Fragment, type MouseEvent, type ReactNode, useState } from "react";
 
 /** A set of ids remembered in this browser under {@code key} (e.g. folded groups); toggle adds or removes one. */
 export function useStoredSet(key: string): [Set<string>, (id: string) => void] {
@@ -155,7 +155,7 @@ export function ConfirmButton({ label, confirmLabel, onConfirm, tone = "danger",
   );
 }
 
-export function Table<T>({ rows, columns, empty = "Nothing yet.", rowStyle, before, hidden, baseline = false }: {
+export function Table<T>({ rows, columns, empty = "Nothing yet.", rowStyle, before, hidden, baseline = false, onRowClick }: {
   rows: T[];
   /**
    * width: the column's width (CSS, e.g. "5rem"). Tables that give the same widths line up with each other; a column
@@ -171,8 +171,14 @@ export function Table<T>({ rows, columns, empty = "Nothing yet.", rowStyle, befo
   hidden?: (row: T, i: number) => boolean;
   /** Line the cells up on their first line of text (rows whose cells hold two lines, e.g. a P&L and its %). */
   baseline?: boolean;
+  /** Optional: a click anywhere on the row (not on its buttons, links or fields) opens it; the row keeps a button for keyboards. */
+  onRowClick?: (row: T, i: number) => void;
 }) {
   if (rows.length === 0) return <p className="text-sm text-muted">{empty}</p>;
+  const click = (row: T, i: number) => (e: MouseEvent) => {
+    if ((e.target as HTMLElement).closest("button, a, input, select, textarea, label")) return;
+    onRowClick?.(row, i);
+  };
   return (
     <div className="overflow-x-auto">
       <table className="w-full text-sm">
@@ -192,7 +198,8 @@ export function Table<T>({ rows, columns, empty = "Nothing yet.", rowStyle, befo
                 {heading != null && heading !== false && (
                   <tr><td colSpan={columns.length} className="px-2 pb-1 pt-4">{heading}</td></tr>
                 )}
-                {!hidden?.(row, i) && <tr className="border-b border-line/50 hover:bg-panel-2/50" style={rowStyle?.(row, i)}>
+                {!hidden?.(row, i) && <tr className={`border-b border-line/50 hover:bg-panel-2/50 ${onRowClick ? "cursor-pointer" : ""}`}
+                  style={rowStyle?.(row, i)} onClick={onRowClick ? click(row, i) : undefined}>
                   {columns.map((c) => (
                     <td key={c.key} className={`px-2 py-1.5 ${baseline ? "align-baseline" : ""} ${c.align === "right" ? "num text-right" : ""}`}>{c.render(row)}</td>
                   ))}

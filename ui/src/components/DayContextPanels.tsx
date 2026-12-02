@@ -34,8 +34,10 @@ function Tile({ label, value, sub, title }: { label: string; value: ReactNode; s
  * which is labelled as known only at the close. {@code until}: a replay's clock (15 Nov 2026: the replayed day's
  * closing VIX, range and shape showed at 09:20, the future in plain sight), so only what was known by then shows.
  */
-export function DayContextCard({ date, underlying, live, until }: { date: string | undefined; underlying: string; live?: boolean;
-  until?: string }) {
+export function DayContextCard({ date, underlying, live, until, rail = false }: { date: string | undefined; underlying: string; live?: boolean;
+  until?: string;
+  /** two tiles a row (the index page's side column, 2 Dec 2026) instead of one row across the page */
+  rail?: boolean }) {
   const ctx = useDayContext(date, underlying, live);
   if (ctx.isLoading) return <Loading what="day context" />;
   if (ctx.error) return <ErrorNote error={ctx.error} />;
@@ -50,7 +52,7 @@ export function DayContextCard({ date, underlying, live, until }: { date: string
   const shape = c.shape;
   const range = c.index ? c.index.high - c.index.low : null;
   return (
-    <div className="mb-3 grid grid-cols-2 gap-2 sm:grid-cols-4 xl:grid-cols-7">
+    <div className={rail ? "grid grid-cols-2 gap-2" : "mb-3 grid grid-cols-2 gap-2 sm:grid-cols-4 xl:grid-cols-7"}>
       <Tile label="Expiry"
         value={c.expiry ? (c.expiry.expiryDay ? "EXPIRY DAY" : `${c.expiry.calendarDays} day${c.expiry.calendarDays === 1 ? "" : "s"}`) : "–"}
         sub={c.expiry ? `nearest ${c.expiry.expiry}` : "no option data"} />

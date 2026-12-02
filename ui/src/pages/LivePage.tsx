@@ -4,7 +4,7 @@ import { Link } from "react-router";
 import {
   get, parseSide, post, rupees, type Equity, type LastDecisionRow, type MarketState, type RejectionRow,
   type SessionRow, type Status, type StrategyView, type TradePositionRow, isPrimaryLive } from "../api";
-import { ConfirmButton, ErrorNote, Loading, Panel, Pnl, Stat } from "../components/ui";
+import { ErrorNote, Loading, Panel, Pnl, Stat } from "../components/ui";
 import { groupTrades, TradesTable } from "../components/TradesTable";
 import { MarketCard } from "../components/MarketCard";
 import { splitDecisionKey, storedScores, StrategyMatrix, type MatrixCell } from "../components/strategies";
@@ -14,11 +14,13 @@ import { ManualTradePanel } from "../components/ManualTradePanel";
 import { CuesPanel } from "../components/CuesPanel";
 import { MarketRead } from "../components/MarketRead";
 import { ReplayControls } from "../components/TradeInspector";
+import { EquityCurvePanel, EventStream, IndexCards, KpiRow, StrategyTable, SystemBar, BooksTable } from "../components/OverviewParts";
 
 /** canAct false (signed in without the operator role): the same page without the kill, exit-all and stop controls. */
 export function LivePage({ canAct = true }: { canAct?: boolean }) {
   const queryClient = useQueryClient();
   const status = useQuery({ queryKey: ["status"], queryFn: () => get<Status>("/api/status"), refetchInterval: 2000 });
+  const equity = useQuery({ queryKey: ["equity"], queryFn: () => get<Equity>("/api/equity"), refetchInterval: 60_000 });
   const action = useMutation({
     mutationFn: (path: string) => post<Status>(path),
     onSuccess: (data) => queryClient.setQueryData(["status"], data),
@@ -34,7 +36,7 @@ export function LivePage({ canAct = true }: { canAct?: boolean }) {
       <AlertBanner />
       <LiveBooks />
       <ManualTradePanel />
-      <EquityPanel />
+      <EquityCurvePanel />
       <CuesPanel />
       <Panel title={s.schedule?.mode === "auto" ? "Waiting for the next trading session" : "No trading session running"}>
         {s.schedule?.mode === "auto" && next ? (
@@ -60,73 +62,52 @@ export function LivePage({ canAct = true }: { canAct?: boolean }) {
   const killed = (s.killSwitches ?? []).length > 0;
   const istMinute = Math.floor(((Date.now() / 60_000) + 330) % 1440);
   const beforeOpen = istMinute < 9 * 60 + 15;
-  const lag = s.feedLagSeconds;
 
+  /*
+   * The command center (user 2 Dec 2026): the system bar; the numbers that matter; equity beside the indices; every book,
+   * real money first, then each book's positions with their Exit; the strategies beside the event stream; the market
+   * read, manual trade and the pre-open cues (first before 09:15) after.
+   */
   return (
     <div className="space-y-4">
       <AlertBanner />
-      <Panel
-        title={<>Session {s.session} · {s.date} · <span className="text-warn">{s.mode}</span></>}
-        right={canAct &&
-          <div className="flex flex-wrap gap-2">
-            {killed ? (
-              <ConfirmButton tone="neutral" label="Release kill switch" confirmLabel="Confirm release"
-                onConfirm={() => action.mutate("/api/kill/release?scope=ALL")} />
-            ) : (
-              <ConfirmButton label="Kill switch" confirmLabel="Block new entries?"
-                onConfirm={() => action.mutate("/api/kill?scope=GLOBAL&reason=operator%20UI")} />
-            )}
-            <ConfirmButton label="Exit all" confirmLabel="Close every position?" onConfirm={() => action.mutate("/api/exit-all")} />
-            <ConfirmButton label="Stop session" confirmLabel="Exit all and stop?" onConfirm={() => action.mutate("/api/stop")} />
-          </div>
-        }
-      >
-        <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-6">
-          <Stat label="Status" value={s.status} tone={s.status === "RUNNING" ? "up" : "warn"} />
-          <Stat label="Day P&L (net of costs)" value={<Pnl value={s.dayPnl} />} />
-          <Stat label="Feed" value={s.feed} />
-          <Stat label="Last event (IST)" value={s.lastEvent?.slice(0, 8) ?? "–"} />
-          <Stat label="Feed lag" value={lag != null ? `${lag.toFixed(1)} s` : s.status === "RUNNING" ? "replay" : "closed"} tone={lag != null && lag > 5 ? "down" : undefined} />
-          <Stat label="Kill switches" value={killed ? s.killSwitches!.join(", ") : "none"} tone={killed ? "down" : "muted"} />
-        </div>
-        {killed && (
-          <p className="mt-3 text-sm text-muted">
-            {!s.dailyLossReleaseRaisePct
-              ? <>A released daily-loss switch engages again at the next entry while the day's loss is beyond the limit
-                  (₹{(s.dailyLossLimit ?? 0).toLocaleString("en-IN")}).</>
-              : (s.dailyLossReleasesLeft ?? 0) > 0
-              ? <>{s.dailyLossAutoRelease ? "The application releases the daily-loss switch itself for the first A-grade signal" : "Releasing the daily-loss switch"}{" "}
-                  (raises today's loss limit by {s.dailyLossReleaseRaisePct}% of equity; now ₹{(s.dailyLossLimit ?? 0).toLocaleString("en-IN")});{" "}
-                  {s.dailyLossReleasesLeft} release left today.</>
-              : <>The daily-loss switch cannot be released again today (limit ₹{(s.dailyLossLimit ?? 0).toLocaleString("en-IN")}).</>}
-          </p>
-        )}
-        {action.error && <div className="mt-3"><ErrorNote error={action.error} /></div>}
-      </Panel>
+      <SystemBar s={s} canAct={canAct} onAction={(path) => action.mutate(path)} />
+      {action.error && <ErrorNote error={action.error} />}
+      {killed && (
+        <p className="text-sm text-muted">
+          {!s.dailyLossReleaseRaisePct
+            ? <>A released daily-loss switch engages again at the next entry while the day's loss is beyond the limit
+                (₹{(s.dailyLossLimit ?? 0).toLocaleString("en-IN")}).</>
+            : (s.dailyLossReleasesLeft ?? 0) > 0
+            ? <>{s.dailyLossAutoRelease ? "The application releases the daily-loss switch itself for the first A-grade signal" : "Releasing the daily-loss switch"}{" "}
+                (raises today's loss limit by {s.dailyLossReleaseRaisePct}% of equity; now ₹{(s.dailyLossLimit ?? 0).toLocaleString("en-IN")});{" "}
+                {s.dailyLossReleasesLeft} release left today.</>
+            : <>The daily-loss switch cannot be released again today (limit ₹{(s.dailyLossLimit ?? 0).toLocaleString("en-IN")}).</>}
+        </p>
+      )}
 
       {canAct && <ReplayControls s={s} />}
-
-      {/* 6 Nov 2026 (user: "can we move to the top at the best place"): money first (real, then paper), then the market
-          that moves it, the strategies' state, reference panels; the pre-open cues lead only before 09:15 */}
       {beforeOpen && <CuesPanel />}
 
+      <KpiRow s={s} equity={equity.data} />
+      <div className="flex flex-wrap items-start gap-4">
+        <div className="min-w-0 flex-[999_1_40rem]"><EquityCurvePanel today={s} /></div>
+        <div className="min-w-0 flex-[1_1_22rem] lg:max-w-[28rem]"><IndexCards s={s} /></div>
+      </div>
+
+      <BooksTable />
       <LiveBooks />
-      <ManualTradePanel />
       <PaperPositions account={s.account ?? "PAPER-1"} date={s.date ?? ""} openRows={s.openPositions ?? []}
         closedRows={s.closedPositions ?? []} />
 
-      <LiveOverview date={s.date} views={s.strategy ?? {}} positions={s.openPositions ?? []} live={s.status === "RUNNING"} />
+      <div className="flex flex-wrap items-start gap-4">
+        <div className="min-w-0 flex-[999_1_40rem]"><StrategyTable s={s} /></div>
+        <div className="min-w-0 flex-[1_1_22rem] lg:max-w-[28rem]"><EventStream s={s} /></div>
+      </div>
 
-      <EquityPanel today={s} />
-
+      <LiveMarketRead date={s.date} views={s.strategy ?? {}} positions={s.openPositions ?? []} live={s.status === "RUNNING"} />
+      <ManualTradePanel />
       {!beforeOpen && <CuesPanel />}
-      <Panel title="Recent refusals (risk, stale data, missing quotes)">
-        {(s.recentRejections ?? []).length === 0 ? (
-          <p className="text-sm text-muted">None.</p>
-        ) : (
-          <ul className="num space-y-1 text-xs">{s.recentRejections!.map((r, i) => <li key={i}>{r}</li>)}</ul>
-        )}
-      </Panel>
     </div>
   );
 }
@@ -135,26 +116,18 @@ const ORDER = ["NIFTY", "SENSEX", "BANKNIFTY"];
 const rank = (u: string) => (ORDER.includes(u) ? ORDER.indexOf(u) : ORDER.length);
 const byOrder = (a: string, b: string) => rank(a) - rank(b) || a.localeCompare(b);
 
-/** Each index's market (one tile, linked to its dashboard) and every strategy's stage on it. */
-function LiveOverview({ date, views, positions, live }: { date?: string; views: Record<string, StrategyView>; positions: Status["openPositions"]; live: boolean }) {
+/** The market read of each index (what our data shows now; not a forecast), with its strategies' stages. */
+function LiveMarketRead({ date, views, positions, live }: { date?: string; views: Record<string, StrategyView>; positions: Status["openPositions"]; live: boolean }) {
   const entries = Object.entries(views).map(([key, view]) => ({ ...splitDecisionKey(key), view }));
   const underlyings = [...new Set(entries.map((e) => e.underlying))].sort(byOrder);
   const cells: MatrixCell[] = entries.map((e) => ({ strategy: e.strategy, underlying: e.underlying, time: e.view.time,
     ce: parseSide(e.view.CE), pe: parseSide(e.view.PE) }));
+  if (underlyings.length === 0) return null;
   return (
-    <>
-      <IndexTiles items={underlyings.map((u) => {
-        const v = entries.find((e) => e.underlying === u)!.view;
-        return { underlying: u, spot: v.spot, time: v.time, state: v.state };
-      })} />
-      <MarketRead date={date} live={live} positions={positions ?? []} items={underlyings.map((u) => ({
-        underlying: u, view: entries.find((e) => e.underlying === u)!.view,
-        strategies: cells.filter((c) => c.underlying === u).map((c) => ({ strategy: c.strategy, ce: c.ce, pe: c.pe })),
-      }))} />
-      <Panel title="Strategies">
-        <StrategyMatrix cells={cells} positions={positions ?? []} underlyings={underlyings} />
-      </Panel>
-    </>
+    <MarketRead date={date} live={live} positions={positions ?? []} items={underlyings.map((u) => ({
+      underlying: u, view: entries.find((e) => e.underlying === u)!.view,
+      strategies: cells.filter((c) => c.underlying === u).map((c) => ({ strategy: c.strategy, ce: c.ce, pe: c.pe })),
+    }))} />
   );
 }
 
@@ -315,62 +288,3 @@ function formatStart(value: string): string {
   return `${day} ${m[4]}`;
 }
 
-/**
- * The account's equity: starting capital plus the realised net of every finished live session (risk v8/v9 size every
- * strategy from it at the start of each session). Today's P&L is added after the session ends.
- */
-function EquityPanel({ today }: { today?: Status }) {
-  const equity = useQuery({ queryKey: ["equity"], queryFn: () => get<Equity>("/api/equity"), refetchInterval: 60000 });
-  const [open, setOpen] = useState(false);
-  if (equity.isLoading) return <Loading what="equity" />;
-  if (equity.error) return <ErrorNote error={equity.error} />;
-  const e = equity.data!;
-  const sessionCapital = today?.capital ?? e.equity;
-  const live = today?.dayPnl ?? 0;
-  const days = [...e.days].reverse();
-  return (
-    <Panel
-      title={<>Account equity · {e.account}{e.riskVersion ? <> · <span className="text-muted">{e.riskVersion}</span></> : null}</>}
-      right={
-        <button className="text-sm text-accent underline" onClick={() => setOpen(!open)}>
-          {open ? "Hide" : "Show"} day by day ({e.days.length})
-        </button>
-      }
-    >
-      <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-6">
-        <Stat label="Starting capital" value={rupees(e.startingCapital)} />
-        <Stat label={e.equityFrom ? `Realised since ${e.equityFrom}` : "Realised so far (finished sessions)"} value={<Pnl value={e.realisedNet} />} />
-        <Stat label={today ? "Capital this session" : "Capital next session"} value={rupees(sessionCapital)} />
-        <Stat label="Size factor (× strategy budgets)" value={`${(today?.budgetScale ?? e.budgetScale).toFixed(2)}×`}
-          tone={(today?.budgetScale ?? e.budgetScale) < 1 ? "down" : "up"} />
-        <Stat label="Daily loss limit" value={rupees(today?.dailyLossLimit ?? e.dailyLossLimit)} />
-        <Stat label={today ? "Equity if closed now" : "Equity"} value={rupees(sessionCapital + live)} />
-      </div>
-      {!e.equityMode && (
-        <p className="mt-2 text-sm text-muted">The risk file uses a fixed capital: profits are not added to the size.</p>
-      )}
-      {open && (
-        <div className="mt-3 overflow-x-auto">   {/* mobile phase 0: scrolls inside itself on a phone */}
-        <table className="mt-3 w-full whitespace-nowrap text-sm">
-          <thead>
-            <tr className="text-left text-muted">
-              <th className="py-1">Session</th><th className="text-right">Equity before</th>
-              <th className="text-right">Net</th><th className="text-right">Equity after</th>
-            </tr>
-          </thead>
-          <tbody>
-            {days.map((d) => (
-              <tr key={d.date} className="border-t border-line">
-                <td className="py-1 num">{d.date}</td>
-                <td className="text-right num">{rupees(d.equityBefore)}</td>
-                <td className="text-right"><Pnl value={d.net} /></td>
-                <td className="text-right num">{rupees(d.equityAfter)}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-        </div>
-      )}
-    </Panel>
-  );
-}

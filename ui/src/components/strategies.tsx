@@ -137,3 +137,55 @@ export function storedScores(scores: Scores | undefined, stage: string): Scores 
   const v = (x: number | undefined) => (x == null || x < 0 ? NaN : x);
   return { stage, early: v(scores?.early), confirm: v(scores?.confirm), runner: v(scores?.runner) };
 }
+
+/**
+ * One index's strategies as a short list (the index page's side column, 2 Dec 2026): each strategy's call and put
+ * stage, the active ones first, with any open position; the ones idle on both sides are named on one line.
+ */
+export function StrategyList({ cells, positions = [], underlying, percentOnly = false }: { cells: MatrixCell[]; positions?: PositionRow[]; underlying: string;
+  /** a member's view: an open position's result as % of its premium, not the model account's rupees */
+  percentOnly?: boolean }) {
+  const rank = (id: string) => { const i = Object.keys(STRATEGY_INFO).indexOf(id); return i < 0 ? 99 : i; };
+  const mine = cells.filter((c) => c.underlying === underlying);
+  if (mine.length === 0) return <p className="text-sm text-muted">No decisions yet.</p>;
+  const idle = (c: MatrixCell) => c.ce.stage === "IDLE" && c.pe.stage === "IDLE";
+  const active = (c: MatrixCell) => !QUIET.has(c.ce.stage) || !QUIET.has(c.pe.stage);
+  const shown = mine.filter((c) => !idle(c)).sort((a, b) => Number(active(b)) - Number(active(a)) || rank(a.strategy) - rank(b.strategy));
+  const quiet = mine.filter(idle).sort((a, b) => rank(a.strategy) - rank(b.strategy));
+  return (
+    <div className="text-sm">
+      <ul className="divide-y divide-line">
+        {shown.map((c) => {
+          const info = STRATEGY_INFO[c.strategy];
+          const open = positions.filter((p) => p.underlying === underlying && (p.strategy ?? c.strategy) === c.strategy && p.quantity > 0);
+          return (
+            <li key={c.strategy} className="py-1.5">
+              <div className="flex items-center gap-2">
+                <span className="min-w-0 flex-1 truncate font-semibold" title={info ? `${info.name}: ${info.what}` : c.strategy}>{info?.short ?? c.strategy}</span>
+                <span className="text-xs text-muted">CE</span><StageBadge stage={c.ce.stage} />
+                <span className="text-xs text-muted">PE</span><StageBadge stage={c.pe.stage} />
+              </div>
+              {info?.scores && (
+                <div className="num text-[11px] text-muted" title="early / confirm / runner scores">
+                  CE {[c.ce.early, c.ce.confirm, c.ce.runner].map((x) => (Number.isFinite(x) ? x : "–")).join("/")} · PE {[c.pe.early, c.pe.confirm, c.pe.runner].map((x) => (Number.isFinite(x) ? x : "–")).join("/")}
+                </div>
+              )}
+              {info?.when && <div className="truncate text-xs text-muted">{info.when}</div>}
+              {open.length > 0 && (
+                <div className="num text-xs">{open.map((p) => p.symbol.split(" ").slice(1, 3).join(" ")).join(" + ")} ·{" "}
+                  {percentOnly ? (() => {
+                    const paid = open.reduce((s, p) => s + (p.premiumPaid ?? 0), 0), net = open.reduce((s, p) => s + p.net, 0);
+                    return paid > 0 ? <span className={net >= 0 ? "text-up" : "text-down"}>{net >= 0 ? "+" : ""}{((net / paid) * 100).toFixed(1)}%</span> : "–";
+                  })() : <Pnl value={open.reduce((s, p) => s + p.net, 0)} />}</div>
+              )}
+            </li>
+          );
+        })}
+      </ul>
+      {quiet.length > 0 && (
+        <p className="border-t border-line pt-1.5 text-xs text-muted">Idle on both sides: {quiet.map((c) => STRATEGY_INFO[c.strategy]?.short ?? c.strategy).join(", ")}</p>
+      )}
+      {mine[0]?.time && <p className="pt-1 text-xs text-muted">as of {mine[0].time}</p>}
+    </div>
+  );
+}

@@ -52,3 +52,17 @@ export function FactPanel({ title, facts }: { title: string; facts?: Record<stri
   );
 }
 
+
+/** The four gauges alone, two by two (the index page's side column, 2 Dec 2026). */
+export function MarketRead({ state, time }: { state: MarketState; time?: string }) {
+  return (
+    <Panel title="Market read" right={<span className="text-xs text-muted">{time ? `${time} IST` : ""}{state?.label ? ` · ${state.label}` : ""}{state?.regime ? ` · ${state.regime}` : ""}</span>}>
+      <div className="grid grid-cols-2 gap-x-6 gap-y-3">
+        <SignedGauge label="Direction" value={state?.direction} />
+        <SignedGauge label="Structure" value={state?.structure} />
+        <SignedGauge label="Participation" value={state?.participation} signed={false} />
+        <SignedGauge label="Continuation" value={state?.continuation} />
+      </div>
+    </Panel>
+  );
+}
