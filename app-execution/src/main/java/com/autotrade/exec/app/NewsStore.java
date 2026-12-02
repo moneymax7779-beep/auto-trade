@@ -399,10 +399,43 @@ class NewsStore implements org.springframework.beans.factory.DisposableBean {
                 rs.getDouble(2)}).stream().findFirst();
     }
 
+    /** A stored item as the tagger reads it. */
+    record Stored(long id, Tier tier, String title, String summary) {
+    }
+
+    /**
+     * Re-tags every stored item with today's rules (the rules changed, 2 Dec 2026): below {@code keep} removed, the rest
+     * get the new importance and tags; a story whose first item was removed is led by its next one. Returns {kept,
+     * removed}.
+     */
+    int[] retag(java.util.function.Function<Stored, com.autotrade.news.Topics.Tagged> tagger, int keep) {
+        int kept = 0, removed = 0;
+        for (Stored i : jdbc.query("select id, tier, title, summary from news.item order by id", (rs, n) -> new Stored(
+                rs.getLong(1), Tier.valueOf(rs.getString(2)), rs.getString(3), rs.getString(4)))) {
+            com.autotrade.news.Topics.Tagged t = tagger.apply(i);
+            if (t.importance() < keep) {
+                jdbc.update("delete from news.item where id = ?", i.id());
+                removed++;
+            } else {
+                jdbc.update("update news.item set importance = ?, topics = ?::text[] where id = ? and (importance <> ? or topics <> ?::text[])",
+                        t.importance(), t.tags().toArray(new String[0]), i.id(), t.importance(), t.tags().toArray(new String[0]));
+                kept++;
+            }
+        }
+        if (removed > 0) {
+            // each orphaned story: its earliest remaining item becomes the root, the rest point at it
+            jdbc.update("with orphan as (select story_id old, min(id) root from news.item i where story_id is not null and not "
+                    + "exists (select 1 from news.item r where r.id = i.story_id) group by story_id) "
+                    + "update news.item i set story_id = case when i.id = o.root then null else o.root end "
+                    + "from orphan o where i.story_id = o.old");
+        }
+        return new int[] {kept, removed};
+    }
+
     /** Retention: items, sent messages and flags older than {@code days} (minute bars are kept: the detector's history). */
     int purge(int days) {
         String age = "now() - make_interval(days => ?)";
-        int n = jdbc.update("delete from news.item where seen_at < " + age, days);
+        int n = jdbc.update("delete from news.item where seen_at < " + age + " or importance < 2", days);
         jdbc.update("delete from news.alert_log where sent_at < " + age, days);
         jdbc.update("delete from news.move_flag where created_at < " + age, days);
         return n;

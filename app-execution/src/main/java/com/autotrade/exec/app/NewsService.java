@@ -27,6 +27,7 @@ import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.event.EventListener;
 import org.springframework.stereotype.Component;
 
+import com.autotrade.news.Constituents;
 import com.autotrade.news.FeedItem;
 import com.autotrade.news.FeedParser;
 import com.autotrade.news.Headline;
@@ -80,6 +81,11 @@ class NewsService implements org.springframework.beans.factory.DisposableBean {
     private final boolean enabled;
     private final String sourcesFile;
     private final int hourlyCap;
+    /** Items below this importance are not kept (user 2 Dec 2026: "keep only the important ones"). */
+    static final int KEEP = 2;
+    private final String stocksFile;
+    private final String weightsDir;
+    private volatile Constituents stocks = Constituents.NONE;
     /** Whether the owner's admin chat gets news (else the owner subscribes on the News page like anyone). */
     private final boolean ownerChat;
     private Clock clock = Clock.system(NewsStore.IST);
@@ -114,7 +120,9 @@ class NewsService implements org.springframework.beans.factory.DisposableBean {
                 @Value("${autotrade.news.enabled:false}") boolean enabled,
                 @Value("${autotrade.news.sources-file:config/news/news-sources.v1.yaml}") String sourcesFile,
                 @Value("${autotrade.news.hourly-cap:10}") int hourlyCap,
-                @Value("${autotrade.news.owner-chat:true}") boolean ownerChat) {
+                @Value("${autotrade.news.owner-chat:true}") boolean ownerChat,
+                @Value("${autotrade.news.stocks-file:config/news/nifty-stocks.v1.yaml}") String stocksFile,
+                @Value("${autotrade.news.weights-dir:config/reference/weights}") String weightsDir) {
         this.store = store;
         this.telegram = telegram;
         this.events = events;
@@ -123,6 +131,14 @@ class NewsService implements org.springframework.beans.factory.DisposableBean {
         this.sourcesFile = sourcesFile;
         this.hourlyCap = hourlyCap;
         this.ownerChat = ownerChat;
+        this.stocksFile = stocksFile;
+        this.weightsDir = weightsDir;
+    }
+
+    /** Tests: the NIFTY stocks headlines are matched against. */
+    NewsService withStocks(Constituents stocks) {
+        this.stocks = stocks;
+        return this;
     }
 
     /** Tests: the clock every time decision reads. */
@@ -159,6 +175,12 @@ class NewsService implements org.springframework.beans.factory.DisposableBean {
             return;
         }
         fetcher = new NewsFetcher(config.userAgent(), config.timeout());
+        try {
+            stocks = Constituents.load(Path.of(stocksFile), Path.of(weightsDir));
+            log.info("news: {} NIFTY stocks, weights as of {}", stocks.size(), stocks.weightsAsOf());
+        } catch (RuntimeException e) {
+            log.error("news: NIFTY stocks not loaded ({}): stock news is not kept", e.getMessage());
+        }
         timer = Executors.newScheduledThreadPool(2, r -> Thread.ofPlatform().name("news-timer").daemon(true).unstarted(r));
         readers = Executors.newFixedThreadPool(4, r -> Thread.ofPlatform().name("news-reader").daemon(true).unstarted(r));
         timer.scheduleWithFixedDelay(guard("start", this::waitForSchema), 0, 5, TimeUnit.MINUTES);
@@ -171,6 +193,10 @@ class NewsService implements org.springframework.beans.factory.DisposableBean {
         if (!store.ready()) {
             log.warn("news: schema news (V68) not applied yet: start trading-core first; checking again in 5 min");
             return;
+        }
+        int[] retag = store.retag(i -> Topics.tag(i.tier(), i.title(), i.summary(), stocks), KEEP);
+        if (retag[0] + retag[1] > 0) {
+            log.info("news: re-tagged stored items: {} kept, {} removed (below importance {})", retag[0], retag[1], KEEP);
         }
         synchronized (stories) {
             for (NewsStore.Recent r : store.recent(clock.instant().minus(Duration.ofDays(3)))) {
@@ -276,21 +302,26 @@ class NewsService implements org.springframework.beans.factory.DisposableBean {
 
     /** Stores one feed item if it is market news and new; alerts when it qualifies. Returns whether it was stored. */
     boolean accept(NewsSource s, FeedItem item, boolean primed) {
-        Topics.Tagged tagged = Topics.tag(s.tier(), item.title(), item.summary());
-        if (tagged.topics().isEmpty()) {
-            return false;
+        Topics.Tagged tagged = Topics.tag(s.tier(), item.title(), item.summary(), stocks);
+        if (tagged.importance() < KEEP) {
+            return false;                                          // user 2 Dec 2026: only the important ones are kept
         }
         Instant now = clock.instant();
         Instant published = item.published();
         if (published != null && published.isBefore(now.minus(Duration.ofDays(2)))) {
             return false;                                          // old news: not stored
         }
-        Set<String> topics = tagged.topics().stream().map(Enum::name).collect(Collectors.toSet());
+        Set<String> topics = tagged.tags();
+        // an aggregator repeats the title (and its outlet) as the summary: shown once
+        String bare = Stories.bareTitle(item.title());
+        String summary = item.summary().startsWith(bare) || bare.startsWith(item.summary()) ? "" : item.summary();
         Set<String> words = Stories.words(item.title());
         // an aggregator's item names its outlet at the end of the title: that outlet, not "Google News", counts
         String publisher = s.url().getHost().endsWith("news.google.com") && Stories.suffixPublisher(item.title()) != null
                 ? Stories.suffixPublisher(item.title()) : s.publisher();
         Story best = null;
+        Optional<Long> id;
+        long root;
         synchronized (stories) {
             if (knownLinks.putIfAbsent(item.link(), Boolean.TRUE) != null) {
                 return false;                                      // stored on an earlier read (or being stored now)
@@ -309,16 +340,15 @@ class NewsService implements org.springframework.beans.factory.DisposableBean {
                     bestScore = sim;
                 }
             }
-        }
-        // review 2 Dec 2026: the insert runs outside the lock, so a slow database never queues every reader behind it
-        Long storyId = best == null ? null : best.root();
-        Optional<Long> id = store.insert(s.id(), s.tier(), publisher, item.title(), item.link(), item.summary(), published, now,
-                topics, tagged.importance(), storyId);
-        if (id.isEmpty()) {
-            return false;                                          // already stored (same link)
-        }
-        long root = storyId == null ? id.get() : storyId;
-        synchronized (stories) {
+            // the match and the insert under one lock (2 Dec 2026: done apart, two readers carrying the same story at the
+            // same moment both made it a new story; news has its own pool, so this lock never waits on trading's)
+            Long storyId = best == null ? null : best.root();
+            id = store.insert(s.id(), s.tier(), publisher, item.title(), item.link(), summary, published, now, topics,
+                    tagged.importance(), storyId);
+            if (id.isEmpty()) {
+                return false;                                      // already stored (same link)
+            }
+            root = storyId == null ? id.get() : storyId;
             recent.add(new Story(id.get(), words, root, best == null ? s.tier() : best.rootTier(),
                     published == null ? now : published));
         }
@@ -340,8 +370,9 @@ class NewsService implements org.springframework.beans.factory.DisposableBean {
             return;
         }
         Headline h = item.get(), st = story.get();
+        boolean stock = !Messages.stocks(h).isEmpty();
         if (importance >= 3) {
-            dispatch("story:" + root + ":" + IMPORTANT, IMPORTANT, tier == Tier.OFFICIAL
+            dispatch("story:" + root + ":" + IMPORTANT, IMPORTANT, stock ? Messages.stock(h) : tier == Tier.OFFICIAL
                     ? Messages.official(h, store.summary(id)) : Messages.developing(h));
         } else if (tier == Tier.OFFICIAL && importance >= 2) {
             dispatch("story:" + root + ":" + OFFICIAL, OFFICIAL, Messages.official(h, store.summary(id)));
@@ -349,9 +380,11 @@ class NewsService implements org.springframework.beans.factory.DisposableBean {
             // the official release's title is a document name ("Monetary Policy Statement"); the first wire report on
             // it usually says what was decided (review 2 Dec 2026)
             dispatch("story:" + root + ":" + DETAIL, DETAIL, Messages.detail(h));
-        } else if (st.importance() >= 2 && st.sources() >= 3 && !st.at().isBefore(clock.instant().minus(Duration.ofHours(1)))
+        } else if (st.importance() >= 2 && st.sources() >= (stock ? 2 : 3)
+                && !st.at().isBefore(clock.instant().minus(Duration.ofHours(1)))
                 && !store.claimed("story:" + root + ":" + IMPORTANT) && !store.claimed("story:" + root + ":" + OFFICIAL)) {
-            dispatch("story:" + root + ":" + DEVELOPING, DEVELOPING, Messages.developing(st));
+            // a NIFTY stock's event alerts once two outlets carry it (one could be wrong); other stories at three
+            dispatch("story:" + root + ":" + DEVELOPING, DEVELOPING, stock ? Messages.stock(st) : Messages.developing(st));
         }
     }
 

@@ -50,6 +50,8 @@ class NewsServiceIT {
     private static final NewsSource ET = new NewsSource("et", URI.create("https://example.test/et"), Tier.MEDIA,
             "Economic Times", Duration.ofSeconds(60), IST);
 
+    private static final com.autotrade.news.Constituents STOCKS = com.autotrade.news.Constituents.load(
+            Path.of("../config/news/nifty-stocks.v1.yaml"), Path.of("../config/reference/weights"));
     private static PostgreSQLContainer postgres;
     private static HikariDataSource dataSource;
     private static JdbcTemplate jdbc;
@@ -134,8 +136,8 @@ class NewsServiceIT {
     private NewsService service(String istTime) {
         Clock clock = Clock.fixed(DAY.atTime(LocalTime.parse(istTime)).atZone(IST).toInstant(), IST);
         return new NewsService(store, telegram, new MarketEvents(MarketEvents.load(Path.of(
-                "../config/events/market-events.v1.yaml")), "v1"), new TradingDays(EXCHANGE), true, "unused", 10, true)
-                .withClock(clock).sendingInline();
+                "../config/events/market-events.v1.yaml")), "v1"), new TradingDays(EXCHANGE), true, "unused", 10, true, "unused", "unused")
+                .withClock(clock).sendingInline().withStocks(STOCKS);
     }
 
     private static FeedItem item(String title, String link, String istTime) {
@@ -217,10 +219,53 @@ class NewsServiceIT {
                 "https://rbi.example/n1", "23:29"), true);
         Clock seven = Clock.fixed(DAY.plusDays(1).atTime(7, 0, 30).atZone(IST).toInstant(), IST);
         NewsService morning = new NewsService(store, telegram, new MarketEvents(java.util.List.of(), "none"),
-                new TradingDays(EXCHANGE), true, "unused", 10, true).withClock(seven).sendingInline();
+                new TradingDays(EXCHANGE), true, "unused", 10, true, "unused", "unused").withClock(seven).sendingInline();
         morning.overnight(DAY.plusDays(1));
         morning.overnight(DAY.plusDays(1));
         assertThat(telegram.admin).singleElement().asString().startsWith("OVERNIGHT · 1 held back").contains("RBI (official)");
+    }
+
+    @Test
+    void tipsAndWrapsAreNotKeptAndAHeavyNiftyStocksResultIsSentAtOnce() {
+        NewsService news = service("16:10");
+        assertThat(news.accept(ET, item("Nifty bias bullish above 25,600; Vinay Rajani picks BHEL, GE Vernova",
+                "https://et.example/tip", "16:05"), true)).as("a tip").isFalse();
+        assertThat(news.accept(ET, item("Sensex, Nifty extend losses for second day as oil prices surge",
+                "https://et.example/wrap", "16:05"), true)).as("a wrap").isFalse();
+        assertThat(news.accept(ET, item("HDFC Bank Q3 net profit rises 12% to Rs 18,340 crore, beats estimates",
+                "https://et.example/hdfc", "16:08"), true)).isTrue();
+        assertThat(telegram.admin).singleElement().asString().startsWith("NIFTY STOCK · HDFCBANK 9.85% of NIFTY")
+                .contains("Q3 net profit");
+        assertThat(jdbc.queryForObject("select importance from news.item where link = 'https://et.example/hdfc'",
+                Integer.class)).isEqualTo(3);
+    }
+
+    @Test
+    void aLighterNiftyStocksEventAlertsOnceTwoOutletsCarryIt() {
+        NewsService news = service("11:00");
+        NewsSource bs = new NewsSource("bs", URI.create("https://example.test/bs"), Tier.MEDIA, "Business Standard",
+                Duration.ofSeconds(60), IST);
+        news.accept(ET, item("SEBI bars Wipro promoter entity from markets over insider trading", "https://et.example/w1",
+                "10:58"), true);
+        assertThat(telegram.admin).as("one outlet").isEmpty();
+        news.accept(bs, item("SEBI bars Wipro promoter entity from securities markets over insider trading",
+                "https://bs.example/w1", "10:59"), true);
+        assertThat(telegram.admin).singleElement().asString().startsWith("NIFTY STOCK · WIPRO 0.45% of NIFTY")
+                .contains("2 outlets");
+    }
+
+    @Test
+    void storedNoiseIsRemovedWhenTheRulesChange() {
+        long tip = store.insert("et", Tier.MEDIA, "ET", "Stocks to buy today: top picks", "https://et.example/old-tip", "",
+                null, Instant.parse("2026-12-04T03:00:00Z"), java.util.Set.of("MARKET_MOVE"), 1, null).orElseThrow();
+        long cpi = store.insert("et", Tier.MEDIA, "ET", "US CPI rises 0.4% in November", "https://et.example/old-cpi", "",
+                null, Instant.parse("2026-12-04T03:00:00Z"), java.util.Set.of("US_DATA"), 1, null).orElseThrow();
+        store.insert("bs", Tier.MEDIA, "BS", "Stocks to buy today: top picks", "https://bs.example/old-tip", "", null,
+                Instant.parse("2026-12-04T03:01:00Z"), java.util.Set.of("MARKET_MOVE"), 1, tip);
+        int[] r = store.retag(i -> com.autotrade.news.Topics.tag(i.tier(), i.title(), i.summary(), STOCKS), NewsService.KEEP);
+        assertThat(r).containsExactly(1, 2);
+        assertThat(jdbc.queryForObject("select importance from news.item where id = ?", Integer.class, cpi)).isEqualTo(2);
+        assertThat(jdbc.queryForObject("select count(*) from news.item", Integer.class)).isEqualTo(1);
     }
 
     @Test
