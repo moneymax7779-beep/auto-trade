@@ -258,6 +258,35 @@ class NewsServiceIT {
     }
 
     @Test
+    void everyQueryBehindTheNewsPageAndTheBannerRuns() {
+        // review 2 Dec 2026: the moves query had a bare keyword alias ("minute") and failed on the first page load;
+        // nothing had run it. Every read the page, the banner and the briefs use runs here against the real schema.
+        NewsService news = service("10:06");
+        news.accept(ET, item("Rupee falls 55 paise to 92.97 against US dollar as crude oil prices surge",
+                "https://et.example/q", "10:01"), true);
+        news.flag(DAY, java.util.Map.of("NIFTY", new MoveDetector.Move(MoveDetector.Kind.PRICE, LocalTime.of(10, 5), 5,
+                -0.006, -147, 0.0025, 24_350, 13.1, 13.9, 0.06, 0.04, Double.NaN)));
+        Instant from = DAY.atStartOfDay(IST).toInstant();
+        assertThat(store.feed(from, 1, null, null, 50)).isNotEmpty().first()
+                .satisfies(r -> assertThat(r).containsKeys("at", "topics", "story", "sources"));
+        assertThat(store.feed(from, 1, "MEDIA", "RUPEE", 50)).hasSize(1);
+        assertThat(store.flags(DAY)).singleElement().satisfies(f -> assertThat(f.get("minute")).isEqualTo("10:05"));
+        assertThat(store.alerts(from, 50)).isNotEmpty().first().satisfies(r -> assertThat(r).containsKey("sent"));
+        assertThat(store.headlines(from, DAY.plusDays(1).atStartOfDay(IST).toInstant(), 1, 50)).isNotEmpty();
+        store.sourceOk("et", 1, "\"etag\"", null);
+        store.sourceFailed("bs", "HTTP 500");
+        assertThat(store.sourceStates()).hasSize(2);
+        assertThat(store.level(subscriberAll)).isEqualTo("ALL");
+        assertThat(store.telegramLinked(subscriberAll)).isFalse();
+        assertThat(store.previousClose("NIFTY", DAY)).isNaN();
+        assertThat(store.giftNifty()).isEmpty();
+        assertThat(store.heldAtNight(from, DAY.plusDays(1).atStartOfDay(IST).toInstant())).isEmpty();
+        assertThat(store.lastFlag("NIFTY", DAY)).contains(LocalTime.of(10, 5));
+        assertThat(store.history("NIFTY", DAY, 20)).isEmpty();
+        assertThat(store.purge(45)).isZero();
+    }
+
+    @Test
     void briefsGoOnceADayWithTheDaysEvents() {
         NewsService news = service("08:45");
         news.preOpen(DAY);
