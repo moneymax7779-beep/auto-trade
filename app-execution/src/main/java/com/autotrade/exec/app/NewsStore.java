@@ -66,8 +66,9 @@ class NewsStore implements org.springframework.beans.factory.DisposableBean {
         this.own = owned ? (com.zaxxer.hikari.HikariDataSource) dataSource : null;
     }
 
+    /** Opened on its first use: on a worker with news off it never starts (review 2 Dec 2026). */
     private static DataSource pool(String url, String user, String password) {
-        com.zaxxer.hikari.HikariConfig c = new com.zaxxer.hikari.HikariConfig();
+        com.zaxxer.hikari.HikariDataSource c = new com.zaxxer.hikari.HikariDataSource();
         c.setJdbcUrl(url);
         c.setUsername(user);
         c.setPassword(password);
@@ -77,7 +78,7 @@ class NewsStore implements org.springframework.beans.factory.DisposableBean {
         c.setConnectionTimeout(5_000);
         c.setIdleTimeout(120_000);
         c.setInitializationFailTimeout(-1);                  // the database not up yet is not a failed start
-        return new com.zaxxer.hikari.HikariDataSource(c);
+        return c;
     }
 
     @Override
@@ -148,7 +149,7 @@ class NewsStore implements org.springframework.beans.factory.DisposableBean {
     }
 
     List<Recent> recent(Instant since) {
-        return jdbc.query("select i.id, i.title, coalesce(i.story_id, i.id) root, r.tier, i.link, " + AT + " at "
+        return jdbc.query("select i.id, i.title, coalesce(i.story_id, i.id) as root, r.tier, i.link, " + AT + " as at "
                 + "from news.item i join news.item r on r.id = coalesce(i.story_id, i.id) where i.seen_at >= ? order by i.id",
                 (rs, i) -> new Recent(rs.getLong(1), rs.getString(2), rs.getLong(3), Tier.valueOf(rs.getString(4)),
                         rs.getString(5), rs.getTimestamp(6).toInstant()), Timestamp.from(since));
@@ -156,9 +157,9 @@ class NewsStore implements org.springframework.beans.factory.DisposableBean {
 
     /** The stories (first items) whose time is in [from, to), with their outlets and highest importance. */
     List<Headline> headlines(Instant from, Instant to, int minImportance, int limit) {
-        return jdbc.query("select i.id, i.tier, i.publisher, i.title, i.link, " + AT + " at, s.importance, i.topics, "
-                + "s.sources from news.item i join lateral (select max(j.importance) importance, count(distinct " + OUTLET + ") "
-                + "sources from news.item j where j.id = i.id or j.story_id = i.id) s on true "
+        return jdbc.query("select i.id, i.tier, i.publisher, i.title, i.link, " + AT + " as at, s.importance, i.topics, "
+                + "s.sources from news.item i join lateral (select max(j.importance) as importance, count(distinct " + OUTLET + ") "
+                + "as sources from news.item j where j.id = i.id or j.story_id = i.id) s on true "
                 + "where " + SEEN_FROM + "i.story_id is null and " + AT + " >= ? and " + AT + " < ? and s.importance >= ? "
                 + "order by " + AT + " desc limit ?", (rs, i) -> headline(rs), Timestamp.from(from), Timestamp.from(from),
                 Timestamp.from(to), minImportance, limit);
@@ -166,16 +167,16 @@ class NewsStore implements org.springframework.beans.factory.DisposableBean {
 
     /** One story by its root id. */
     Optional<Headline> story(long root) {
-        return jdbc.query("select i.id, i.tier, i.publisher, i.title, i.link, " + AT + " at, s.importance, i.topics, "
-                + "s.sources from news.item i join lateral (select max(j.importance) importance, count(distinct " + OUTLET + ") "
-                + "sources from news.item j where j.id = i.id or j.story_id = i.id) s on true where i.id = ?",
+        return jdbc.query("select i.id, i.tier, i.publisher, i.title, i.link, " + AT + " as at, s.importance, i.topics, "
+                + "s.sources from news.item i join lateral (select max(j.importance) as importance, count(distinct " + OUTLET + ") "
+                + "as sources from news.item j where j.id = i.id or j.story_id = i.id) s on true where i.id = ?",
                 (rs, i) -> headline(rs), root).stream().findFirst();
     }
 
     /** One item by id, with its story's outlets and highest importance (the alert text is the item's own). */
     Optional<Headline> item(long id, long root) {
-        return jdbc.query("select i.id, i.tier, i.publisher, i.title, i.link, " + AT + " at, i.importance, i.topics, "
-                + "s.sources from news.item i join lateral (select count(distinct " + OUTLET + ") sources from news.item j "
+        return jdbc.query("select i.id, i.tier, i.publisher, i.title, i.link, " + AT + " as at, i.importance, i.topics, "
+                + "s.sources from news.item i join lateral (select count(distinct " + OUTLET + ") as sources from news.item j "
                 + "where j.id = ? or j.story_id = ?) s on true where i.id = ?", (rs, i) -> headline(rs), root, root, id)
                 .stream().findFirst();
     }
@@ -193,10 +194,10 @@ class NewsStore implements org.springframework.beans.factory.DisposableBean {
             args.add(topic);
         }
         args.add(limit);
-        return jdbc.queryForList("select i.id, i.tier, i.publisher, i.title, i.link, i.summary, " + Iso.of("(" + AT + ")") + " at, "
-                + "i.importance, array_to_string(i.topics, ',') topics, coalesce(i.story_id, i.id) story, "
+        return jdbc.queryForList("select i.id, i.tier, i.publisher, i.title, i.link, i.summary, " + Iso.of("(" + AT + ")") + " as at, "
+                + "i.importance, array_to_string(i.topics, ',') as topics, coalesce(i.story_id, i.id) as story, "
                 + "(select count(distinct " + OUTLET + ") from news.item j where j.id = coalesce(i.story_id, i.id) "
-                + "or j.story_id = coalesce(i.story_id, i.id)) sources from news.item i where " + SEEN_FROM + AT + " >= ? "
+                + "or j.story_id = coalesce(i.story_id, i.id)) as sources from news.item i where " + SEEN_FROM + AT + " >= ? "
                 + "and i.importance >= ?" + where
                 + " order by " + AT + " desc, i.id desc limit ?", args.toArray());
     }
@@ -224,15 +225,15 @@ class NewsStore implements org.springframework.beans.factory.DisposableBean {
             return List.of();
         }
         Map<LocalTime, Double> vix = new LinkedHashMap<>();
-        jdbc.query("select (date_trunc('minute', recv_ts) at time zone 'Asia/Kolkata')::time m, "
+        jdbc.query("select (date_trunc('minute', recv_ts) at time zone 'Asia/Kolkata')::time as m, "
                 + "(array_agg(price order by recv_ts desc, src_seq desc))[1] from md.index_tick where underlying = 'INDIA_VIX' "
                 + "and recv_ts >= ? and recv_ts < ? group by 1", rs -> {
                     vix.put(rs.getObject(1, LocalTime.class), rs.getDouble(2));
                 }, f, t);
         List<MoveDetector.Bar> out = new ArrayList<>();
         long[] previous = {-1};
-        jdbc.query("select (date_trunc('minute', recv_ts) at time zone 'Asia/Kolkata')::time m, "
-                + "(array_agg(price order by recv_ts desc, src_seq desc))[1] p, max(volume) filter (where volume is not null) v "
+        jdbc.query("select (date_trunc('minute', recv_ts) at time zone 'Asia/Kolkata')::time as m, "
+                + "(array_agg(price order by recv_ts desc, src_seq desc))[1] as p, max(volume) filter (where volume is not null) as v "
                 + "from md.future_tick "
                 + "where underlying = ? and expiry = ? and recv_ts >= ? and recv_ts < ? group by 1 order by 1", rs -> {
                     LocalTime m = rs.getObject(1, LocalTime.class);
@@ -299,8 +300,8 @@ class NewsStore implements org.springframework.beans.factory.DisposableBean {
     }
 
     List<Map<String, Object>> flags(LocalDate day) {
-        return jdbc.queryForList("select id, underlying, to_char(minute, 'HH24:MI') minute, kind, detail::text detail, "
-                + "message, " + Iso.of("created_at") + " created from news.move_flag where session_date = ? order by minute "
+        return jdbc.queryForList("select id, underlying, to_char(minute, 'HH24:MI') as minute, kind, detail::text as detail, "
+                + "message, " + Iso.of("created_at") + " as created from news.move_flag where session_date = ? order by minute "
                 + "desc, id desc", day);
     }
 
@@ -325,7 +326,7 @@ class NewsStore implements org.springframework.beans.factory.DisposableBean {
     }
 
     List<Map<String, Object>> alerts(Instant since, int limit) {
-        return jdbc.queryForList("select key, kind, message, " + Iso.of("sent_at") + " sent from news.alert_log where "
+        return jdbc.queryForList("select key, kind, message, " + Iso.of("sent_at") + " as sent from news.alert_log where "
                 + "sent_at >= ? order by sent_at desc limit ?", Timestamp.from(since), limit);
     }
 

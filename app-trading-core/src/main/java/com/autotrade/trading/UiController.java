@@ -12,7 +12,8 @@ class UiController {
         "/home", "/positions", "/ledger", "/brokers/add", "/notifications",   // mobile phases 1-2, 17 Nov 2026 (UiRoutesTest keeps this in step)
         "/admin/positions",                                                   // the admin exit desk, 20 Nov 2026
         "/admin/desk",                                                        // the owner's desk trades, 23 Nov 2026
-        "/day"})                                                              // the trader day link's page, 30 Nov 2026
+        "/day",                                                               // the trader day link's page, 30 Nov 2026
+        "/news"})                                                             // news awareness, 2 Dec 2026
     String index() {
         return "forward:/index.html";
     }
