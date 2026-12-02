@@ -115,7 +115,7 @@ public final class Topics {
     private static final Pattern COMMENTARY = Pattern.compile("(?i)\\bfaces?\\b|\\bpressures?\\b|\\bto (raise|hike|cut|hold"
             + "|keep|lower|tighten|ease)\\b|\\bplans?\\b|\\bcalls? for\\b|\\bcaution|\\btests?\\b|\\bconcerns?\\b|\\bworr"
             + "|\\bwarns?\\b|\\bflags?\\b|\\bfears?\\b|\\bhopes?\\b|\\bsignals?\\b|\\bbraces?\\b|\\burges?\\b"
-            + "|\\bsays\\b|\\bsuggests?\\b|\\bcalls on\\b"
+            + "|\\bsuggests?\\b|\\bcalls on\\b"
             + "|\\bCiti(group)?\\b|Goldman|Morgan Stanley|JPMorgan|J\\.?P\\.? Morgan|Nomura|\\bBofA\\b|Bank of America|Barclays"
             + "|\\bUBS\\b|\\bHSBC\\b|Jefferies|Macquarie|\\bCLSA\\b|Bernstein|Deutsche Bank|Societe Generale|economists?");
     /** Other countries' markets and central banks: context, not NIFTY news, unless India is in the headline. */

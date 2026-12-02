@@ -85,6 +85,8 @@ class TopicsTest {
                 STOCKS).stocks()).singleElement().asString().startsWith("NIFTY:TATASTEEL:");
         assertThat(Topics.tag(Tier.MEDIA, "FIIs remain net buyers of Indian equities at Rs 604 crore", "", STOCKS).importance())
                 .isEqualTo(2);
+        assertThat(Topics.tag(Tier.WIRE, "US private payrolls increase moderately in November, ADP says - Reuters", "", STOCKS)
+                .importance()).as("a data print attributed to its source").isEqualTo(2);
         assertThat(Topics.tag(Tier.MEDIA, "Airtel launches new prepaid plan", "", STOCKS).importance())
                 .as("a stock named, but no event that moves it").isLessThan(2);
     }
