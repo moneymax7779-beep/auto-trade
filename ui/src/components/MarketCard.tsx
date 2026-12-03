@@ -53,16 +53,38 @@ export function FactPanel({ title, facts }: { title: string; facts?: Record<stri
 }
 
 
-/** The four gauges alone, two by two (the index page's side column, 2 Dec 2026). */
-export function MarketRead({ state, time }: { state: MarketState; time?: string }) {
+/**
+ * Whether a strategy's state is a real market read. The chart-line strategy (orders drawn by hand) reads nothing: its
+ * state is NaN on every gauge with the regime "CHART_LINE", and a page that took the first strategy's state showed an
+ * empty read labelled CHART_LINE (user's screenshot, 3 Dec 2026).
+ */
+export const hasRead = (state: MarketState | null | undefined): state is MarketState =>
+  // a number, not Number(x): NaN arrives as null or "NaN", and Number(null) is 0
+  state != null && typeof state.direction === "number" && Number.isFinite(state.direction);
+
+/**
+ * The index page's side column, top (user 3 Dec 2026: "move things marked in red to the top and align it properly"):
+ * the four gauges two by two, then the day's context ({@code children}) under a rule, in one card.
+ */
+export function MarketRead({ state, time, children }: { state?: MarketState | null; time?: string; children?: ReactNode }) {
+  const read = hasRead(state);
+  const meta = read ? [time ? `${time.slice(0, 5)} IST` : "", state.label, state.regime].filter(Boolean).join(" · ") : "";
   return (
-    <Panel title="Market read" right={<span className="text-xs text-muted">{time ? `${time} IST` : ""}{state?.label ? ` · ${state.label}` : ""}{state?.regime ? ` · ${state.regime}` : ""}</span>}>
-      <div className="grid grid-cols-2 gap-x-6 gap-y-3">
-        <SignedGauge label="Direction" value={state?.direction} />
-        <SignedGauge label="Structure" value={state?.structure} />
-        <SignedGauge label="Participation" value={state?.participation} signed={false} />
-        <SignedGauge label="Continuation" value={state?.continuation} />
-      </div>
+    <Panel title="Market read" right={meta ? <span className="text-xs text-muted">{meta}</span> : undefined}>
+      {read ? (
+        <div className="grid grid-cols-2 gap-x-6 gap-y-3">
+          <SignedGauge label="Direction" value={state.direction} />
+          <SignedGauge label="Structure" value={state.structure} />
+          <SignedGauge label="Participation" value={state.participation} signed={false} />
+          <SignedGauge label="Continuation" value={state.continuation} />
+        </div>
+      ) : <p className="text-xs text-muted">No strategy has read the market yet.</p>}
+      {children != null && (
+        <div className="mt-4 border-t border-line pt-3">
+          <div className="mb-2 text-[11px] font-semibold uppercase tracking-wide text-muted">Day context</div>
+          {children}
+        </div>
+      )}
     </Panel>
   );
 }

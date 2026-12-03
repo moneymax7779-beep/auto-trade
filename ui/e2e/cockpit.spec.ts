@@ -20,7 +20,12 @@ const POS = (over: Record<string, unknown>) => ({
   exitPrice: 234.15, premiumPaid: 135024, opened: "09:18:04", closed: "11:30:02", ...over,
 });
 
-async function mock(page: Page, opts: { member?: boolean; replay?: boolean } = {}) {
+// the chart-line strategy reads no market: NaN gauges (null in JSON), regime CHART_LINE (3 Dec 2026)
+const EMPTY_READ = { direction: null, participation: null, structure: null, continuation: null, regime: "CHART_LINE", label: null };
+const LAST = (strategy: string, state: unknown) => ({ underlying: "NIFTY", strategy_id: strategy, t: "15:40:00", spot: 25648.5,
+  ce_stage: "WATCH", pe_stage: "WATCH", ce_scores: { early: 0.2 }, pe_scores: { early: 0.1 }, state, orders: null });
+
+async function mock(page: Page, opts: { member?: boolean; replay?: boolean; past?: boolean } = {}) {
   const errors: string[] = [];
   page.on("pageerror", (e) => errors.push(e.message));
   const json = (body: unknown, status = 200) => ({ status, contentType: "application/json", body: JSON.stringify(body) });
@@ -34,6 +39,7 @@ async function mock(page: Page, opts: { member?: boolean; replay?: boolean } = {
     if (p === "/api/execution/me") return route.fulfill(json({ user: "owner", admin: true, tenants: [{ id: 1, name: "Owner", role: "OWNER", mayAct: true, manages: true, canStop: true }] }));
     if (p === "/api/execution/accounts") return route.fulfill(json(ACCOUNTS));
     if (p === "/api/status") {
+      if (opts.past) return route.fulfill(json({ session: null, status: "NO_SESSION", mode: "PAPER", date: null, killSwitches: [], strategy: {}, openPositions: [], closedPositions: [] }));
       if (opts.replay) {
         // a replay at 10:00:30 whose snapshot carries no VIX: the tape must not fall back to the day's close
         const v = { ...VIEW("WATCH", "WATCH"), volatility: { atmIvPct: 14.89 } };
@@ -41,11 +47,17 @@ async function mock(page: Page, opts: { member?: boolean; replay?: boolean } = {
           strategy: { "NIFTY · ma-cross": v }, openPositions: [], closedPositions: [] }));
       }
       return route.fulfill(json({ session: 1292, status: "RUNNING", mode: "PAPER", date: DAY, killSwitches: [],
-        strategy: { "NIFTY · ma-cross": VIEW("WATCH", "WATCH"), "NIFTY · oi-burst-cross": VIEW("ARMED", "WATCH"), "NIFTY · expiry-trend-rider": VIEW("IDLE", "IDLE"),
-          "NIFTY · chart-line": VIEW("IDLE", "IDLE"), "SENSEX · ma-cross": VIEW("WATCH", "WATCH") },
+        // chart-line first: the market read must come from a strategy that reads the market
+        strategy: { "NIFTY · chart-line": { ...VIEW("IDLE", "IDLE"), state: EMPTY_READ }, "NIFTY · ma-cross": VIEW("WATCH", "WATCH"), "NIFTY · oi-burst-cross": VIEW("ARMED", "WATCH"), "NIFTY · expiry-trend-rider": VIEW("IDLE", "IDLE"),
+          "SENSEX · ma-cross": VIEW("WATCH", "WATCH") },
         openPositions: [POS({ strategy: "ma-cross", state: "OPEN", quantity: 650, net: 4200, exitReason: null, exitPrice: null, bid: 214.1, value: 139165, closed: null, opened: "13:02:11", symbol: "NIFTY 25600 PE 08 DEC 26", averageCost: 207.6 })],
         closedPositions: [POS({}), POS({ net: 40000, averageCost: 215.77, premiumPaid: 140250.5, exitPrice: 227.86, opened: "09:21:30", closed: "15:15:00", exitReason: "FLAT_BY" })] }));
     }
+    if (p === "/api/sessions" && opts.past) return route.fulfill(json([{ id: 1294, account: "PAPER-1", mode: "PAPER_LIVE", session_date: DAY, status: "ENDED" }]));
+    if (p === "/api/sessions/1294/last-decisions") {
+      return route.fulfill(json([LAST("chart-line", EMPTY_READ), LAST("ma-cross", { direction: 35, participation: 60, structure: -20, continuation: 10, regime: "TREND_UP", label: "up" })]));
+    }
+    if (p === "/api/sessions/1294/positions") return route.fulfill(json([]));
     if (p === "/api/sessions" || p === "/api/oi-tape/days") return route.fulfill(json([]));
     if (p === "/api/alerts") return route.fulfill(json({ active: [] }));
     if (p === "/api/day-context") {
@@ -157,6 +169,49 @@ test.describe("desktop", () => {
     const pcr = page.getByRole("heading", { name: "PCR · NIFTY" }).locator("xpath=ancestor::section[1]");
     await expect(pcr).toContainText("now 1.05 at 09:15");
     await expect(pcr).not.toContainText("0.65");
+    expect(errors).toEqual([]);
+  });
+
+  // user 3 Dec 2026: the market read and day context at the top of the side column, the strategies at the bottom
+  const order = (side: ReturnType<Page["getByRole"]>) => side.locator(":scope > section > header, :scope > details > summary").allInnerTexts();
+  test("side column: market read with the day context on top, strategies at the bottom; never chart-line's empty read", async ({ page }) => {
+    const errors = await mock(page);
+    await page.goto("/index/NIFTY");
+    const side = page.getByRole("complementary", { name: /NIFTY: position, trade and context/ });
+    await expect(side).toContainText("Gap at the open");
+    const heads = (await order(side)).map((h) => h.split("\n")[0]);
+    expect(heads[0]).toBe("Market read");
+    expect(heads[1]).toBe("Position");
+    expect(heads.at(-1)).toBe("Strategies on NIFTY");
+    const market = side.locator(":scope > section").first();
+    await expect(market).toContainText("Day context");
+    await expect(market).toContainText("14:13 IST · down · TREND_DOWN");
+    await expect(market).not.toContainText("CHART_LINE");
+    // the context tiles: two a row, each pair level and the same height, inside the market card; the last spans the row
+    const tiles = market.locator("[data-day-context] > div");
+    await expect(tiles).toHaveCount(7);
+    const r = await tiles.evaluateAll((els) => els.map((e) => { const b = e.getBoundingClientRect(); return [Math.round(b.top), Math.round(b.height), Math.round(b.width)]; }));
+    for (const i of [0, 2, 4]) expect([r[i + 1][0], r[i + 1][1]]).toEqual([r[i][0], r[i][1]]);
+    expect(r[6][2]).toBeGreaterThan(r[0][2] * 1.8);
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await page.screenshot({ path: "e2e-out/cockpit_side_live.png", fullPage: true });
+    expect(errors).toEqual([]);
+  });
+
+  test("an earlier day's side column: the same order, the read from a strategy that read the market", async ({ page }) => {
+    const errors = await mock(page, { past: true });
+    await page.goto(`/index/NIFTY?date=${DAY}`);
+    const side = page.getByRole("complementary", { name: /NIFTY: how the day ended/ });
+    await expect(side).toContainText("How each strategy ended on NIFTY");
+    await expect(side).toContainText("Gap at the open");
+    const heads = (await order(side)).map((h) => h.split("\n")[0]);
+    expect(heads).toEqual(["Market read", "Session", "PCR through the day", "How each strategy ended on NIFTY"]);
+    const market = side.locator(":scope > section").first();
+    await expect(market).toContainText("15:40 IST · up · TREND_UP");
+    await expect(market).toContainText("+35");
+    await expect(market).not.toContainText("CHART_LINE");
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await page.screenshot({ path: "e2e-out/cockpit_side_past.png", fullPage: true });
     expect(errors).toEqual([]);
   });
 

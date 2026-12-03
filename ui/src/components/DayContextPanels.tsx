@@ -19,12 +19,15 @@ const signed = (v: number | null | undefined, digits = 2, unit = "") =>
 const plain = (v: number | null | undefined, digits = 2) => (v == null || Number.isNaN(v) ? "–" : v.toFixed(digits));
 const points = (v: number | null | undefined) => (v == null ? "–" : Math.round(v).toLocaleString("en-IN"));
 
-function Tile({ label, value, sub, title }: { label: string; value: ReactNode; sub?: ReactNode; title?: string }) {
+function Tile({ label, value, sub, title, rail, wide }: { label: string; value: ReactNode; sub?: ReactNode; title?: string;
+  /** the side column: every tile the same height, a long note cut to two lines (the whole of it in the tooltip) */
+  rail?: boolean; wide?: boolean }) {
   return (
-    <div className="min-w-0 rounded border border-line px-3 py-2" title={title}>
-      <div className="text-xs text-muted">{label}</div>
+    <div className={`min-w-0 rounded border border-line px-3 py-2 ${rail ? "flex flex-col bg-bg/40" : ""} ${wide ? "col-span-2" : ""}`}
+      title={title ?? (rail && typeof sub === "string" ? sub : undefined)}>
+      <div className="truncate text-xs text-muted">{label}</div>
       <div className="num truncate text-sm font-semibold">{value}</div>
-      {sub != null && <div className="text-xs text-muted">{sub}</div>}
+      {sub != null && <div className={`text-xs text-muted ${rail ? "line-clamp-2" : ""}`}>{sub}</div>}
     </div>
   );
 }
@@ -52,26 +55,27 @@ export function DayContextCard({ date, underlying, live, until, rail = false }: 
   const shape = c.shape;
   const range = c.index ? c.index.high - c.index.low : null;
   return (
-    <div className={rail ? "grid grid-cols-2 gap-2" : "mb-3 grid grid-cols-2 gap-2 sm:grid-cols-4 xl:grid-cols-7"}>
-      <Tile label="Expiry"
+    // the rail: two a row, each pair the same height (a grid row stretches its cells)
+    <div data-day-context className={rail ? "grid grid-cols-2 gap-2" : "mb-3 grid grid-cols-2 gap-2 sm:grid-cols-4 xl:grid-cols-7"}>
+      <Tile rail={rail} label="Expiry"
         value={c.expiry ? (c.expiry.expiryDay ? "EXPIRY DAY" : `${c.expiry.calendarDays} day${c.expiry.calendarDays === 1 ? "" : "s"}`) : "–"}
         sub={c.expiry ? `nearest ${c.expiry.expiry}` : "no option data"} />
-      <Tile label="Gap at the open" value={signed(c.index?.gapPct, 2, " %")}
+      <Tile rail={rail} label="Gap at the open" value={signed(c.index?.gapPct, 2, " %")}
         sub={c.index?.prevClose != null ? `prev close ${points(c.index.prevClose)} → open ${points(c.index.open)}` : "no previous close"} />
-      <Tile label="India VIX" value={c.vixDay.open != null ? (replaying ? `${plain(c.vixDay.open)} at the open` : `${plain(c.vixDay.open)} → ${plain(c.vixDay.last)}`) : "–"}
+      <Tile rail={rail} label="India VIX" value={c.vixDay.open != null ? (replaying ? `${plain(c.vixDay.open)} at the open` : `${plain(c.vixDay.open)} → ${plain(c.vixDay.last)}`) : "–"}
         sub={c.vixDay.percentile1y != null ? `at the open: above ${plain(c.vixDay.percentile1y, 0)} % of the past year's closes`
           : c.vixDay.prevClose != null ? `prev close ${plain(c.vixDay.prevClose)}` : "no VIX for this day"}
         title={`previous close ${plain(c.vixDay.prevClose)} (${c.vixDay.prevDay ?? "–"})${replaying ? "" : `; day ${plain(c.vixDay.low)}–${plain(c.vixDay.high)}`}; ${c.vixDay.historyDays} days of history`} />
-      <Tile label="Expected move (VIX ÷ √252)" value={c.expectedMoveVix != null ? `±${points(c.expectedMoveVix)} pts` : "–"}
+      <Tile rail={rail} label={rail ? "Expected move" : "Expected move (VIX ÷ √252)"} value={c.expectedMoveVix != null ? `±${points(c.expectedMoveVix)} pts` : "–"}
         sub={range != null && !replaying ? `day range ${points(range)} pts${shape?.rangeVsExpected != null ? ` = ${plain(shape.rangeVsExpected)}×` : ""}` : undefined}
-        title="one standard deviation for a day from VIX at the open" />
-      <Tile label="ATM straddle at 09:20" value={opening ? `₹${plain(opening[1])}` : "–"}
+        title="one standard deviation for a day from VIX at the open (VIX ÷ √252)" />
+      <Tile rail={rail} label="ATM straddle at 09:20" value={opening ? `₹${plain(opening[1])}` : "–"}
         sub={opening ? `${points(opening[2])} strike${opening[3] != null ? ` · ≈ ${plain(opening[3], 1)} % IV` : ""}` : "no option prices"}
         title="the market's priced move to expiry; IV from the straddle (Brenner–Subrahmanyam), an approximation" />
-      <Tile label="FII index futures long" value={fii ? `${plain(fii.indexFutLongPct, 1)} %` : "–"}
+      <Tile rail={rail} label="FII index futures long" value={fii ? `${plain(fii.indexFutLongPct, 1)} %` : "–"}
         sub={fii ? `${signed(fii.indexFutLongPctChange, 1, " pts")} · Pro ${plain(pro?.indexFutLongPct, 0)} % · Client ${plain(client?.indexFutLongPct, 0)} %` : "not published"}
         title={fii ? `as published after ${fii.asOf} (NSE participant-wise OI); index calls net ${fii.indexCallNet.toLocaleString("en-IN")}, puts net ${fii.indexPutNet.toLocaleString("en-IN")}` : undefined} />
-      <Tile label={shape?.final === false ? "Day so far (hindsight)" : "Day shape (known at the close)"}
+      <Tile rail={rail} wide={rail} label={shape?.final === false ? "Day so far (hindsight)" : "Day shape (known at the close)"}
         value={shape && !replaying ? `${shape.type} ${shape.direction}` : "–"}
         sub={replaying ? "hidden in a replay until its close" : shape ? `body ${plain(shape.bodyPct, 0)} % of the range` : undefined}
         title="trend: body ≥ 60 % of the range and range ≥ the VIX-expected move; range: body < 30 %. Not knowable during the day." />
