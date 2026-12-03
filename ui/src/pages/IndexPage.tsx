@@ -13,11 +13,12 @@ import { SurgePanel, type DayNav } from "../components/SurgePanel";
 import { chartTrades, TradesTable } from "../components/TradesTable";
 import { PcrPanel } from "../components/PcrPanel";
 import { OiTapePanel, type TapeTrade } from "../components/OiTapePanel";
+import { FloatingTools, FloatingWindows, oiWindows, tradeWindows, type FloatWindow, type UnavailableWindow } from "../components/FloatingOi";
 import { ErrorNote, Loading, Panel } from "../components/ui";
 import { ReplayControls } from "../components/TradeInspector";
 import { ChartOrdersPanel, useChartDesk } from "../components/ChartOrdersPanel";
 import { PhoneFold } from "../components/PhoneFold";
-import { ManualTradePanel } from "../components/ManualTradePanel";
+import { ManualTradePanel, useManualTradeShown } from "../components/ManualTradePanel";
 
 export const INDICES = ["NIFTY", "SENSEX", "BANKNIFTY"] as const;
 /** Indices recorded for context only (charts, volume, PCR); no strategy trades them. */
@@ -152,6 +153,18 @@ function LiveDay({ underlying, s, nav, inspect, read, member }: { underlying: st
       + "On this Mac that takes a few minutes; the chart, OI tape and PCR fill in by themselves, no reload needed."
     : "No index data yet: the chart starts with the first index tick (from 09:15).";
   const cells = entries.map((e) => ({ strategy: e.strategy, underlying, time: e.view.time, ce: parseSide(e.view.CE), pe: parseSide(e.view.PE) }));
+  const tapeTrades = [...open, ...closed].filter((p) => p.opened).map((p): TapeTrade => ({ label: `${p.strategy ?? ""} ${p.side}`, opened: p.opened!, closed: p.closed, net: p.net }));
+  // the desk right above the chart: a replay's controls and the chart orders (line strategy)
+  const deskNode = controls || tradable ? <>{controls}{tradable && <ChartOrdersPanel desk={desk} embedded />}</> : null;
+  // the manual buy, as in the side column (NIFTY and SENSEX, not in a replay; nothing when no account may act)
+  const manualShown = useManualTradeShown();
+  const manualOn = MANUAL_INDICES.has(underlying) && s.mode !== "PAPER_REPLAY";
+  // expanded, these float over the chart (3 Dec 2026): the OI tape and strikes, the line orders and the manual buy
+  const windows: FloatWindow[] = s.date ? [...oiWindows({ underlying, date: s.date, live: true, until, trades: tapeTrades }),
+    ...tradeWindows(underlying, deskNode, manualOn && manualShown ? <ManualTradePanel index={underlying} /> : null, s.mode === "PAPER_REPLAY")] : [];
+  // a replay has no manual buy: its button stays in the toolbar, greyed, saying so
+  const unavailable: UnavailableWindow[] = s.mode === "PAPER_REPLAY" && MANUAL_INDICES.has(underlying) && manualShown
+    ? [{ label: "buy", why: "not in a replay" }] : [];
   // the closing auction comes forward in its own window (15:00-15:30); the rest of the day it waits under Details
   const auctionNow = !!market?.cas && (market.cas.indicative !== undefined || market.cas.iepPressurePct !== undefined)
     && market.time.slice(0, 5) >= "15:00" && market.time.slice(0, 5) <= "15:31";
@@ -167,11 +180,11 @@ function LiveDay({ underlying, s, nav, inspect, read, member }: { underlying: st
       <div className="flex flex-wrap items-start gap-4">
         <div className="min-w-0 flex-[999_1_40rem] space-y-4">
           <SurgePanel live date={s.date} underlying={underlying} nav={nav} until={until} sessionId={read ? s.session : undefined} percent={member} waiting={waiting}
-            drawing={tradable ? desk.drawing : undefined} desk={controls || tradable ? <>{controls}{tradable && <ChartOrdersPanel desk={desk} embedded />}</> : undefined}
+            drawing={tradable ? desk.drawing : undefined} desk={deskNode ?? undefined}
+            floating={windows.length ? { tools: <FloatingTools windows={windows} unavailable={unavailable} />, panels: <FloatingWindows windows={windows} /> } : undefined}
             trades={chartTrades([...open, ...closed].filter((p) => p.opened).map((p) => liveAsStored(p, s.date!)), underlying, null, strategyShort, noSpot)} />
           <PhoneFold label="OI tape and strikes">
-            {s.date && <OiTapePanel underlying={underlying} date={s.date} live until={until}
-              trades={[...open, ...closed].filter((p) => p.opened).map((p): TapeTrade => ({ label: `${p.strategy ?? ""} ${p.side}`, opened: p.opened!, closed: p.closed, net: p.net }))} />}
+            {s.date && <OiTapePanel underlying={underlying} date={s.date} live until={until} trades={tapeTrades} />}
           </PhoneFold>
         </div>
         <aside aria-label={`${underlying}: position, trade and context`} className="flex min-w-0 flex-[1_1_24rem] flex-col gap-4 lg:max-w-[27rem]">
@@ -187,7 +200,7 @@ function LiveDay({ underlying, s, nav, inspect, read, member }: { underlying: st
             <p className="mt-2 text-xs text-muted">{SIGNAL_NOTE}</p>
           </Panel>
           {/* one-click manual buy on this index (user 1 Dec 2026); renders nothing for someone who may not act on an account */}
-          {MANUAL_INDICES.has(underlying) && s.mode !== "PAPER_REPLAY" && <ManualTradePanel index={underlying} />}
+          {manualOn && <ManualTradePanel index={underlying} />}
           {auctionNow && <div className="[&>div]:mt-0 [&>div]:rounded-lg [&>div]:bg-panel"><FactPanel title="Closing auction · now" facts={market!.cas} /></div>}
           {cells.length > 0 && <Panel title={`Strategies on ${underlying}`}><StrategyList cells={cells} positions={open} underlying={underlying} percentOnly={member} /></Panel>}
           {market && <MarketRead state={market.state} time={market.time} />}
@@ -237,15 +250,26 @@ function PastDay({ underlying, day, sessionId, nav, read, inspect, member }: { u
   const rows = (last.data ?? []).filter((r) => r.underlying === underlying);
   const trades = (positions.data ?? []).filter((p) => p.underlying === underlying);
   const r = rows[0];
+  const tapeTrades = trades.map((p): TapeTrade => ({ label: `${p.strategy_id ?? ""} ${p.option_side}`, opened: p.opened_at, closed: p.closed_at, net: p.net }));
+  // expanded, the OI tape and strikes float over the chart (an earlier day has no line orders or manual buy)
+  const windows = oiWindows({ underlying, date: day, trades: tapeTrades });
+  // the line orders and the manual buy exist only while a session runs: on a past day their buttons stay in the
+  // expanded toolbar, greyed, saying so (user 3 Dec 2026) - for whoever would have them on a live day
+  const manualShown = useManualTradeShown();
+  const idle = "live session only";
+  const unavailable: UnavailableWindow[] = [
+    ...(inspect && !CONTEXT_ONLY.has(underlying) ? [{ label: "lines", why: idle }] : []),
+    ...(MANUAL_INDICES.has(underlying) && manualShown ? [{ label: "buy", why: idle }] : []),
+  ];
   return (
     <>
       {/* today with no session: live (refreshing) only while the market is open; after it the tape reads "at the close" */}
       <IndexTape underlying={underlying} date={day} live={day === istToday() && istClock() < "15:31"} />
       <div className="flex flex-wrap items-start gap-4">
         <div className="min-w-0 flex-[999_1_40rem] space-y-4">
-          <SurgePanel date={day} underlying={underlying} nav={nav} sessionId={read ? sessionId : undefined} percent={member} trades={chartTrades(trades, underlying, null, strategyShort, noSpot)} />
-          <PhoneFold label="OI tape and strikes"><OiTapePanel underlying={underlying} date={day}
-            trades={trades.map((p): TapeTrade => ({ label: `${p.strategy_id ?? ""} ${p.option_side}`, opened: p.opened_at, closed: p.closed_at, net: p.net }))} /></PhoneFold>
+          <SurgePanel date={day} underlying={underlying} nav={nav} sessionId={read ? sessionId : undefined} percent={member} trades={chartTrades(trades, underlying, null, strategyShort, noSpot)}
+            floating={{ tools: <FloatingTools windows={windows} unavailable={unavailable} />, panels: <FloatingWindows windows={windows} /> }} />
+          <PhoneFold label="OI tape and strikes"><OiTapePanel underlying={underlying} date={day} trades={tapeTrades} /></PhoneFold>
           <Panel title={`Trades on ${underlying} · ${day}`}>
             {member && <p className="mb-2 text-xs text-muted">{SIGNAL_NOTE}</p>}
             <TradesTable rows={trades} showStrategy percentOnly={member} empty={sessionId == null ? "No live session of this day is recorded on this server (its market data is)."

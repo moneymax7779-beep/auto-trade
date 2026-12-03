@@ -112,15 +112,28 @@ function stateTone(state: string) {
     : state === "CANCELLED" || state === "SKIPPED" ? "text-muted" : "text-warn";
 }
 
+function useManualAccounts() {
+  const accounts = useQuery({ queryKey: ["manual-accounts"],
+    queryFn: () => get<ManualAccount[]>("/api/execution/manual/accounts"), refetchInterval: 15_000 });
+  return { accounts, usable: (accounts.data ?? []).filter((a) => a.canBuy || a.canExit) };
+}
+
+/**
+ * Whether the compact (index page) panel shows anything: some account this user may buy or exit on, read without an
+ * error. The expanded chart's floating Manual buy window exists only then (an empty window would be a trap).
+ */
+export function useManualTradeShown() {
+  const { accounts, usable } = useManualAccounts();
+  return !accounts.error && usable.length > 0;
+}
+
 /**
  * {@code index} fixes the index and makes the panel compact (the index page, 2 Dec 2026: buttons and the confirmation
  * only, no order table, and nothing at all when the accounts cannot be read, so the chart page never shows an error for
  * it); without it the panel has a NIFTY / SENSEX switch and today's order table (the live page).
  */
 export function ManualTradePanel({ index: fixed }: { index?: string } = {}) {
-  const accounts = useQuery({ queryKey: ["manual-accounts"],
-    queryFn: () => get<ManualAccount[]>("/api/execution/manual/accounts"), refetchInterval: 15_000 });
-  const usable = (accounts.data ?? []).filter((a) => a.canBuy || a.canExit);
+  const { accounts, usable } = useManualAccounts();
   const [picked, setPicked] = useState<number | null>(null);
   const [index, setIndex] = useState<(typeof INDICES)[number]>("NIFTY");
   if (accounts.error) return fixed ? null : <ErrorNote error={accounts.error} />;
@@ -131,10 +144,10 @@ export function ManualTradePanel({ index: fixed }: { index?: string } = {}) {
     <section className="min-w-0 rounded-lg border border-line bg-panel">
       <header className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-4 py-2.5">
         <h2 className="text-sm font-semibold tracking-wide">Manual trade{fixed ? ` · ${fixed}` : ""}</h2>
-        <div className="flex flex-wrap items-center gap-2 text-sm">
-          <label className="flex items-center gap-1.5 text-xs text-muted">Account
+        <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2 text-sm">
+          <label className="flex min-w-0 max-w-full items-center gap-1.5 text-xs text-muted">Account
             <select value={accountId} onChange={(e) => setPicked(Number(e.target.value))}
-              className="rounded border border-line bg-bg px-2 py-1 text-sm text-text">
+              className="min-w-0 max-w-full rounded border border-line bg-bg px-2 py-1 text-sm text-text">
               {usable.map((a) => <option key={a.id} value={a.id}>{a.name} · {a.broker} · {a.mode}</option>)}
             </select></label>
           {!fixed && <div className="flex overflow-hidden rounded border border-line">
