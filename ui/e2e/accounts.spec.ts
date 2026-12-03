@@ -199,6 +199,22 @@ test.describe("desktop", () => {
     expect(errors).toEqual([]);
   });
 
+  // user 3 Dec 2026 ("zero lag"): the admin's Flatten no longer waits for a typed reason; an empty one is sent as the default
+  test("the admin flattens with no typed reason: the default one is sent", async ({ page }) => {
+    const { errors, posts } = await accounts(page);
+    await page.goto("/accounts");
+    const table = page.locator("#acc-table");
+    await table.locator("tr", { has: page.getByText("ZERODHA-1", { exact: true }) }).getByRole("button", { name: "Flatten…" }).click();
+    const flatten = page.getByRole("dialog", { name: "ZERODHA-1 details" }).getByRole("region", { name: "Flatten ZERODHA-1" });
+    await expect(flatten.getByRole("button", { name: "Flatten ZERODHA-1" })).toBeEnabled();
+    await flatten.getByRole("button", { name: "Flatten ZERODHA-1" }).click();
+    await page.waitForTimeout(700);                                       // Confirm takes clicks only after 600 ms
+    await flatten.getByRole("button", { name: "Confirm: Flatten ZERODHA-1" }).click();
+    await expect.poll(() => posts.map((x) => x.url)).toEqual(["/api/execution/accounts/1/flatten"]);
+    expect(posts[0].body).toEqual({ confirm: "FLATTEN", reason: "exited by the admin" });
+    expect(errors).toEqual([]);
+  });
+
   test("Kill asks for its reason in the drawer and stops that account's entries", async ({ page }) => {
     const { errors, posts } = await accounts(page);
     let prompted = false;

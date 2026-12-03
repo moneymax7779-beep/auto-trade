@@ -1010,9 +1010,14 @@ public final class ExecutionLoop implements AutoCloseable {
         if (route.venue() == null) {
             return List.of("not flattened: " + route.description());
         }
+        long asked = System.nanoTime();
         try {
-            return onLane(account, (epoch, borrowed) -> flattenHere(account, risk, route, epoch, borrowed, day, reason,
-                    positionId, quantity, audit));
+            // user 3 Dec 2026 (manual exits felt slow): the audit says how long the exit waited for the account's lane
+            return onLane(account, (epoch, borrowed) -> {
+                Map<String, Object> timed = new LinkedHashMap<>(audit);
+                timed.put("lane_wait_ms", (System.nanoTime() - asked) / 1_000_000);
+                return flattenHere(account, risk, route, epoch, borrowed, day, reason, positionId, quantity, timed);
+            });
         } catch (IllegalStateException e) {
             if (!String.valueOf(e.getMessage()).startsWith("another worker")) {
                 throw e;

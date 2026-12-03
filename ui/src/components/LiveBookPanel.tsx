@@ -1,5 +1,5 @@
 import { type ReactNode, useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { get, postJson, type ExecutionAccount, type ExitPreview, type LiveBook, type LiveOpenPosition, type PositionRow, type Status } from "../api";
 import { PositionTarget, targetActive } from "./PositionTarget";
 import { SpotTarget } from "./SpotTarget";
@@ -114,7 +114,129 @@ export function LiveBooks() {
     refetchInterval: 30_000 });
   const live = (accounts.data ?? []).filter((a) => a.mode === "LIVE");
   if (live.length === 0) return null;
-  return <>{live.map((a) => <LiveBookPanel key={a.id} accountId={a.id} />)}</>;
+  return <>
+    <ExitEverywhere accounts={live} />
+    {live.map((a) => <LiveBookPanel key={a.id} accountId={a.id} />)}
+  </>;
+}
+
+/** What an admin exit of a member's position tells the member when the admin typed no reason (user 3 Dec 2026). */
+export const ADMIN_DEFAULT_REASON = "exited by the admin";
+
+/** User 3 Dec 2026 ("quickly choose the percentage of lots"): 25/50/75 % of a position in whole lots (rounded down),
+ *  only the shares that are at least 1 lot and less than all of it, each once. */
+export function lotShares(allLots: number): { pct: number; lots: number }[] {
+  const out: { pct: number; lots: number }[] = [];
+  for (const pct of [25, 50, 75]) {
+    const lots = Math.floor(allLots * pct / 100);
+    if (lots >= 1 && lots < allLots && !out.some((o) => o.lots === lots)) out.push({ pct, lots });
+  }
+  return out;
+}
+
+interface EverywhereRow { accountId: number; account: string; positionId: number; quantity: number; lotSize: number | null;
+  bid: number | null; needsReason: boolean }
+
+/**
+ * One contract out of every LIVE account at once (user 3 Dec 2026: "manual exit of live open positions took a lot of
+ * time today ... I want zero lag"). On 3 Dec each account needed its own sheet, a wait for its preview and, on a
+ * member's account, a typed reason: 30-115 s from the first sheet to the last sale while the premium fell. Here: one
+ * click arms (the summary shows what will be sold where), the second click sends every account's exit at the same
+ * moment, each through the per-position Exit (its own key, the account's stop cancelled first, sold at the broker);
+ * no kill switch is engaged, the accounts keep trading. Uses the books the panels below already poll (no extra
+ * requests until a sale).
+ */
+function ExitEverywhere({ accounts }: { accounts: ExecutionAccount[] }) {
+  const client = useQueryClient();
+  const books = useQueries({ queries: accounts.map((a) => bookQuery(a.id)) });
+  const [armed, setArmed] = useState<string | null>(null);
+  const [pct, setPct] = useState(100);                    // the share of every account's position the bar sells
+  const [sending, setSending] = useState<string | null>(null);
+  const [results, setResults] = useState<Record<string, string[]>>({});
+  const bySymbol = new Map<string, EverywhereRow[]>();
+  books.forEach((q, i) => {
+    const b = q.data;
+    if (!b || b.mirrorOf || b.bookMode === "PAPER" || !(b.canAct || b.canStop)) return;
+    for (const p of b.open) {
+      if (p.id <= 0 || p.quantity <= 0 || p.notAtBroker) continue;
+      const rows = bySymbol.get(p.symbol) ?? [];
+      rows.push({ accountId: accounts[i].id, account: b.account || accounts[i].name, positionId: p.id, quantity: p.quantity,
+        lotSize: p.lotSize, bid: p.bid, needsReason: b.reasonRequired === true });
+      bySymbol.set(p.symbol, rows);
+    }
+  });
+  const symbols = [...bySymbol.entries()].filter(([, rows]) => rows.length >= 2);
+  if (symbols.length === 0 && Object.keys(results).length === 0) return null;
+  const lotsFor = (r: EverywhereRow): number | null => {
+    if (pct >= 100) return null;
+    if (!r.lotSize) return 0;                             // lot size unknown: only all of it
+    const held = Math.round(r.quantity / r.lotSize);
+    const n = Math.floor(held * pct / 100);
+    return n >= held ? null : n;
+  };
+  const qtyFor = (r: EverywhereRow) => { const n = lotsFor(r); return n == null ? r.quantity : n * (r.lotSize ?? 0); };
+  const key = () => (typeof crypto !== "undefined" && "randomUUID" in crypto ? crypto.randomUUID() : `${Date.now()}-${Math.random()}`);
+  const sell = async (symbol: string, all: EverywhereRow[]) => {
+    setSending(symbol);
+    setArmed(null);
+    const rows = all.filter((r) => lotsFor(r) !== 0);   // a share under 1 lot leaves that account's position open
+    const answers = await Promise.all(rows.map(async (r) => {
+      const n = lotsFor(r);
+      try {
+        const out = await postJson<{ result: string[] }>(`/api/execution/accounts/${r.accountId}/positions/${r.positionId}/exit`,
+          { confirm: "EXIT", quantity: n == null ? null : n * r.lotSize!, key: key(), reason: r.needsReason ? ADMIN_DEFAULT_REASON : null });
+        return `${r.account}: ${out.result.join(" · ")}`;
+      } catch (e) {
+        // a refusal (4xx) sold nothing; anything else (5xx, timeout) may have sold at the broker: check before retrying
+        const m = (e as Error).message;
+        return /^4\d\d:/.test(m) ? `${r.account}: NOT SOLD (${m})` : `${r.account}: UNKNOWN, check positions before retrying (${m})`;
+      }
+    }));
+    setResults((prev) => ({ ...prev, [symbol]: answers }));
+    setSending(null);
+    accounts.forEach((a) => client.invalidateQueries({ queryKey: ["live-book", a.id] }));
+  };
+  const btn = "rounded-md border px-3 py-1.5 text-sm font-semibold disabled:opacity-50";
+  return (
+    <div className="space-y-2 rounded-md border border-rose-300 bg-rose-50 px-3 py-2 text-sm">
+      {symbols.map(([symbol, rows]) => {
+        const name = contract(symbol).name;
+        const total = rows.reduce((s, r) => s + qtyFor(r), 0);
+        return (
+          <div key={symbol} className="flex flex-wrap items-center gap-2">
+            {armed !== symbol ? (
+              <>
+                <button className={`${btn} border-rose-500 bg-white text-rose-700 hover:bg-rose-100`} disabled={sending != null}
+                  onClick={() => setArmed(symbol)}>
+                  {sending === symbol ? "Selling…" : `Exit ${pct < 100 ? `${pct} % of ` : ""}${name} in all ${rows.length} accounts`}</button>
+                <span className="flex gap-1" role="group" aria-label={`Share of ${name} to sell`}>
+                  {[25, 50, 75, 100].map((v) => (
+                    <button key={v} aria-pressed={pct === v} disabled={sending != null} onClick={() => setPct(v)}
+                      className={`rounded border px-2 py-1 text-xs font-semibold ${pct === v ? "border-rose-600 bg-rose-600 text-white" : "border-rose-300 bg-white text-rose-700"}`}>
+                      {v} %</button>))}
+                </span>
+              </>
+            ) : (
+              <>
+                <button className={`${btn} border-rose-600 bg-rose-600 text-white hover:bg-rose-700`} autoFocus disabled={total === 0}
+                  onClick={() => void sell(symbol, rows)}>Sell {pct < 100 ? `${pct} %: ` : "all "}{total.toLocaleString("en-IN")} now</button>
+                <button className={`${btn} border-line bg-white font-medium`} onClick={() => setArmed(null)}>Cancel</button>
+                <span className="text-rose-900">{rows.map((r) => lotsFor(r) === 0 ? `${r.account} stays (under 1 lot)`
+                  : `${r.account} ${qtyFor(r).toLocaleString("en-IN")}${lotsFor(r) == null ? "" : ` of ${r.quantity.toLocaleString("en-IN")}`}`).join(" · ")}
+                  {rows[0].bid != null ? ` · bid ${px(rows[0].bid)}` : ""}</span>
+              </>
+            )}
+          </div>
+        );
+      })}
+      {Object.entries(results).map(([symbol, lines]) => (
+        <div key={`r-${symbol}`} className="text-xs text-rose-900">
+          <b>{contract(symbol).name}:</b> {lines.join(" | ")}
+          <button className="ml-2 underline" onClick={() => setResults((prev) => { const n = { ...prev }; delete n[symbol]; return n; })}>dismiss</button>
+        </div>
+      ))}
+    </div>
+  );
 }
 
 /** The query the book panels and the Today page's totals share (one request per account and poll). */
@@ -275,15 +397,17 @@ function PositionActions({ accountId, p, paper, reasonRequired, canTarget }: { a
   const newKey = () => setKey(typeof crypto !== "undefined" && "randomUUID" in crypto ? crypto.randomUUID()
     : `${Date.now()}-${Math.random()}`);
   const exit = useMutation({
+    // user 3 Dec 2026 ("zero lag"): an admin exit of a member's position no longer waits for a typed reason; an empty
+    // one is sent as ADMIN_DEFAULT_REASON (the member is told that)
     mutationFn: () => postJson<{ result: string[]; repeat?: boolean }>(`${base}/exit`, { confirm: "EXIT", quantity: qty ?? null,
-      key, reason: reason.trim() || null }),
+      key, reason: reason.trim() || (needsReason ? ADMIN_DEFAULT_REASON : null) }),
     onSuccess: (r) => { setDone((r.repeat ? "already sent: " : "") + r.result.join(" · ")); setMode("idle"); },
     // a refusal (4xx) sold nothing: the next click is a new attempt; anything else may have sold, so it keeps its key
     onError: (e) => { if (/^4\d\d:/.test((e as Error).message)) newKey(); },
     onSettled: refresh,
   });
-  const openExit = () => {
-    exit.reset(); setLots(allLots); newKey(); setOpenedAt(Date.now());
+  const openExit = (n: number = allLots) => {
+    exit.reset(); setLots(n); newKey(); setOpenedAt(Date.now());
     setMode("exit");
   };
   // only answers from this opening count (a stale answer shows as "Pricing…")
@@ -312,7 +436,10 @@ function PositionActions({ accountId, p, paper, reasonRequired, canTarget }: { a
       )}
       {mode === "idle" && (
         <div className="flex flex-wrap items-center gap-2">
-          {!hint && <button className={`${btn} border-rose-400 text-rose-700 hover:bg-rose-50`} onClick={openExit}>Exit</button>}
+          {!hint && lotShares(allLots).map((s) => (
+            <button key={s.pct} className={`${btn} border-rose-300 text-rose-700 hover:bg-rose-50`} title={`${s.lots} of ${allLots} lots`}
+              onClick={() => openExit(s.lots)}>Exit {s.pct} %</button>))}
+          {!hint && <button className={`${btn} border-rose-400 text-rose-700 hover:bg-rose-50`} onClick={() => openExit()}>Exit all</button>}
           {p.bookedSoFar != null && <span className="text-xs text-muted">booked so far by partial exits <span className={tone(p.bookedSoFar)}>{money(p.bookedSoFar)}</span></span>}
           {!paper && <button className={`${btn} border-line text-muted hover:text-text`} onClick={() => { hand.reset(); setMode("hand"); }}>
             Sold it in Kite? Book the exit</button>}
@@ -327,10 +454,11 @@ function PositionActions({ accountId, p, paper, reasonRequired, canTarget }: { a
         <div className="space-y-2 rounded-md border border-rose-300 bg-rose-50 px-3 py-2 text-sm">
           <div className="flex flex-wrap items-center gap-2">
             <span>Exit <b>{contract(p.symbol).name}</b>{paper ? " (paper)" : ""}:</span>
+            {lotShares(allLots).map((s) => (
+              <button key={s.pct} className={`${btn} ${lots === s.lots ? "border-rose-500 bg-white font-semibold" : "border-line bg-white"}`}
+                onClick={() => setLots(s.lots)}>{s.pct} % · {s.lots} lot{s.lots === 1 ? "" : "s"}</button>))}
             <button className={`${btn} ${lots >= allLots ? "border-rose-500 bg-white font-semibold" : "border-line bg-white"}`}
-              onClick={() => setLots(allLots)}>All {allLots} lot{allLots === 1 ? "" : "s"}</button>
-            {allLots >= 2 && <button className={`${btn} ${lots === Math.floor(allLots / 2) ? "border-rose-500 bg-white font-semibold" : "border-line bg-white"}`}
-              onClick={() => setLots(Math.floor(allLots / 2))}>Half ({Math.floor(allLots / 2)})</button>}
+              onClick={() => setLots(allLots)}>100 % · all {allLots} lot{allLots === 1 ? "" : "s"}</button>
             {allLots >= 2 && <label className="flex items-center gap-1 text-xs text-muted">lots
               <input type="number" min={1} max={allLots} step={1} value={lots}
                 onChange={(e) => setLots(Math.max(1, Math.min(allLots, Math.floor(Number(e.target.value) || 1))))}
@@ -366,12 +494,13 @@ function PositionActions({ accountId, p, paper, reasonRequired, canTarget }: { a
           )}
           {pv?.brokerDown && <div className="font-semibold text-rose-800">{pv.brokerDown}</div>}
           {pv?.refusal && <div className="font-semibold text-rose-800">Not possible now: {pv.refusal}</div>}
-          {needsReason && <input placeholder="Reason (the member is told)" value={reason} maxLength={300}
+          {needsReason && <input placeholder={`Reason, optional (the member is told; empty: "${ADMIN_DEFAULT_REASON}")`} value={reason} maxLength={300}
             onChange={(e) => setReason(e.target.value)} className="w-full max-w-xl rounded border border-rose-300 bg-white px-2 py-1 text-sm" />}
           <div className="flex flex-wrap items-center gap-2">
             <button className={`${btn} border-rose-500 bg-rose-600 text-white hover:bg-rose-700`}
-              disabled={exit.isPending || (!pv && !previewError) || pv?.refusal != null
-                || (needsReason && reason.trim() === "")}
+              // user 3 Dec 2026 ("zero lag"): the sale no longer waits for the first preview (the server prices the
+              // order itself at the moment it sells); a preview that answers with a refusal still blocks it
+              disabled={exit.isPending || pv?.refusal != null}
               onClick={() => exit.mutate()}>{exit.isPending ? "Selling…" : `Exit ${Math.min(lots, allLots)} lot${Math.min(lots, allLots) === 1 ? "" : "s"} now`}</button>
             <button className={`${btn} border-line bg-white`} disabled={exit.isPending} onClick={() => setMode("idle")}>Cancel</button>
           </div>
