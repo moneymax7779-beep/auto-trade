@@ -28,6 +28,8 @@ export const surgeInsets: TapeInsets = (w) => {
   const { W, L, R } = surgeLayout(w);
   return { L: (L * w) / W, R: (R * w) / W };
 };
+/** A floating tape's margins: room for the values in the right gutter, little on the left. */
+const floatInsets: TapeInsets = (w) => ({ L: 6, R: w < 420 ? 44 : 52 });
 const secs = (t: string) => { const [h, m, s] = t.split(":").map(Number); return h * 3600 + m * 60 + (s || 0); };
 const istMin = (t: string) => { const m = t.match(/(\d{2}):(\d{2})(?::(\d{2}))?(?!.*\d{2}:\d{2})/); return m ? Number(m[1]) * 60 + Number(m[2]) + Number(m[3] ?? 0) / 60 : NaN; };
 const hm = (m: number) => `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(Math.floor(m % 60)).padStart(2, "0")}`;
@@ -38,12 +40,19 @@ const hm = (m: number) => `${String(Math.floor(m / 60)).padStart(2, "0")}:${Stri
  * amber), every 30 seconds from the own capture, with the day's trades as bands; and, under it, every strike's OI at
  * any moment you click. Live, it refreshes every 30 seconds. The index itself is the chart above.
  */
-export function OiTapePanel({ underlying, date, live, trades = [], title, insets = surgeInsets, bare, until }:
+export function OiTapePanel({ underlying, date, live, trades = [], title, insets: given, bare, until, part }:
   { underlying: string; date: string; live?: boolean; trades?: TapeTrade[]; title?: string; insets?: TapeInsets;
     /** drawn inside the price chart's card (no card of its own), right under the chart */
     bare?: boolean;
+    /**
+     * one half on its own, with no card or heading (a floating window over the expanded chart has its own title bar):
+     * the tape's panels, or the strike ladder at the pinned (else the latest) step
+     */
+    part?: "tape" | "strikes";
     /** a running replay's clock ("HH:mm:ss"): the steps that had ended by then */
     until?: string }) {
+  // a floating tape is not under the price chart: its time axis keeps narrow margins of its own
+  const insets = given ?? (part ? floatInsets : surgeInsets);
   // the strikes around the money the OI lines and flow bars count (an experiment, 23 Oct: ATM ± 3 against the usual ± 5)
   const [band, setBand] = useState<3 | 5>(5);
   const q = useQuery({
@@ -69,7 +78,9 @@ export function OiTapePanel({ underlying, date, live, trades = [], title, insets
     ? { ...q.data, complete: false, series: q.data.series.filter((r) => secs(r[0]) + (q.data!.stepSeconds ?? 30) <= secs(until)) }
     : q.data), [q.data, until]);
   const right = d?.expiry ? <span className="text-xs text-muted">expiry {d.expiry} · ATM ± {d.band} strikes · every {d.stepSeconds} s{d.complete ? "" : " · live"}</span> : null;
-  const frame = (body: ReactNode) => bare ? (
+  const frame = (body: ReactNode) => part ? (
+    <div>{part === "tape" && right && <div className="mb-1">{right}</div>}{body}</div>
+  ) : bare ? (
     <div className="mt-4 border-t border-line pt-3">
       <div className="mb-2 flex flex-wrap items-baseline justify-between gap-2"><span className="text-sm font-semibold">{head}</span>{right}</div>
       {body}
@@ -79,25 +90,28 @@ export function OiTapePanel({ underlying, date, live, trades = [], title, insets
   if (!d || d.series.length === 0) {
     return frame(<p className="text-sm text-muted">{q.isLoading ? "Loading…"
       : d?.deferred ? "An earlier day's OI tape is built after the close (15:50 IST), so it never slows the live session."
+      : part ? "No option OI in the own capture for this day."
       : "No option OI in the own capture for this day (the capture starts on 28 Sep 2026; earlier days were recorded by zt-tiger-v2 only). The price chart above still shows the day."}</p>);
   }
   // the step holding the pinned moment (the last one that started at or before it), else the latest step
   const pinRow = pinM == null ? null : [...d.series].reverse().find((r) => secs(r[0]) / 60 <= pinM + 1e-9) ?? d.series[0];
   const at = pinRow ? pinRow[0] : d.series[d.series.length - 1][0];
-  return frame(
-    <>
-      <Tape d={d} date={date} underlying={underlying} volume={volume} view={view} setView={setView} trades={trades}
-        pinned={pinRow ? pinRow[0] : null} setPinned={(t) => setPinM(t == null ? null : secs(t) / 60)}
-        bucket={bucket} setBucket={setBucket} band={band} setBand={setBand} insets={insets} />
-      <Strikes underlying={underlying} date={date} at={at} pinned={pinRow != null} live={live} />
-    </>
+  const tape = (
+    <Tape d={d} date={date} underlying={underlying} volume={volume} view={view} setView={setView} trades={trades}
+      pinned={pinRow ? pinRow[0] : null} setPinned={(t) => setPinM(t == null ? null : secs(t) / 60)}
+      bucket={bucket} setBucket={setBucket} band={band} setBand={setBand} insets={insets} compact={part === "tape"} />
   );
+  // a floating ladder is the strikes alone, ATM ± 7 (user 3 Dec 2026)
+  const strikes = <Strikes underlying={underlying} date={date} at={at} pinned={pinRow != null} live={live} band={part === "strikes" ? 7 : undefined} />;
+  return frame(part === "tape" ? tape : part === "strikes" ? strikes : <>{tape}{strikes}</>);
 }
 
-function Tape({ d, date, underlying, volume, view, setView, trades, pinned, setPinned, bucket, setBucket, band, setBand, insets }: {
+function Tape({ d, date, underlying, volume, view, setView, trades, pinned, setPinned, bucket, setBucket, band, setBand, insets, compact }: {
   d: TapeData; date: string; underlying: string; volume: [string, number, number | null][]; view: View; setView: (v: View) => void; trades: TapeTrade[];
   pinned: string | null; setPinned: (t: string | null) => void;
   bucket: "auto" | 30 | 60 | 300; setBucket: (b: "auto" | 30 | 60 | 300) => void; band: 3 | 5; setBand: (b: 3 | 5) => void; insets: TapeInsets;
+  /** a floating window: the how-to-read note under the panels is left out (it is on the page's own tape) */
+  compact?: boolean;
 }) {
   const [ref, W] = useWidth<HTMLDivElement>();
   const clipId = `oi-clip-${useId().replace(/:/g, "")}`;
@@ -286,12 +300,12 @@ function Tape({ d, date, underlying, volume, view, setView, trades, pinned, setP
           </div>
         )}
       </div>
-      <p className="mt-1 text-xs text-muted">
+      {!compact && <p className="mt-1 text-xs text-muted">
         Drag across the panels to zoom (the price chart above follows, and the other way round), double-click for the whole day; click a
         moment to see its strikes below. Flow counts only strikes within ATM ± {d.band} that had OI in both steps, so a strike the capture
         starts recording mid-day adds no false jump. OI is what the exchange had published by the end of each step (NIFTY about once a
         minute, BSE every 2½–3 minutes).
-      </p>
+      </p>}
     </div>
   );
 }

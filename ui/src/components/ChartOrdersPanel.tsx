@@ -59,6 +59,44 @@ interface Draft { side: "CE" | "PE"; entry: number; stop: number; target: number
 // FIRED: a live-set line between its firing and the model's leg (review 28 Nov 2026: it drew as finished meanwhile)
 const WORKING = ["ARMED", "FIRED", "TRIGGERED", "OPEN", "EXITING"];
 const ENTRY = "#2563eb", STOP = "#dc2626", TARGET = "#16a34a";
+/**
+ * Each line trade's own colour (user 3 Dec 2026: "for line strategy think about having different colors for each
+ * trade"): its entry, stop and target lines, its price tags, its trade box and its row in the list all carry it, so a
+ * bracket of up to three waiting lines never mixes up whose stop is whose. Red and green stay the stop's and target's
+ * meaning (a red / green end mark and drag handle on the line, the zones of a finished trade), so the palette avoids
+ * them, and the candles', EMAs', VWAP's and levels' hues: blue, orange, fuchsia, ochre.
+ */
+export const TRADE_COLORS = ["#2563eb", "#ea580c", "#c026d3", "#a16207"] as const;
+const FOREVER = "99:99:99";
+/** An order's time on the chart: its first event to its last (still working: to the end of the day). */
+const span = (o: ChartOrder) => ({ from: o.events[0]?.at ?? "00:00:00",
+  to: WORKING.includes(o.status) ? FOREVER : o.events[o.events.length - 1]?.at ?? FOREVER });
+/** From the {@code i}-th palette colour on, the first one not in {@code taken} (all taken: the {@code i}-th). */
+const pick = (i: number, taken: Set<string | undefined>) => {
+  const n = TRADE_COLORS.length;
+  for (let k = 0; k < n; k++) { const c = TRADE_COLORS[(i + k) % n]; if (!taken.has(c)) return c; }
+  return TRADE_COLORS[i % n];
+};
+/**
+ * Each order's colour, by id. The day's orders on an index take the palette in turn (finished trades stay on the chart
+ * as boxes all day, so one after another they still differ), skipping a colour an earlier order overlapping it in time
+ * holds: orders working together (three waiting lines and their trade at most) never share one. An order keeps its
+ * colour all day: it depends on earlier orders only, and those that overlapped it go on overlapping it.
+ */
+export function tradeColors(orders: ChartOrder[]): Map<number, string> {
+  const sorted = [...orders].sort((a, b) => a.id - b.id);
+  const out = new Map<number, string>();
+  sorted.forEach((o, i) => {
+    const s = span(o);
+    const taken = new Set(sorted.slice(0, i).filter((p) => { const q = span(p); return q.from <= s.to && q.to >= s.from; })
+      .map((p) => out.get(p.id)));
+    out.set(o.id, pick(i, taken));
+  });
+  return out;
+}
+/** The colour a new line will be armed with (it keeps it once armed): the next in turn no working order holds. */
+export const nextTradeColor = (all: ChartOrder[], working: ChartOrder[], colors: Map<number, string>) =>
+  pick(all.length, new Set(working.map((o) => colors.get(o.id))));
 /** The first stop's distance from a placed entry, in index points (dragged from there); the target is 2 R. */
 const firstStop = (u: string) => (u === "SENSEX" ? 100 : 30);
 const buffer = (u: string) => (u === "SENSEX" ? 6 : 2);
@@ -168,27 +206,33 @@ export function useChartDesk(underlying: string, enabled: boolean, replay = fals
   const engineUp = !(orders.data?.engine != null && !orders.data.engine.running);
   const mine = (orders.data?.orders ?? []).filter((o) => o.underlying === underlying);
   const working = mine.filter((o) => WORKING.includes(o.status));
+  const colors = tradeColors(mine);
+  const colorOf = (id: number) => colors.get(id) ?? ENTRY;
+  const draftColor = nextTradeColor(mine, working, colors);
 
+  // a trade's three lines in its colour; the stop and target marked red / green (end mark and handle)
   const lines: DrawnLine[] = [];
   if (draft) {
-    lines.push({ key: "draft:entry", price: draft.entry, color: ENTRY, label: `new ${draft.side} entry`, dashed: true, draggable: true });
-    lines.push({ key: "draft:stop", price: draft.stop, color: STOP, label: "stop", dashed: true, draggable: true });
-    lines.push({ key: "draft:target", price: draft.target, color: TARGET, label: "target", dashed: true, draggable: true });
+    lines.push({ key: "draft:entry", price: draft.entry, color: draftColor, label: `new ${draft.side} entry`, dashed: true, draggable: true });
+    lines.push({ key: "draft:stop", price: draft.stop, color: draftColor, accent: STOP, label: `new ${draft.side} stop`, dashed: true, draggable: true });
+    lines.push({ key: "draft:target", price: draft.target, color: draftColor, accent: TARGET, label: `new ${draft.side} target`, dashed: true, draggable: true });
   }
   for (const o of working) {
     const armed = o.status === "ARMED", open = o.status === "OPEN";
     const tag = `#${o.id} ${o.side}${o.mode === "LIVE" ? " LIVE" : ""}`;   // review 28 Nov 2026: LIVE on the chart itself
     const at = (key: string, price: number) => (moving?.key === key ? moving.price : price);
-    lines.push({ key: `o:${o.id}:entry`, price: at(`o:${o.id}:entry`, o.entry), color: ENTRY, label: `${tag} ${armed ? "entry" : "entered"}`, dashed: armed, draggable: canArm && engineUp && armed });
-    lines.push({ key: `o:${o.id}:stop`, price: at(`o:${o.id}:stop`, o.stop), color: STOP, label: `${tag} stop`, dashed: !open, draggable: canArm && ((engineUp && armed) || open) });
-    lines.push({ key: `o:${o.id}:target`, price: at(`o:${o.id}:target`, o.target), color: TARGET, label: `${tag} target`, dashed: !open, draggable: canArm && ((engineUp && armed) || open) });
+    const c = colorOf(o.id);
+    lines.push({ key: `o:${o.id}:entry`, price: at(`o:${o.id}:entry`, o.entry), color: c, label: `${tag} ${armed ? "entry" : "entered"}`, dashed: armed, draggable: canArm && engineUp && armed });
+    lines.push({ key: `o:${o.id}:stop`, price: at(`o:${o.id}:stop`, o.stop), color: c, accent: STOP, label: `${tag} stop`, dashed: !open, draggable: canArm && ((engineUp && armed) || open) });
+    lines.push({ key: `o:${o.id}:target`, price: at(`o:${o.id}:target`, o.target), color: c, accent: TARGET, label: `${tag} target`, dashed: !open, draggable: canArm && ((engineUp && armed) || open) });
   }
   // finished orders stay on the chart as trade boxes (15 Nov 2026: their lines vanished once closed), from the arming
   // to the last event; an order that never entered shows its lines up to its void, expiry or cancel
   const boxes: DrawnBox[] = mine.filter((o) => !WORKING.includes(o.status) && o.events.length > 0).map((o) => {
     const pnl = o.position?.gross != null ? o.position.gross - (o.position.charges ?? 0) : null;
     return { key: String(o.id), from: o.events[0].at, to: o.events[o.events.length - 1].at, entry: o.entry, stop: o.stop,
-      target: o.target, colors: { entry: ENTRY, stop: STOP, target: TARGET }, traded: o.status === "CLOSED" || pnl != null,
+      target: o.target, colors: { entry: colorOf(o.id), stop: colorOf(o.id), target: colorOf(o.id) }, zones: { stop: STOP, target: TARGET },
+      traded: o.status === "CLOSED" || pnl != null,
       // a closed order's trade marker already reads "#n +₹…"; one that never entered is labelled with why
       label: o.status === "CLOSED" || pnl != null ? "" : `#${o.id} ${o.side} ${o.status.toLowerCase()}` };
   });
@@ -216,7 +260,7 @@ export function useChartDesk(underlying: string, enabled: boolean, replay = fals
   };
   // review 28 Nov 2026: another account starts a fresh ticket (a typed LIVE never carries over to it)
   const setAccountId = (id: number) => { setPicked(id); setDraft((d) => (d ? { ...d, mode: "PAPER", confirm: "" } : d)); };
-  return { underlying, accounts, paper, accountId, setAccountId, tool, setTool, draft, setDraft, orders, mine,
+  return { underlying, accounts, paper, accountId, setAccountId, tool, setTool, draft, setDraft, orders, mine, colorOf, draftColor,
     move, refresh, drawing, canArm, canExit, base, replay, liveSet, unavailable: orders.data?.unavailable ?? null,
     engineDown: orders.data?.engine != null && !orders.data.engine.running ? orders.data.engine : null };
 }
@@ -240,12 +284,12 @@ export function ChartOrdersPanel({ desk, embedded = false }: { desk: ChartDesk; 
           <span className="ml-2 text-xs font-normal text-muted">{desk.replay
             ? "draw entry, stop and target on the replay's chart · trades the replay's paper account at the replayed prices"
             : desk.liveSet
-              ? "draw entry, stop and target on the chart below · the live set trades it as chart-line · PAPER or LIVE per line"
-              : "draw entry, stop and target on the chart below · PAPER only"}</span></h2>
-        <div className="flex flex-wrap items-center gap-2 text-sm">
-          {!desk.replay && <label className="flex items-center gap-1.5 text-xs text-muted">Account
+              ? "draw entry, stop and target on the chart · the live set trades it as chart-line · PAPER or LIVE per line"
+              : "draw entry, stop and target on the chart · PAPER only"}</span></h2>
+        <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2 text-sm">
+          {!desk.replay && <label className="flex min-w-0 max-w-full items-center gap-1.5 text-xs text-muted">Account
             <select value={accountId ?? ""} onChange={(e) => desk.setAccountId(Number(e.target.value))}
-              className="rounded border border-line bg-bg px-2 py-1 text-sm text-text">
+              className="min-w-0 max-w-full rounded border border-line bg-bg px-2 py-1 text-sm text-text">
               {paper.map((a) => <option key={a.id} value={a.id}>{a.name} · {a.mode}</option>)}
             </select></label>}
           {desk.canArm && (["CE", "PE"] as const).map((s) => (
@@ -339,6 +383,7 @@ function Ticket({ desk, draft }: { desk: ChartDesk; draft: Draft }) {
   return (
     <div className="rounded border border-accent/40 bg-accent/5 p-3">
       <div className="mb-2 flex flex-wrap items-center gap-3">
+        <span className="inline-block h-3 w-3 shrink-0 rounded-full" style={{ background: desk.draftColor }} title="this line's colour on the chart" aria-hidden />
         <span className={`rounded px-2 py-0.5 text-xs font-bold text-white ${draft.side === "CE" ? "bg-up" : "bg-down"}`}>Buy {draft.side}</span>
         <label className="flex items-center gap-1 text-xs" style={{ color: ENTRY }}>entry<input className={field} type="number" step="0.5" value={draft.entry} onChange={set("entry")} /></label>
         <label className="flex items-center gap-1 text-xs" style={{ color: STOP }}>stop<input className={field} type="number" step="0.5" value={draft.stop} onChange={set("stop")} /></label>
@@ -443,7 +488,8 @@ function OrderList({ desk, fold = false }: { desk: ChartDesk; fold?: boolean }) 
         return (
           <div key={o.id} className="rounded border border-line px-3 py-2">
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-              <span className="num font-semibold">#{o.id}</span>
+              <span className="num flex items-center gap-1.5 font-semibold">
+                <span className="inline-block h-3 w-3 shrink-0 rounded-full" style={{ background: desk.colorOf(o.id) }} title="its colour on the chart" aria-hidden />#{o.id}</span>
               <span className={o.side === "CE" ? "text-up" : "text-down"}>Buy {o.side}</span>
               <span className="text-xs text-muted">{KIND[o.kind] ?? o.kind.toLowerCase()}</span>
               <span className={`rounded px-1.5 py-0.5 text-xs font-bold ${statusTone(o.status)}`}>{o.status}</span>

@@ -15,6 +15,7 @@ import {
   EMA9_COLOR, EMA20_3M_COLOR, STOP_COLOR, StructureTogglesBar, TARGET_COLOR, useStructure, useStructureToggles, NO_STRUCTURE, type StructureToggles,
 } from "./structure";
 import { candleAt, candlesFor, minuteBars, TIMEFRAMES, useTimeframe } from "./chartCandles";
+import { FLOAT_TOP_ATTR } from "./FloatingPanel";
 
 /** One option side's flow around a surge: ATM ± 2 total OI change and the ATM mid before / after. */
 interface SideFlow { oi: number; pct: number; mid0: number; mid1: number; bid: number; ask: number; label: string; score: number }
@@ -161,7 +162,9 @@ function cutStructure(s: SessionStructure | undefined, until: string): SessionSt
     trades: s.trades.filter((tr) => known(tr.at)).map((tr) => (tr.exit && !known(tr.exit) ? { ...tr, exit: null } : tr)) };
 }
 
-export function SurgePanel({ live, date, underlying, nav, trades = NO_TRADES, until, sessionId, plain = false, percent = plain, drawing, desk, waiting }: { live?: boolean; date?: string; underlying?: string; nav?: DayNav;
+export function SurgePanel({ live, date, underlying, nav, trades = NO_TRADES, until, sessionId, plain = false, percent = plain, drawing, desk, waiting, floating }: { live?: boolean; date?: string; underlying?: string; nav?: DayNav;
+  /** windows floating over this index's chart while it is expanded (the OI tape and strikes), and their toolbar toggles */
+  floating?: Floating;
   /** what the live chart says while it has no index data yet (a replay still reading its day, a session before 09:15) */
   waiting?: string;
   /** chart orders' lines on this index's price pane (its live day only) */
@@ -206,15 +209,15 @@ export function SurgePanel({ live, date, underlying, nav, trades = NO_TRADES, un
         <UnderlyingSurgesPanel key={u.underlying} date={r.date!} data={until ? cutDay(u, until) : u} live={live} until={until} sessionId={sessionId}
           filters={filters} onFilters={update} nav={nav} plain={plain} percent={percent}
           trades={u.underlying === underlying ? trades : NO_TRADES} drawing={u.underlying === underlying ? drawing : undefined}
-          desk={u.underlying === underlying ? desk : undefined} waiting={waiting} />
+          desk={u.underlying === underlying ? desk : undefined} waiting={waiting} floating={u.underlying === underlying ? floating : undefined} />
       ))}
     </div>
   );
 }
 
-function UnderlyingSurgesPanel({ date, data: polled, live, until, sessionId, filters, onFilters, nav, trades, plain, percent, drawing, desk, waiting }:
+function UnderlyingSurgesPanel({ date, data: polled, live, until, sessionId, filters, onFilters, nav, trades, plain, percent, drawing, desk, waiting, floating }:
   { date: string; data: UnderlyingSurges; live?: boolean; until?: string; sessionId?: number; filters: Filters; onFilters: (f: Filters) => void;
-    nav?: DayNav; trades: ChartTrade[]; plain: boolean; percent: boolean; drawing?: ChartDrawing; desk?: ReactNode; waiting?: string }) {
+    nav?: DayNav; trades: ChartTrade[]; plain: boolean; percent: boolean; drawing?: ChartDrawing; desk?: ReactNode; waiting?: string; floating?: Floating }) {
   // the pushed price (live and paced replays): the last minute moves as the index does, between the 30-second refreshes
   const pushed = useLiveBars(polled.underlying, date, !!live);
   const data = useMemo(() => (pushed.bars ? { ...polled, index: withLiveCloses(polled.index, pushed.bars, until) } : polled),
@@ -309,7 +312,7 @@ function UnderlyingSurgesPanel({ date, data: polled, live, until, sessionId, fil
       <SurgeChart date={date} live={live} until={until} nav={nav} waiting={waiting} data={data} shown={shown} groups={groups} selected={selected} percent={percent}
         onSelect={setSelected} levels={levels.data} toggles={toggles} trades={shownTrades} onPickTrade={sessionId != null ? setPicked : undefined}
         structure={structure} structureToggles={structureToggles} onStructureToggles={setStructureToggles} drawing={shownDrawing}
-        liveBars={pushed.bars} liveVersion={pushed.version} />
+        liveBars={pushed.bars} liveVersion={pushed.version} floating={floating} />
       {picked && sessionId != null && (
         <div className="mt-3">
           {pickedContext
@@ -431,7 +434,8 @@ function TradesToggle({ on, onChange, count, trades, boxes, hidden, onToggle, on
       </button>
       {on && trades.map((t) => chip(tradeKey(t), `#${t.n} ${t.who} ${t.to ? "" : "open "}${tradeResult(t, percent)}`,
         t.net >= 0 ? TRADE_UP : TRADE_DOWN, `trade #${t.n} ${t.who} (entry ${t.from})`))}
-      {on && boxes.map((bx) => chip(`box:${bx.key}`, bx.label, bx.colors.entry, `chart order ${bx.label}`))}
+      {/* a traded box's label is empty (its trade marker reads "#n +₹…"): the chip names the order, never an empty button */}
+      {on && boxes.map((bx) => chip(`box:${bx.key}`, bx.label || `#${bx.key}`, bx.colors.entry, `chart order ${bx.label || `#${bx.key}`}`))}
       {on && someHidden && <button type="button" className="text-accent underline" onClick={onShowAll}>show all</button>}
     </>
   );
@@ -503,6 +507,8 @@ const MIN_SPAN = 15;                                  // zoomed in no further th
 const SIZES = { S: { price: 200, prem: 70, vol: 70 }, M: { price: 320, prem: 100, vol: 90 }, L: { price: 480, prem: 140, vol: 110 } } as const;
 type Size = keyof typeof SIZES;
 const SIZE_KEY = "surge-chart-size";
+/** Windows floating over the expanded chart (3 Dec 2026: the OI tape and strikes) and their toggles in its toolbar. */
+export interface Floating { panels: ReactNode; tools: ReactNode }
 /** The indices whose chart is expanded (full screen), across the remount a day step causes. */
 const EXPANDED = new Set<string>();
 const PRESETS: { label: string; span: number | null }[] = [{ label: "day", span: null }, { label: "2h", span: 120 }, { label: "1h", span: 60 }, { label: "30m", span: 30 }];
@@ -521,7 +527,9 @@ interface Drag { kind: "pan" | "yscale" | "xscale" | "line"; x: number; y: numbe
   samples?: { x: number; t: number }[] }
 
 /** One horizontal line drawn on the price pane by the trader (a chart order's entry, stop or target). */
-export interface DrawnLine { key: string; price: number; color: string; label: string; dashed?: boolean; draggable?: boolean }
+export interface DrawnLine { key: string; price: number; color: string; label: string; dashed?: boolean; draggable?: boolean;
+  /** the line's meaning when its colour is its trade's (a stop red, a target green): a mark at its left end and its handle */
+  accent?: string }
 /**
  * Chart orders on the price pane (14 Nov 2026): the lines to draw; {@code placing} (a side) while a click on the price
  * pane places a new order's entry ({@code onPlace} gets the price there); {@code onDrag} gets a draggable line's new
@@ -534,6 +542,8 @@ export interface ChartDrawing { lines: DrawnLine[]; placing: string | null; onPl
 /** A finished chart order as a trade box: entry, stop and target from {@code from} to {@code to} ("HH:mm:ss"). */
 export interface DrawnBox { key: string; from: string; to: string; entry: number; stop: number; target: number; label: string;
   colors: { entry: string; stop: string; target: string };
+  /** the profit and risk zones' fills when the lines are in the trade's own colour (default: the lines' colours) */
+  zones?: { stop: string; target: string };
   /** false: the order never bought anything (cancelled, void, expired, refused, not filled): faint dashed lines, no zones */
   traded?: boolean }
 /** "HH:mm[:ss]" in minutes of the day, to the second */
@@ -626,8 +636,10 @@ function loadSize(): Size {
 }
 
 function SurgeChart({ date, live, until, nav, waiting, data, shown, groups, selected, onSelect, levels, toggles, trades, onPickTrade,
-  structure, structureToggles, onStructureToggles, plain = false, percent = plain, drawing, liveBars, liveVersion = 0 }:
+  structure, structureToggles, onStructureToggles, plain = false, percent = plain, drawing, liveBars, liveVersion = 0, floating }:
   { date: string; live?: boolean; until?: string; nav?: DayNav; waiting?: string; data: UnderlyingSurges; shown: Surge[]; groups: Burst[]; selected: string | null;
+    /** shown only while expanded: windows floating over the chart and their toggles in the toolbar */
+    floating?: Floating;
     onSelect: (t: string | null) => void; levels?: LevelsData; toggles: LevelToggles; trades: ChartTrade[];
     /** a click on a trade's entry arrow or exit square (its data opens under the chart) */
     onPickTrade?: (t: ChartTrade) => void;
@@ -673,6 +685,7 @@ function SurgeChart({ date, live, until, nav, waiting, data, shown, groups, sele
   const setFull = (on: boolean) => { if (on) EXPANDED.add(data.underlying); else EXPANDED.delete(data.underlying); setFullState(on); };
   const fullRef = useRef(full);
   fullRef.current = full;
+  const rootRef = useRef<HTMLDivElement>(null);
   const [viewportH, setViewportH] = useState(() => window.innerHeight);
   const { W, L, R, PW, narrow } = layout(boxWidth, full);
   const geo = useRef({ view, y0: 0, y1: 1, priceH: 200, W, L, PW });
@@ -793,6 +806,20 @@ function SurgeChart({ date, live, until, nav, waiting, data, shown, groups, sele
     if ((!live && !until) || lastSpot == null || !lastShownInView || drag.current || pinch.current || glide.current != null) return;
     setManualY((r) => (r ? keepInRange(r, lastSpot) : r));
   }, [lastSpot, lastShownInView]);   // eslint-disable-line react-hooks/exhaustive-deps
+
+  // expanded, the chart is modal (review 3 Dec 2026): the page behind it is inert, so Tab never lands on a control hidden
+  // under it (the page's own copies of Arm, Exit now and Buy, now that the line orders and manual buy float here)
+  useEffect(() => {
+    const root = rootRef.current;
+    if (!full || !root) return;
+    const made: HTMLElement[] = [];
+    for (let n: HTMLElement | null = root; n && n !== document.body; n = n.parentElement) {
+      for (const sib of Array.from(n.parentElement?.children ?? [])) {
+        if (sib !== n && sib instanceof HTMLElement && !sib.inert) { sib.inert = true; made.push(sib); }
+      }
+    }
+    return () => made.forEach((el) => { el.inert = false; });
+  }, [full]);
 
   useEffect(() => {
     if (!full) return;
@@ -1232,8 +1259,10 @@ function SurgeChart({ date, live, until, nav, waiting, data, shown, groups, sele
 
   const btn = (on: boolean) => `rounded px-2 py-0.5 ${on ? "bg-panel-2 font-semibold" : "text-muted hover:text-text"}`;
   return (
-    <div data-chart className={full ? "fixed inset-0 z-50 overflow-auto bg-panel p-3" : undefined}>
-      <div className="mb-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
+    <div ref={rootRef} data-chart className={full ? "fixed inset-0 z-50 overflow-auto bg-panel p-3" : undefined}
+      {...(full ? { role: "dialog", "aria-modal": true, "aria-label": `${data.underlying} chart, expanded (Esc closes)` } : {})}>
+      {/* expanded, the floating windows stay below this toolbar (its Close and their own toggles are never covered) */}
+      <div className="mb-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs" {...(full ? { [FLOAT_TOP_ATTR]: "" } : {})}>
         {full && <span className="text-sm font-semibold">{data.underlying} · {shortDay(date)}</span>}
         <div className="flex items-center gap-0.5" role="group" aria-label="Time zoom">
           <button type="button" className={btn(false)} aria-label="Zoom out" onClick={() => zoomX(1.5)}>−</button>
@@ -1291,6 +1320,7 @@ function SurgeChart({ date, live, until, nav, waiting, data, shown, groups, sele
               title="the next day, at the same zoom (its open when zoomed in)">{nav.next ? shortDay(nav.next) : ""} ›</button>
           </div>
         )}
+        {full && floating?.tools}
         <span className="ml-auto hidden text-muted sm:inline">scroll or pinch to zoom · drag or swipe to pan · ← → + − keys · drag an axis to stretch it · double-click an axis to reset it{full ? " · Esc closes" : ""}</span>
         <span className="text-muted sm:hidden">pinch to zoom · drag to pan · double-tap resets</span>
         <button type="button" onClick={() => setFull(!full)} title={full ? "back to the page (Esc)" : "full screen: a plain scroll zooms there"}
@@ -1448,8 +1478,8 @@ function SurgeChart({ date, live, until, nav, waiting, data, shown, groups, sele
               const traded = bx.traded !== false, dash = traded ? undefined : "3 3";
               return (
                 <g key={`box-${bx.key}`} pointerEvents="none" opacity={traded ? 1 : 0.45}>
-                  {traded && <rect x={x0} width={x1 - x0} y={Math.min(ye, yt)} height={Math.abs(yt - ye)} fill={bx.colors.target} opacity={0.1} />}
-                  {traded && <rect x={x0} width={x1 - x0} y={Math.min(ye, ys)} height={Math.abs(ys - ye)} fill={bx.colors.stop} opacity={0.1} />}
+                  {traded && <rect x={x0} width={x1 - x0} y={Math.min(ye, yt)} height={Math.abs(yt - ye)} fill={bx.zones?.target ?? bx.colors.target} opacity={0.1} />}
+                  {traded && <rect x={x0} width={x1 - x0} y={Math.min(ye, ys)} height={Math.abs(ys - ye)} fill={bx.zones?.stop ?? bx.colors.stop} opacity={0.1} />}
                   <line x1={x0} x2={x1} y1={yt} y2={yt} stroke={bx.colors.target} strokeWidth={traded ? 1.2 : 1} strokeDasharray={dash} />
                   <line x1={x0} x2={x1} y1={ye} y2={ye} stroke={bx.colors.entry} strokeWidth={traded ? 1.4 : 1} strokeDasharray={dash} />
                   <line x1={x0} x2={x1} y1={ys} y2={ys} stroke={bx.colors.stop} strokeWidth={traded ? 1.2 : 1} strokeDasharray={dash} />
@@ -1464,8 +1494,9 @@ function SurgeChart({ date, live, until, nav, waiting, data, shown, groups, sele
                 <g key={`draw-${l.key}`} pointerEvents="none">
                   <line x1={L} x2={W - R} y1={y} y2={y} stroke={l.color} strokeWidth={lineDrag?.key === l.key ? 2.5 : 1.8}
                     strokeDasharray={l.dashed ? "7 4" : undefined} />
+                  {l.accent && <line x1={L} x2={L + 14} y1={y} y2={y} stroke={l.accent} strokeWidth={4} />}
                   <text x={W - R - 22} y={y - 4} textAnchor="end" fontSize="10" fill={l.color} className="num font-semibold" {...HALO}>{l.label} {nf(v, 1)}</text>
-                  {l.draggable && <rect x={W - R - 16} y={y - 4} width={12} height={8} rx={2} fill={l.color} opacity={0.9} />}
+                  {l.draggable && <rect x={W - R - 16} y={y - 4} width={12} height={8} rx={2} fill={l.accent ?? l.color} opacity={0.9} />}
                 </g>
               );
             })}
@@ -1732,6 +1763,7 @@ function SurgeChart({ date, live, until, nav, waiting, data, shown, groups, sele
           </div>
         )}
       </div>
+      {full && floating?.panels}
     </div>
   );
 }

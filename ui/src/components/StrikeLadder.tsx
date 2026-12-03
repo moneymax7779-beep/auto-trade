@@ -148,7 +148,12 @@ const ivPts = (v: number) => `${v > 0 ? "+" : v < 0 ? "−" : ""}${Math.abs(100 
 const hhmm = (t: string | null | undefined) => (t ? t.slice(0, 5) : "–");
 const hhmmss = (t: string) => (t.length === 5 ? `${t}:00` : t.slice(0, 8));
 
-export function Strikes({ underlying, date, at, pinned, live }: { underlying: string; date: string; at: string; pinned: boolean; live?: boolean }) {
+export function Strikes({ underlying, date, at, pinned, live, band }: { underlying: string; date: string; at: string; pinned: boolean; live?: boolean;
+  /**
+   * the ladder alone, ATM ± this many strikes (user 3 Dec 2026, the floating window: "just the ± 7 strikes in the
+   * ladders, no need of anything else"): no header, window buttons, options, movers, heads-up, read, walls, gamma or notes
+   */
+  band?: number }) {
   const [back, setBack] = useState<Back>(300);
   const [opts, setOpts] = useOpts();
   // live and unpinned, "at" follows the tape's latest step, so a new step is a new query: no timer of its own
@@ -158,7 +163,7 @@ export function Strikes({ underlying, date, at, pinned, live }: { underlying: st
     placeholderData: (prev) => prev,          // keep the last ladder while the next loads (no 700 px collapse every 30 s)
     refetchInterval: (query) => (query.state.data?.rebuilding ? 15_000 : false),   // an old day's IV is being read again
   });
-  const maxPain = useMaxPain(date, underlying, live, opts.read);
+  const maxPain = useMaxPain(date, underlying, live, opts.read && band == null);   // the read is not drawn in a bare ladder
   const [ref, W] = useWidth<HTMLDivElement>();
   const d = q.data;
   const rows: Strike[] = useMemo(() => (d?.rows ?? []).map((r) => ({
@@ -196,6 +201,20 @@ export function Strikes({ underlying, date, at, pinned, live }: { underlying: st
     return s.length ? s[s.length - 1][1] : null;
   }, [maxPain.data, d?.at, at]);
   const printsText = d?.prints == null ? null : `${d.prints} OI print${d.prints === 1 ? "" : "s"}`;
+  if (band != null) {
+    const inBand = rows.filter((r) => d?.atm == null || !d.strikeStep || Math.abs(r.k - d.atm) <= band * d.strikeStep + 1e-6);
+    // the ladder's own bars as the trader set them (layout, change units, who traded, the 1 min–open changes); the rest off
+    const lean: Opts = { ...opts, walls: false, sigma: false, gamma: false, read: false, heads: false, legend: false, dir: false };
+    return (
+      <div ref={ref} role="group" aria-label={`${underlying} strikes at ${d?.at ?? at}, ATM ± ${band}`}>
+        {q.error ? <ErrorNote error={q.error} /> : d?.deferred ? <p className="text-sm text-muted">Built after the close.</p>
+          : d && inBand.length > 0 ? (lean.layout === "mirror"
+            ? <Mirror d={d} rows={inBand} W={W} opts={lean} whoOf={whoOf} underlying={underlying} huge={huge} pulse={pulse} heavy={NO_CELLS} meterMax={0} dirOn={false} />
+            : <Stacked d={d} rows={inBand} W={W} opts={lean} whoOf={whoOf} underlying={underlying} huge={huge} pulse={pulse} heavy={NO_CELLS} meterMax={0} dirOn={false} />)
+          : <p className="text-sm text-muted">{q.isLoading ? "Loading…" : "No strikes at this moment."}</p>}
+      </div>
+    );
+  }
   return (
     <div ref={ref} className="mt-4 border-t border-line pt-3">
       <div className="flex flex-wrap items-center gap-2 text-xs">
