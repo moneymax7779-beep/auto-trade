@@ -109,7 +109,8 @@ test("Ledger: days with the broker match, weeks, a day's trades, CSV", async ({ 
   await fits(page);
 });
 
-test("Positions: Exit waits for the preview (no risky sale before its warnings are known)", async ({ page }) => {
+// user 3 Dec 2026 ("zero lag"): the sale no longer waits for the preview; its warnings still show when it answers
+test("Positions: Exit is ready while the preview is still on its way, and its warnings still appear", async ({ page }) => {
   await mock(page);
   await page.route("**/api/execution/accounts/1/positions/87/exit-preview*", async (route) => {
     await new Promise((r) => setTimeout(r, 1_500));
@@ -121,12 +122,11 @@ test("Positions: Exit waits for the preview (no risky sale before its warnings a
   await page.getByRole("button", { name: "Exit…" }).click();
   const sheet = page.getByRole("dialog", { name: /Exit NIFTY 24650 CE/ });
   await expect(sheet.getByText("Getting the price…")).toBeVisible();
-  await expect(sheet.getByRole("button", { name: /^Exit all/ })).toBeDisabled();
+  await expect(sheet.getByRole("button", { name: /^Exit all/ })).toBeEnabled();      // no wait for the price
   await expect(sheet.getByText("Spread 6 %")).toBeVisible();
-  await expect(sheet.getByRole("button", { name: /^Exit all/ })).toBeEnabled();      // warning on screen, then one tap
 });
 
-test("Positions: a reopened sheet waits for a new preview (no sale on the last sheet's cached price)", async ({ page }) => {
+test("Positions: a reopened sheet shows a new preview, not the last sheet's cached price", async ({ page }) => {
   await mock(page);
   await page.goto("/positions");
   await page.getByRole("button", { name: "Exit…" }).click();
@@ -141,8 +141,8 @@ test("Positions: a reopened sheet waits for a new preview (no sale on the last s
   });
   await page.getByRole("button", { name: "Exit…" }).click();
   sheet = page.getByRole("dialog", { name: /Exit NIFTY 24650 CE/ });
-  await expect(sheet.getByText("Getting the price…")).toBeVisible();
-  await expect(sheet.getByRole("button", { name: /^Exit all/ })).toBeDisabled();
+  await expect(sheet.getByText("Getting the price…")).toBeVisible();              // the cached price is not shown
+  await expect(sheet.getByRole("button", { name: /^Exit all/ })).toBeEnabled();
   await expect(sheet.getByText("Spread 9 %")).toBeVisible();
   await expect(sheet.getByText("Big or risky sale", { exact: false })).toBeVisible();
   await expect(sheet.getByText("120.50", { exact: false })).toBeVisible();

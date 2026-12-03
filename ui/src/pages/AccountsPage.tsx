@@ -1,4 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { ADMIN_DEFAULT_REASON } from "../components/LiveBookPanel";
 import { Fragment, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { useNavigate } from "react-router";
 import { useWorkspace } from "../workspace";
@@ -326,7 +327,8 @@ function ClickConfirm({ label, busy, onConfirm, requireReason }: {
   // Confirm appears where the first button was: it takes clicks only after 600 ms (a double click never flattens), and an
   // armed Confirm left alone disarms after 8 s (a click minutes later must not flatten anything)
   const [live, setLive] = useState(false);
-  const missingReason = requireReason === true && reason.trim() === "";
+  // user 3 Dec 2026 ("zero lag"): a flatten no longer waits for a typed reason; an empty one is sent as ADMIN_DEFAULT_REASON
+  const missingReason = false;
   useEffect(() => {
     if (!armed) { setLive(false); return; }
     const on = setTimeout(() => setLive(true), 600);
@@ -336,7 +338,7 @@ function ClickConfirm({ label, busy, onConfirm, requireReason }: {
   return (
     <div className="flex flex-wrap items-center gap-2">
       <input className="w-48 rounded border border-line bg-bg px-2 py-1 text-sm"
-        placeholder={requireReason ? "reason (required: the members are told)" : "reason"}
+        placeholder={requireReason ? `reason, optional (members are told; empty: "${ADMIN_DEFAULT_REASON}")` : "reason"}
         value={reason} onChange={(e) => setReason(e.target.value)} />
       {!armed ? (
         <button className="rounded bg-down px-3 py-1 text-sm font-semibold text-white disabled:opacity-40"
@@ -346,7 +348,7 @@ function ClickConfirm({ label, busy, onConfirm, requireReason }: {
       ) : (
         <>
           <button className="rounded bg-down px-3 py-1 text-sm font-semibold text-white ring-2 ring-down/40 disabled:opacity-40"
-            disabled={!live || busy || missingReason} onClick={() => { onConfirm(reason.trim() || "manual"); setArmed(false); }}>
+            disabled={!live || busy || missingReason} onClick={() => { onConfirm(reason.trim() || (requireReason ? ADMIN_DEFAULT_REASON : "manual")); setArmed(false); }}>
             Confirm: {label}
           </button>
           <button className="rounded border border-line px-3 py-1 text-sm" onClick={() => setArmed(false)}>Cancel</button>

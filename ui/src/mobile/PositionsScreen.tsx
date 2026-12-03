@@ -4,6 +4,7 @@ import { get, postJson, type ExecutionAccount, type ExitCheck, type ExitPreview,
   type LiveOpenPosition } from "../api";
 import { PositionTarget } from "../components/PositionTarget";
 import { SpotTarget } from "../components/SpotTarget";
+import { ADMIN_DEFAULT_REASON } from "../components/LiveBookPanel";
 import { activeAccounts, Big, Card, ErrorLine, Freshness, istTime, ModeBadge, Sheet, signed, tone, useAccess,
   useAccounts, useArmed } from "./common";
 
@@ -178,7 +179,7 @@ export function ExitSheet({ accountId, p, mode, onClose, reasonRequired, title, 
     queryFn: () => get<ExitPreview>(`${base}/exit-preview${qty != null ? `?quantity=${qty}` : ""}`), refetchInterval: 3_000 });
   const exit = useMutation({
     mutationFn: () => postJson<{ result: string[]; repeat?: boolean }>(`${base}/exit`, { confirm: "EXIT", quantity: qty ?? null,
-      key, reason: reason.trim() || null }),
+      key, reason: reason.trim() || (needsReason ? ADMIN_DEFAULT_REASON : null) }),
     onSuccess: (r) => setDone((r.repeat ? "Already sent: " : "") + r.result.join(" · ")),
     // a refusal (4xx) sold nothing: the next tap is a new attempt; anything else may have sold, so it keeps its key
     onError: (e) => { if (/^4\d\d:/.test((e as Error).message)) setKey(newKey()); else setUnknown(true); },
@@ -196,8 +197,9 @@ export function ExitSheet({ accountId, p, mode, onClose, reasonRequired, title, 
   // the desk (25 Nov 2026): real money is said in words naming the account, the quantity and LIVE (a position entered
   // LIVE too, whatever its account's exit route is now); the button confirms (user 24 Nov 2026: no typed EXIT)
   const liveConfirm = account != null && (shownMode === "LIVE" || mode === "LIVE");
-  const ready = settled && !exit.isPending && !blocked && (previewed || unknown)
-    && (!needsReason || reason.trim().length > 0);
+  // user 3 Dec 2026 ("zero lag"): the sale waits neither for the first preview (the server prices it as it sells) nor
+  // for a typed reason (an empty one is sent as ADMIN_DEFAULT_REASON); only the arm delay against a stray tap remains
+  const ready = settled && !exit.isPending && !blocked;
   const sellQty = pv?.quantity ?? (all ? p.quantity : lots * (p.lotSize ?? 1));
   const sellLots = pv?.lots ?? (all ? allLots : lots);
   const choose = (n: number) => {
@@ -252,7 +254,7 @@ export function ExitSheet({ accountId, p, mode, onClose, reasonRequired, title, 
           {pv?.brokerDown && <p className="text-sm font-semibold text-down">{pv.brokerDown}</p>}
           {pv?.refusal && <p className="text-sm font-semibold text-down">Not possible now: {pv.refusal}</p>}
           {needsReason && (
-            <input className="min-h-11 rounded-lg border border-line bg-bg px-3 text-base" placeholder="Reason (the member is told)"
+            <input className="min-h-11 rounded-lg border border-line bg-bg px-3 text-base" placeholder={`Reason, optional (empty: "${ADMIN_DEFAULT_REASON}")`}
               value={reason} maxLength={300} onChange={(e) => setReason(e.target.value)} aria-label="Reason for this exit" />
           )}
           {previewError && <p className="text-xs text-down">No preview ({previewError.message}). You can still exit.</p>}
@@ -265,7 +267,7 @@ export function ExitSheet({ accountId, p, mode, onClose, reasonRequired, title, 
           {exit.error && <p className="text-sm text-down">{(exit.error as Error).message}</p>}
           {unknown && <p className="text-sm font-semibold text-warn">The broker may have sold already. Check Positions before
             anything else: Retry sends the same request, and the server answers it with the first one's result.</p>}
-          {!previewed && !unknown && <p className="text-xs text-muted">Getting the price…</p>}
+          {!previewed && !unknown && <p className="text-xs text-muted">Getting the price… (you can exit now: the server prices the sale)</p>}
           <Big kind="danger" disabled={!ready} onClick={send}>
             {exit.isPending ? "Sending…" : unknown ? "Retry the same exit" : `Exit ${all ? "all" : lots} ${all && pv ? `(${pv.lots} lot${pv.lots === 1 ? "" : "s"})` : `lot${lots === 1 ? "" : "s"}`}`}</Big>
           <Big onClick={onClose}>Cancel</Big>

@@ -1,4 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { ADMIN_DEFAULT_REASON } from "../components/LiveBookPanel";
 import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { get, postJson, type BatchResult, type DeskOpenPositions, type DeskPosition, type DeskScope,
   type EngineSessionPositions, type ExecMe, type PositionRow, type TargetBatchResult } from "../api";
@@ -382,25 +383,26 @@ function BatchSheet({ rows, title, kill, everything, partial, scope, onClose, on
   const plan = snapshot.map((r) => ({ r, lots: lotsOf(r, part) }));
   const sent = plan.filter((x) => x.lots !== 0);
   const kept = plan.filter((x) => x.lots === 0);
-  const anyLive = sent.some((x) => x.r.mode === "LIVE");
   const liveRows = sent.filter((x) => x.r.mode === "LIVE");
   const maxLots = Math.max(1, ...snapshot.map((r) => r.lots ?? 1));
   // plan 2026-11-23 decision 3: the LIVE accounts' kill switches on by default, the paper ones only when asked;
   // "Exit everything" also engages GLOBAL_LIVE first and exits the engine's own positions (25 Nov 2026: in its book only)
-  const killDefault = kill ?? snapshot.some((r) => r.mode === "LIVE");
+  // user 3 Dec 2026 ("as admin I will decide when to exit"): an exit stops nothing by default; stopping entries (the
+  // accounts' kill switches, GLOBAL_LIVE, the engine) is a separate choice, ticked here or done from the Kill buttons
+  const killDefault = kill ?? false;
   const [killAfter, setKillAfter] = useState(killDefault);
   // review 25 Nov 2026: trimming part of a position does not stop the account by default (selling all of it does, decision
   // 2); a choice made by hand is kept
   const [killTouched, setKillTouched] = useState(false);
   const [killPaper, setKillPaper] = useState(false);
-  const [globalLive, setGlobalLive] = useState(everything != null && scope !== "PAPER");
+  const [globalLive, setGlobalLive] = useState(false);
   const engineAllowed = everything != null && scope !== "LIVE";
   const [withEngine, setWithEngine] = useState(engineAllowed && engineRows.length > 0);
   // review 23 Nov 2026: "everything" stays flat only if the engine cannot enter again on its next signal (and SIGNAL-1
   // send that entry to every follower): its sessions' new entries are stopped first, resumed from the Engine card
   // both books: as before, asked of every live session even when the desk could not read them
   const engineStoppable = engineAllowed && (scope === "BOTH" || engineAccounts.length > 0);
-  const [stopEngine, setStopEngine] = useState(engineStoppable);
+  const [stopEngine, setStopEngine] = useState(false);
   const [engineDone, setEngineDone] = useState<string | null>(null);
   const [globalDone, setGlobalDone] = useState<string | null>(null);
   const [reason, setReason] = useState("");
@@ -421,6 +423,7 @@ function BatchSheet({ rows, title, kill, everything, partial, scope, onClose, on
   // once with its id and this sheet follows it every 1.5 s, showing each row as it answers
   const run = useMutation({
     mutationFn: async () => {
+      const why = reason.trim() || ADMIN_DEFAULT_REASON;
       // the followers' batch starts first (GLOBAL_LIVE and the kill switches before any of its exits, then LIVE first,
       // paced; it runs on in the background), then the engine's exits are sent at once. A SIGNAL-1 exit fanned out to a
       // follower whose position the batch is also selling is run on that account's own lane after it: one sells, the
@@ -428,18 +431,18 @@ function BatchSheet({ rows, title, kill, everything, partial, scope, onClose, on
       const wantGlobal = everything != null && globalLive && scope !== "PAPER";
       if (sent.length === 0 && wantGlobal) {
         // review 23 Nov 2026: with no follower position there is no batch to carry GLOBAL_LIVE: engaged on its own
-        await postJson("/api/execution/kill-switches", { scope: "GLOBAL_LIVE", reason: `EXIT EVERYTHING: ${reason.trim()}` });
+        await postJson("/api/execution/kill-switches", { scope: "GLOBAL_LIVE", reason: `EXIT EVERYTHING: ${why}` });
         setGlobalDone("engaged first: no LIVE entry anywhere until it is released");
       }
       const followers = sent.length === 0 ? null : await postJson<BatchResult>("/api/execution/admin/exit-batch", {
         positions: sent.map(({ r, lots }) => ({ accountId: r.accountId, positionId: r.positionId,
           quantity: lots == null ? null : lots * (r.lotSize ?? 0) })),
-        reason: reason.trim(), killAfter: killAfter || (killPaper && scope !== "LIVE"), killPaper: killPaper && scope !== "LIVE",
+        reason: why, killAfter: killAfter || (killPaper && scope !== "LIVE"), killPaper: killPaper && scope !== "LIVE",
         globalLive: wantGlobal, key, confirm: countPhrase, scope });
       if (engineAllowed && (withEngine || stopEngine)) {
         try {
           const e = await postJson<{ sessions: { account: string; positions: number }[] }>("/api/sessions/exit-everything",
-            { reason: reason.trim(), confirm: "EXIT EVERYTHING", stopEntries: stopEngine, exitPositions: withEngine, scope });
+            { reason: why, confirm: "EXIT EVERYTHING", stopEntries: stopEngine, exitPositions: withEngine, scope });
           setEngineDone(`Engine: ${withEngine ? "exit sent for " : ""}${e.sessions.map((x) => withEngine ? `${x.account} (${x.positions})`
             : x.account).join(", ") || "no live session in this book"}`
             + `${stopEngine ? "; its new entries stopped (Resume on the Engine card)" : ""}.`);
@@ -471,7 +474,8 @@ function BatchSheet({ rows, title, kill, everything, partial, scope, onClose, on
   const unknown = run.error != null && !/^4\d\d:/.test((run.error as Error).message);
   const nothing = sent.length === 0 && !(everything && (withEngine || stopEngine || globalLive));
   // the LIVE tick that names the accounts and quantities stays (25 Nov 2026): a click, not typing
-  const ready = !run.isPending && !nothing && reason.trim() !== "" && (liveRows.length === 0 || liveOk);
+  // user 3 Dec 2026 ("zero lag"): no typed reason (an empty one is sent as ADMIN_DEFAULT_REASON); the LIVE tick stays
+  const ready = !run.isPending && !nothing && (liveRows.length === 0 || liveOk);
   const order = [...sent].sort((a, b) => (a.r.mode === "LIVE" ? 0 : 1) - (b.r.mode === "LIVE" ? 0 : 1)
     || b.r.premiumAtRisk - a.r.premiumAtRisk);
   const tint = (o: string) => o === "SOLD" ? "text-up" : o === "ALREADY_CLOSED" || o === "PENDING" || o === "RUNNING" ? "text-muted"
@@ -554,8 +558,7 @@ function BatchSheet({ rows, title, kill, everything, partial, scope, onClose, on
           {scope !== "PAPER" && <label className="flex items-center gap-2 text-sm">
             <input type="checkbox" checked={killAfter} onChange={(e) => { setKillAfter(e.target.checked); setKillTouched(true); }}
               className="h-5 w-5 shrink-0" />
-            Stop new entries on the LIVE accounts (kill switch, engaged before any exit){anyLive ? (part.kind === "all"
-              ? " · on by default" : " · off by default for a part") : ""}
+            Also stop new entries on the LIVE accounts (kill switch, engaged before any exit; off unless you tick it)
           </label>}
           {scope !== "LIVE" && <label className="flex items-center gap-2 text-sm">
             <input type="checkbox" checked={killPaper} onChange={(e) => setKillPaper(e.target.checked)} className="h-5 w-5 shrink-0" />
@@ -582,7 +585,7 @@ function BatchSheet({ rows, title, kill, everything, partial, scope, onClose, on
                 {liveAccounts.join(", ")}: {liveRows.map(({ r, lots }) => `${r.account} ${r.symbol} ${amount(r, lots)}`).join("; ")}.</span>
             </label>
           )}
-          <input className="min-h-11 rounded-lg border border-line bg-bg px-3 text-base" placeholder="Reason (each member is told)"
+          <input className="min-h-11 rounded-lg border border-line bg-bg px-3 text-base" placeholder={`Reason, optional (each member is told; empty: "${ADMIN_DEFAULT_REASON}")`}
             value={reason} maxLength={300} onChange={(e) => setReason(e.target.value)} aria-label="Reason" />
           {run.error && <p className="text-sm text-down">{(run.error as Error).message}</p>}
           {unknown && <p className="text-sm font-semibold text-warn">Not known whether the batch started. Do not sell by hand in the
@@ -613,7 +616,7 @@ function EngineExitSheet({ session, p, followers, scope, onClose, onDone }: { se
   const copies = followers.filter((f) => f.source === session.account && f.strategy === p.strategy && f.underlying === p.underlying);
   const exit = useMutation({
     mutationFn: () => postJson<{ outcome: string }>(`/api/sessions/${session.session}/positions/exit`,
-      { strategy: p.strategy, underlying: p.underlying, reason: reason.trim(), scope }),
+      { strategy: p.strategy, underlying: p.underlying, reason: reason.trim() || ADMIN_DEFAULT_REASON, scope }),
     onSettled: () => { sending.current = false; onDone(); },
   });
   return (
@@ -631,10 +634,10 @@ function EngineExitSheet({ session, p, followers, scope, onClose, onDone }: { se
           {session.account.startsWith("SIGNAL") && <p className="text-sm font-semibold text-down">{copies.length > 0
             ? `This also exits every follower copy: ${copies.map((c) => `${c.account} (${c.mode})`).join(", ")}.`
             : "Followers holding this trade exit too (none open on the desk now)."}</p>}
-          <input className="min-h-11 rounded-lg border border-line bg-bg px-3 text-base" placeholder="Reason (audited)"
+          <input className="min-h-11 rounded-lg border border-line bg-bg px-3 text-base" placeholder={`Reason, optional (audited; empty: "${ADMIN_DEFAULT_REASON}")`}
             value={reason} maxLength={300} onChange={(e) => setReason(e.target.value)} aria-label="Reason" />
           {exit.error && <p className="text-sm text-down">{(exit.error as Error).message}</p>}
-          <Big kind="danger" disabled={reason.trim().length < 3 || exit.isPending}
+          <Big kind="danger" disabled={exit.isPending}
             onClick={() => { if (!sending.current) { sending.current = true; exit.mutate(); } }}>
             {exit.isPending ? "Exiting…" : "Exit now"}</Big>
           <Big onClick={onClose}>Cancel</Big>
@@ -747,7 +750,7 @@ function FlattenSheet({ accountId, account, mode, open, onClose, onDone }: { acc
   const sending = useRef(false);
   const flatten = useMutation({
     mutationFn: () => postJson<{ result: string[] }>(`/api/execution/accounts/${accountId}/flatten`,
-      { confirm: "FLATTEN", reason: reason.trim() }),
+      { confirm: "FLATTEN", reason: reason.trim() || ADMIN_DEFAULT_REASON }),
     onSettled: () => { sending.current = false; onDone(); },
   });
   const done: ReactNode = flatten.data ? (Array.isArray(flatten.data.result) ? flatten.data.result.join(" · ") : "Flattened.") : null;
@@ -759,10 +762,11 @@ function FlattenSheet({ accountId, account, mode, open, onClose, onDone }: { acc
         <div className="flex flex-col gap-3">
           <p className="text-sm"><ModeBadge mode={mode} /> Stops new entries on {account} (kill switch), takes its broker stops off and
             sells all {open} open position{open === 1 ? "" : "s"} now. The switch stays until it is released.</p>
-          <input className="min-h-11 rounded-lg border border-line bg-bg px-3 text-base" placeholder="Reason (the member is told)"
+          <input className="min-h-11 rounded-lg border border-line bg-bg px-3 text-base" placeholder={`Reason, optional (the member is told; empty: "${ADMIN_DEFAULT_REASON}")`}
             value={reason} maxLength={300} onChange={(e) => setReason(e.target.value)} aria-label="Reason" />
           {flatten.error && <p className="text-sm text-down">{(flatten.error as Error).message}</p>}
-          <Big kind="danger" disabled={reason.trim() === "" || flatten.isPending}
+          {/* user 3 Dec 2026 ("zero lag"): no wait for a typed reason */}
+          <Big kind="danger" disabled={flatten.isPending}
             onClick={() => { if (!sending.current) { sending.current = true; flatten.mutate(); } }}>
             {flatten.isPending ? "Flattening…" : "Flatten now"}</Big>
           <Big onClick={onClose}>Cancel</Big>
