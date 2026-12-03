@@ -15,6 +15,8 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -68,6 +70,11 @@ class SessionPanelsController {
     private final ChartDb db;
     private final JdbcTemplate jdbc;
     private final Map<String, Cached> cache = new ConcurrentHashMap<>();
+    /** The answers being computed now: a second asker waits for (or, with an older answer, is given) that one. */
+    private final Map<String, CompletableFuture<Map<String, Object>>> computing = new ConcurrentHashMap<>();
+    /** Today's option minute closes and nearest expiry, kept so each minute's refresh reads only what is new. */
+    private final Map<String, LiveCloses> live = new ConcurrentHashMap<>();
+    private final Map<String, LocalDate> liveExpiry = new ConcurrentHashMap<>();
 
     SessionPanelsController(ChartDb db) {
         this.db = db;
@@ -552,6 +559,23 @@ class SessionPanelsController {
     }
 
     private LocalDate nearestExpiry(LocalDate day, String u) {
+        if (ChartDb.finished(day)) {
+            return readNearestExpiry(day, u);
+        }
+        String key = day + "|" + u;                           // today's does not change: read it once, not every minute
+        LocalDate known = liveExpiry.get(key);
+        if (known != null) {
+            return known;
+        }
+        LocalDate found = readNearestExpiry(day, u);
+        if (found != null) {
+            liveExpiry.keySet().removeIf(k -> !k.startsWith(day + "|"));
+            liveExpiry.put(key, found);
+        }
+        return found;
+    }
+
+    private LocalDate readNearestExpiry(LocalDate day, String u) {
         LocalDate fromTicks = jdbc.query("select min(expiry) from md.option_tick where underlying = ? and expiry >= ? "
                         + "and recv_ts >= ? and recv_ts < ?",
                 rs -> rs.next() ? rs.getObject(1, LocalDate.class) : null, u, day, ts(day, OPEN), ts(day, CLOSE));
@@ -563,15 +587,87 @@ class SessionPanelsController {
                 rs -> rs.next() ? rs.getObject(1, LocalDate.class) : null, u, day, ts(day, OPEN), ts(day, CLOSE));
     }
 
+    /**
+     * Today's minute closes so far for one underlying and expiry: the strikes read ({@code lo}..{@code hi}), the closes, and
+     * the instant from which the next read starts again (a minute before the last read began, so a minute still filling and
+     * ticks written late are read again and overwrite what was there).
+     */
+    private static final class LiveCloses {
+        double lo, hi;
+        Instant since;
+        final Map<String, Map<String, Double>> closes = new HashMap<>();
+    }
+
     /** Minute closes by "strike|CE" then "HH:mm": the own capture's last traded price, else the stored bars. */
     private Map<String, Map<String, Double>> optionCloses(LocalDate day, String u, LocalDate expiry, double lo, double hi) {
+        return ChartDb.finished(day) ? fullCloses(day, u, expiry, lo, hi) : liveCloses(day, u, expiry, lo, hi, Instant.now());
+    }
+
+    /**
+     * Today's closes without reading the whole day again each minute (on 3 Dec 2026, by 13:30, that read took 1-3 minutes
+     * and held every connection of the charts pool): the first call reads the day so far, later calls read only the ticks
+     * since the last read, plus the whole day for strikes the day's range has newly reached. Package-private for the test,
+     * which passes {@code now}.
+     */
+    Map<String, Map<String, Double>> liveCloses(LocalDate day, String u, LocalDate expiry, double lo, double hi, Instant now) {
+        String key = day + "|" + u + "|" + expiry;
+        LiveCloses state = live.get(key);
+        Instant open = ts(day, OPEN).toInstant(), close = ts(day, CLOSE).toInstant();
+        Instant next = now.minusSeconds(60).isBefore(open) ? open : now.minusSeconds(60);
+        if (state == null) {
+            Map<String, Map<String, Double>> first = new HashMap<>();
+            readTicks(first, u, expiry, lo, hi, open, close);
+            if (first.isEmpty()) {                            // no own capture (yet): the bars, read again next time
+                return fullCloses(day, u, expiry, lo, hi);
+            }
+            state = new LiveCloses();
+            state.lo = lo;
+            state.hi = hi;
+            state.since = next;
+            state.closes.putAll(first);
+            String today = day + "|";
+            live.keySet().removeIf(k -> !k.startsWith(today));
+            live.put(key, state);
+            return copy(state.closes);
+        }
+        synchronized (state) {
+            if (lo < state.lo) {                              // strikes below those read so far: their whole day
+                readTicks(state.closes, u, expiry, lo, Math.nextDown(state.lo), open, close);
+                state.lo = lo;
+            }
+            if (hi > state.hi) {
+                readTicks(state.closes, u, expiry, Math.nextUp(state.hi), hi, open, close);
+                state.hi = hi;
+            }
+            readTicks(state.closes, u, expiry, state.lo, state.hi, state.since, close);
+            state.since = next;
+            return copy(state.closes);
+        }
+    }
+
+    private static Map<String, Map<String, Double>> copy(Map<String, Map<String, Double>> closes) {
         Map<String, Map<String, Double>> out = new HashMap<>();
-        org.springframework.jdbc.core.RowCallbackHandler put = rs -> out
-                .computeIfAbsent(rs.getDouble(2) + "|" + rs.getString(3), k -> new HashMap<>()).put(rs.getString(1), rs.getDouble(4));
+        closes.forEach((k, v) -> out.put(k, new HashMap<>(v)));
+        return out;
+    }
+
+    /** The last traded price each minute from {@code from} on, put into {@code out} (overwriting a minute read before). */
+    private void readTicks(Map<String, Map<String, Double>> out, String u, LocalDate expiry, double lo, double hi,
+                           Instant from, Instant to) {
         jdbc.query("select to_char(date_trunc('minute', recv_ts at time zone '" + IST + "'), 'HH24:MI'), strike, option_type, "
                         + "(array_agg(ltp order by recv_ts desc))[1] from md.option_tick where underlying = ? and expiry = ? "
                         + "and strike between ? and ? and option_type in ('CE', 'PE') and ltp > 0 and recv_ts >= ? and recv_ts < ? "
-                        + "group by 1, 2, 3", put, u, expiry, lo, hi, ts(day, OPEN), ts(day, CLOSE));
+                        + "group by 1, 2, 3",
+                rs -> { out.computeIfAbsent(rs.getDouble(2) + "|" + rs.getString(3), k -> new HashMap<>())
+                        .put(rs.getString(1), rs.getDouble(4)); },
+                u, expiry, lo, hi, Timestamp.from(from), Timestamp.from(to));
+    }
+
+    private Map<String, Map<String, Double>> fullCloses(LocalDate day, String u, LocalDate expiry, double lo, double hi) {
+        Map<String, Map<String, Double>> out = new HashMap<>();
+        org.springframework.jdbc.core.RowCallbackHandler put = rs -> out
+                .computeIfAbsent(rs.getDouble(2) + "|" + rs.getString(3), k -> new HashMap<>()).put(rs.getString(1), rs.getDouble(4));
+        readTicks(out, u, expiry, lo, hi, ts(day, OPEN).toInstant(), ts(day, CLOSE).toInstant());
         if (out.isEmpty()) {
             jdbc.query("select to_char(bar_start at time zone '" + IST + "', 'HH24:MI'), strike, option_type, close "
                             + "from hist.candle where underlying = ? and kind = 'OPTION' and expiry = ? and strike between ? and ? "
@@ -677,24 +773,48 @@ class SessionPanelsController {
     static final long CONTEXT_TTL_MS = 60_000;
 
     /** A finished answer is kept (bounded); one still changing for {@code ttlMs}. */
-    private Map<String, Object> cached(String key, boolean keep, long ttlMs, java.util.function.Supplier<Map<String, Object>> compute) {
+    Map<String, Object> cached(String key, boolean keep, long ttlMs, java.util.function.Supplier<Map<String, Object>> compute) {
         return cached(key, keep, ttlMs, compute, v -> true);
     }
 
-    /** As above; a finished answer is kept for good only when {@code complete} says so, else for {@code ttlMs}. */
+    /**
+     * As above; a finished answer is kept for good only when {@code complete} says so, else for {@code ttlMs}. One
+     * computation per key at a time: while it runs, others asking get the older answer if there is one, else wait for it
+     * (3 Dec 2026: every open chart recomputing the same slow answer at once held all of the charts pool's connections).
+     */
     private Map<String, Object> cached(String key, boolean keep, long ttlMs, java.util.function.Supplier<Map<String, Object>> compute,
                                        java.util.function.Predicate<Map<String, Object>> complete) {
-        long now = System.currentTimeMillis();
         Cached hit = cache.get(key);
-        if (hit != null && (hit.kept() || now - hit.at() < ttlMs)) {
+        if (hit != null && (hit.kept() || System.currentTimeMillis() - hit.at() < ttlMs)) {
             return hit.value();
         }
-        Map<String, Object> value = compute.get();
-        if (cache.size() > 500) {
-            cache.clear();
+        CompletableFuture<Map<String, Object>> mine = new CompletableFuture<>();
+        CompletableFuture<Map<String, Object>> running = computing.putIfAbsent(key, mine);
+        if (running != null) {
+            if (hit != null) {
+                return hit.value();
+            }
+            try {
+                return running.join();
+            } catch (CompletionException e) {
+                throw e.getCause() instanceof RuntimeException r ? r : e;
+            }
         }
-        cache.put(key, new Cached(now, keep && complete.test(value), value));
-        return value;
+        try {
+            long now = System.currentTimeMillis();
+            Map<String, Object> value = compute.get();
+            if (cache.size() > 500) {
+                cache.clear();
+            }
+            cache.put(key, new Cached(now, keep && complete.test(value), value));
+            mine.complete(value);
+            return value;
+        } catch (RuntimeException | Error e) {
+            mine.completeExceptionally(e);
+            throw e;
+        } finally {
+            computing.remove(key, mine);
+        }
     }
 
     private static double number(Object o) {
