@@ -63,16 +63,18 @@ export const hasRead = (state: MarketState | null | undefined): state is MarketS
   state != null && typeof state.direction === "number" && Number.isFinite(state.direction);
 
 /**
- * The index page's side column, top (user 3 Dec 2026: "move things marked in red to the top and align it properly"):
- * the four gauges two by two, then the day's context ({@code children}) under a rule, in one card.
+ * The index page's market card (user 3 Dec 2026: "move things marked in red to the top and align it properly"): the
+ * four gauges, then the day's context ({@code children}) under a rule, in one card.
  */
-export function MarketRead({ state, time, children }: { state?: MarketState | null; time?: string; children?: ReactNode }) {
+export function MarketRead({ state, time, children, wide = false }: { state?: MarketState | null; time?: string; children?: ReactNode;
+  /** across the page (3 Dec 2026, the side column gone): the four gauges in one row */
+  wide?: boolean }) {
   const read = hasRead(state);
   const meta = read ? [time ? `${time.slice(0, 5)} IST` : "", state.label, state.regime].filter(Boolean).join(" · ") : "";
   return (
     <Panel title="Market read" right={meta ? <span className="text-xs text-muted">{meta}</span> : undefined}>
       {read ? (
-        <div className="grid grid-cols-2 gap-x-6 gap-y-3">
+        <div className={`grid grid-cols-2 gap-x-6 gap-y-3 ${wide ? "sm:grid-cols-4" : ""}`}>
           <SignedGauge label="Direction" value={state.direction} />
           <SignedGauge label="Structure" value={state.structure} />
           <SignedGauge label="Participation" value={state.participation} signed={false} />
@@ -80,7 +82,7 @@ export function MarketRead({ state, time, children }: { state?: MarketState | nu
         </div>
       ) : <p className="text-xs text-muted">No strategy has read the market yet.</p>}
       {children != null && (
-        <div className="mt-4 border-t border-line pt-3">
+        <div className="mt-4 border-t border-line pt-3 [&>[data-day-context]]:mb-0">
           <div className="mb-2 text-[11px] font-semibold uppercase tracking-wide text-muted">Day context</div>
           {children}
         </div>
