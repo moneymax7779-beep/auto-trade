@@ -147,6 +147,15 @@ autotrade:
       # days: +107.31 L vs +105.58 L (+0.57 / +0.23 / +0.93 L by period, +1.22 L without its best day), drawdown -1.79 vs
       # -2.21 L; in-sample (09:25 read off the same days). Same budget, low priority and own 5 % cap (risk v69).
       - config/strategy/oi-burst-cross.v31lvoirhe.yaml
+      # swr-v15h added 2026-12-04 (user 4 Dec ~01:20: "sweep-reclaim v15 ... i want this one live in PAPER/LIVE from tomorrow,
+      # make necessary changes and budget allocation accordingly among the capital"): the 1-hour sweep and reclaim (A-751),
+      # ride to 15:15 (A-752 v2) with an index breakeven after +1R (A-755). 19 tick days in-sample +8.84 L at the Rs 2.5 L
+      # budget (two trend days 13 Oct / 11 Nov carry it); on 174 bar days v1 -36 K and v2 -2.94 L vs v1; A-755 FAIL without
+      # its best day; A-759 review: no entry edge ("retire swr"), A-773/A-774 OI gates FAIL. Put live on the user's word
+      # against that advice, at half budget (Rs 1.25 L on the Rs 5 L model, scaled with equity), low priority (risk v74)
+      # and LIVE only where the owner ticks it (follower-risk v25 live.strategies; in no default list) on an account that
+      # subscribes to it. Before chart-line, which stays last (D4).
+      - config/strategy/sweep-reclaim.v15h.yaml
       # chart-line (user 28 Nov 2026: "the manual line drawing trades should appear in like any other strategy trade";
       # plan docs/plans/2026-11-28-chart-line-live-plan.md, decisions accepted 28 Nov, phase L1): the owner's hand-drawn
       # entry / stop / target lines (Index page, chart-order panel, account "Live set"), traded by PAPER-1 and SIGNAL-1 as
@@ -162,7 +171,7 @@ autotrade:
     costs-file: config/costs/india-index-options-costs.v2.yaml   # v2: Upstox Plus brokerage Rs 30/order from 2026-09-01 (A-044, user 2026-10-06)
     # A-358 (9 Nov 2026): v19 = v17 + the `shorts` section the PAPER expiry short straddle shadow needs (every long-path
     # value is v17's; a risk file without that section refuses every SELL_STRADDLE). Deploying it is the user's decision.
-    risk-file: config/risk/paper-risk.v69.yaml   # v69 from 27 Nov (A-662): v64 with FE (oi-burst-cross@obc-v31lvoirhe) in place of F1's id. Before: v64 from 24 Nov (A-646 / A-650): v44 + F1 (oi-burst-cross@obc-v31lvoirhh) in priority.low with sbr and its own daily loss limit of 5 % (strategy_group_loss). Before: v44 from 18 Nov (A-476): v19 + priority.low [session-break-retest], keep 50 % free, pre-empted for the others. Before:   # v19 from the A-358 shadow deploy (= v17 + a `shorts` section; no long-path value changes); before: v17 from 15 Oct (A-106 PASS thin, A-107; user 15 Oct ~08:00: "deploy v17"): v12 + a single-leg entry at up to 1.5 x its budget when futures RVOL >= 1.5 at entry, using spare capital only (+Rs 66K over 193 days, worst day unchanged; review after 10 sessions). # v12 (A-063, user 2026-10-09 00:19: "switch to v12 and deploy before 09:00"): v10 + entries sliced to the visible book (0.5 % of the ask, 2 % drift, 10 s) + 2 % participation cap (A-062). v10 (A-054, user 2026-10-07 07:15: "start the sizing from 5,00,000 from today"): v9 with equity counted from 7 Oct (Rs 5L + live sessions from that date). v9 (A-047): capital = equity, budgets x equity/5L, daily loss 22 % of equity
+    risk-file: config/risk/paper-risk.v74.yaml   # v74 from 4 Dec: v69 + sweep-reclaim low priority. Before: v69 from 27 Nov (A-662): v64 with FE (oi-burst-cross@obc-v31lvoirhe) in place of F1's id. Before: v64 from 24 Nov (A-646 / A-650): v44 + F1 (oi-burst-cross@obc-v31lvoirhh) in priority.low with sbr and its own daily loss limit of 5 % (strategy_group_loss). Before: v44 from 18 Nov (A-476): v19 + priority.low [session-break-retest], keep 50 % free, pre-empted for the others. Before:   # v19 from the A-358 shadow deploy (= v17 + a `shorts` section; no long-path value changes); before: v17 from 15 Oct (A-106 PASS thin, A-107; user 15 Oct ~08:00: "deploy v17"): v12 + a single-leg entry at up to 1.5 x its budget when futures RVOL >= 1.5 at entry, using spare capital only (+Rs 66K over 193 days, worst day unchanged; review after 10 sessions). # v12 (A-063, user 2026-10-09 00:19: "switch to v12 and deploy before 09:00"): v10 + entries sliced to the visible book (0.5 % of the ask, 2 % drift, 10 s) + 2 % participation cap (A-062). v10 (A-054, user 2026-10-07 07:15: "start the sizing from 5,00,000 from today"): v9 with equity counted from 7 Oct (Rs 5L + live sessions from that date). v9 (A-047): capital = equity, budgets x equity/5L, daily loss 22 % of equity
     poll-interval-ms: 250
     replay-speed: 0                # --mode=replay only: market seconds per second (e.g. 60); 0 = as fast as possible
     replay-source: zt              # --mode=replay only: zt (zt-tiger-v2's capture), own (auto-trade's live capture, md.*; from 28 Sep 2026) or bars (Upstox one-minute bars in hist.candle; --mode=fetch-bars loads them)

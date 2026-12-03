@@ -1,0 +1,31 @@
+# swr-v12 (A-752): swr-v1 with one change: last new entry 15:00.
+# 1-hour sweep and reclaim (swr), v1 (user, 2 Dec 2026: "register '1-hour high/low sweep + reclaim' as a separate new
+# strategy and replay it on the 41 tick days"). The rule as taught in the YouTube video dFkB-__wEac ("Perfect Entry, Target
+# And Stoploss Masterclass"); registered in the ledger as A-751 before any code or replay. Every value is a round number
+# fixed at registration, not fitted. Prior fades (A-038, A-039, A-391, A-733) failed on our days.
+version: swr-v12
+strategy: sweep-reclaim
+status: UNCALIBRATED
+source: "A-752 registration (3 Dec 2026), rules fixed before the replay"
+
+scope:
+  entry_from: "10:20"                  # the first 1-hour candle completes at 10:15
+  last_new_entry: "15:00"
+  flat_by: "15:15"
+  time_stop_min: 0                     # the video sets none
+  skip_expiring_index: false           # the video excludes nothing
+
+setup:
+  cisd_within_bars: 6                  # 5-minute candles after the sweep for the CISD close (30 min)
+  retest_within_min: 30                # minutes after the CISD close for the retest entry
+  stop_buffer_atr: 0.25                # stop this far beyond the sweep's extreme ("a little margin")
+  target_buffer_atr: 0.25              # target this far short of the 1-hour candle's opposite level
+  min_reward_risk: 2.0                 # the video's minimum 1:2
+
+position:
+  premium_budget: 250000               # as mco / fbo: half of the Rs 5 L test equity
+  intended_lots: 1
+  strike_offset: 0                     # ATM
+
+exits:
+  premium_stop_pct: 25                 # emergency only; the index-level stop comes first

@@ -92,6 +92,14 @@ abstract class SetupStrategy implements Strategy {
     /** A-407: the structure stop's minimum distance from the entry spot in ATR3m (NaN = off) and its grace in minutes. */
     private final double stopMinAtr;
     private final int stopGraceMin;
+    /** A-755: after a minute close this many R in favour (R = entry spot to the entry's stop), the stop moves to the entry spot (NaN = off). */
+    private final double breakevenAfterR;
+    private double entrySpot = Double.NaN;
+    private boolean breakevenArmed;
+    /** A-756: after a minute close this many R in favour, exit on a close more than trailDistanceR R back from the best close (NaN = off). */
+    private final double trailAfterR;
+    private final double trailDistanceR;
+    private double bestFavR = Double.NaN;
 
     /** Minute closes, newest last (the snapshot spot each minute). */
     protected final ArrayDeque<Double> closes = new ArrayDeque<>();
@@ -122,6 +130,16 @@ abstract class SetupStrategy implements Strategy {
         // A-407: a structure stop at least stop_min_atr x ATR3m from the entry spot, and no STOP in the first stop_grace_min
         this.stopMinAtr = config.has("exits.stop_min_atr") ? config.getDouble("exits.stop_min_atr") : Double.NaN;
         this.stopGraceMin = config.has("exits.stop_grace_min") ? config.getInt("exits.stop_grace_min") : 0;
+        this.breakevenAfterR = config.has("exits.breakeven_after_r") ? config.getDouble("exits.breakeven_after_r") : Double.NaN;
+        if (!Double.isNaN(breakevenAfterR) && !(breakevenAfterR > 0)) {
+            throw new IllegalArgumentException("exits.breakeven_after_r must be > 0");
+        }
+        this.trailAfterR = config.has("exits.trail_after_r") ? config.getDouble("exits.trail_after_r") : Double.NaN;
+        this.trailDistanceR = config.has("exits.trail_distance_r") ? config.getDouble("exits.trail_distance_r") : Double.NaN;
+        if (Double.isNaN(trailAfterR) != Double.isNaN(trailDistanceR)
+                || !Double.isNaN(trailAfterR) && !(trailAfterR > 0 && trailDistanceR > 0)) {
+            throw new IllegalArgumentException("exits.trail_after_r and exits.trail_distance_r: both or neither, both > 0");
+        }
         this.premiumTargetPct = config.has("exits.premium_target_pct") ? config.getDouble("exits.premium_target_pct") : Double.NaN;
         this.strikeOffset = config.getInt("position.strike_offset");
         this.vwapTrail3m = config.has("exits.vwap_trail_3m") && config.getBoolean("exits.vwap_trail_3m");
@@ -256,6 +274,9 @@ abstract class SetupStrategy implements Strategy {
                         .withStopPoints(stopPoints(entry, spot)));
                 plan = widenStop(entry, spot, s.structure().atr3m());
                 enteredAt = now;
+                entrySpot = spot;                                    // A-755
+                breakevenArmed = false;
+                bestFavR = Double.NaN;                               // A-756
             }
         }
         lastConditions = Collections.unmodifiableMap(c);
@@ -342,6 +363,23 @@ abstract class SetupStrategy implements Strategy {
                 && Duration.between(enteredAt, now).toMinutes() <= stopGraceMin;          // A-407: closes t0+1 .. t0+grace
         if (!inGrace && Double.isFinite(plan.stop()) && sign * (spot - plan.stop()) < 0) {
             return "STOP";
+        }
+        if (!Double.isNaN(breakevenAfterR) && Double.isFinite(entrySpot) && Double.isFinite(plan.stop())) {   // A-755
+            double r = sign * (entrySpot - plan.stop());
+            if (breakevenArmed && sign * (spot - entrySpot) < 0) {
+                return "BREAKEVEN";
+            }
+            breakevenArmed |= r > 0 && sign * (spot - entrySpot) >= breakevenAfterR * r;
+        }
+        if (!Double.isNaN(trailAfterR) && Double.isFinite(entrySpot) && Double.isFinite(plan.stop())) {   // A-756
+            double r = sign * (entrySpot - plan.stop());
+            if (r > 0) {
+                double fav = sign * (spot - entrySpot) / r;
+                bestFavR = Double.isNaN(bestFavR) ? fav : Math.max(bestFavR, fav);
+                if (bestFavR >= trailAfterR && fav < bestFavR - trailDistanceR) {
+                    return "R_TRAIL";
+                }
+            }
         }
         if (vwapTrail3m && threeMinuteClose(time) && Double.isFinite(vwap) && sign * (spot - vwap) < 0) {
             return "VWAP_TRAIL";

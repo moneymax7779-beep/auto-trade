@@ -70,6 +70,23 @@ class EquitySizingTest {
         assertThat(v69.dailyLossLimit()).isEqualTo(v64.dailyLossLimit());
     }
 
+    /** paper-risk v74 (4 Dec 2026): v69 plus sweep-reclaim in priority.low; every limit and FE's own cap unchanged. */
+    @Test
+    void v74IsV69WithSweepReclaimLowPriority() {
+        RiskLimits v69 = limits("paper-risk.v69.yaml"), v74 = limits("paper-risk.v74.yaml");
+        assertThat(v74.strategyGroupLoss()).isEqualTo(v69.strategyGroupLoss());
+        assertThat(v74.withEquity(500_000).capital()).isEqualTo(v69.withEquity(500_000).capital());
+        assertThat(v74.withEquity(1_890_000).dailyLossLimit()).isEqualTo(v69.withEquity(1_890_000).dailyLossLimit());
+        assertThat(v74.dailyLossLimit()).isEqualTo(v69.dailyLossLimit());
+        assertThat(v74.maxOpenPositions()).isEqualTo(v69.maxOpenPositions());
+        ThresholdConfig c69 = ThresholdConfig.load(Path.of("..", "config", "risk", "paper-risk.v69.yaml"));
+        ThresholdConfig c74 = ThresholdConfig.load(Path.of("..", "config", "risk", "paper-risk.v74.yaml"));
+        assertThat(((java.util.List<?>) c74.get("priority.low")).stream().map(String::valueOf).toList()).containsExactly("session-break-retest",
+                "oi-burst-cross@obc-v31lvoirhe", "sweep-reclaim");
+        assertThat(c74.get("priority.low_keep_free_pct")).isEqualTo(c69.get("priority.low_keep_free_pct"));
+        assertThat(c74.get("priority.low_preempt")).isEqualTo(c69.get("priority.low_preempt"));
+    }
+
     /** Code review 24 Nov 2026: the live engine sizes from withEquity(), which must keep F1's own 5 % cap (risk v64). */
     @Test
     void v64KeepsTheStrategyGroupLossThroughTheEquity() {

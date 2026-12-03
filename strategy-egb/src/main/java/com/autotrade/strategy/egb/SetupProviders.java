@@ -164,4 +164,12 @@ public final class SetupProviders {
             return "session-break-retest";
         }
     }
+
+    /** A-751: the 1-hour sweep and reclaim (swr). */
+    public static final class SweepReclaimProvider extends Base {
+        @Override
+        public String strategyKey() {
+            return "sweep-reclaim";
+        }
+    }
 }
