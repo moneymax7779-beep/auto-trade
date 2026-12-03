@@ -32,7 +32,8 @@ public final class SetupFactory implements StrategyFactory {
             Map.entry("gap-fade", GapFade::new),   // A-270
             Map.entry("expiry-late-atm", ExpiryLateAtm::new),   // A-283
             Map.entry("expiry-level-straddle", ExpiryLevelStraddle::new),   // A-285
-            Map.entry("session-break-retest", SessionBreakRetest::new)); // A-428
+            Map.entry("session-break-retest", SessionBreakRetest::new),   // A-428
+            Map.entry("sweep-reclaim", SweepReclaim::new));   // A-751
 
     private final ThresholdConfig config;
     private final Function<ThresholdConfig, Strategy> family;

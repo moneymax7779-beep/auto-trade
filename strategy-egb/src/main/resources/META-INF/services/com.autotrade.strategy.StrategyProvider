@@ -28,3 +28,4 @@ com.autotrade.strategy.egb.SetupProviders$ExpiryLevelStraddleProvider
 com.autotrade.strategy.egb.ExpiryShortStraddleProvider
 com.autotrade.strategy.egb.SetupProviders$SessionBreakRetestProvider
 com.autotrade.strategy.egb.ChartLineProvider
+com.autotrade.strategy.egb.SetupProviders$SweepReclaimProvider
