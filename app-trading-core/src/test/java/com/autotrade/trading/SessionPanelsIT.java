@@ -136,4 +136,93 @@ class SessionPanelsIT {
         assertThat(jdbc.queryForObject("select count(*) from md.chart_day_cache where kind = 'day-context'", Integer.class))
                 .as("an incomplete day is computed again, not kept").isZero();
     }
+
+    private static void tick(JdbcTemplate jdbc, LocalDate expiry, double strike, String type, Timestamp at, double ltp) {
+        jdbc.update("insert into md.option_tick (manifest_id, session_date, underlying, recv_ts, src_seq, instrument_token, symbol, "
+                + "expiry, strike, option_type, ltp, bid_px, bid_qty, bid_orders, ask_px, ask_qty, ask_orders, analytics_complete, "
+                + "depth_complete) values (1, ?, 'NIFTY', ?, 1, 1, 'X', ?, ?, ?, ?, '{}', '{}', '{}', '{}', '{}', '{}', false, false)",
+                LIVE_DAY, at, expiry, strike, type, ltp);
+    }
+
+    private static final LocalDate LIVE_DAY = LocalDate.of(2026, 1, 5);
+
+    @Test
+    void todaysOptionClosesReadOnlyWhatIsNew() {
+        JdbcTemplate jdbc = new JdbcTemplate(dataSource);
+        LocalDate expiry = LIVE_DAY.plusDays(1);
+        tick(jdbc, expiry, 25000, "CE", at(LIVE_DAY, "09:15:10"), 100);
+        tick(jdbc, expiry, 25000, "PE", at(LIVE_DAY, "09:15:20"), 90);
+        tick(jdbc, expiry, 25000, "CE", at(LIVE_DAY, "09:16:20"), 101);
+        tick(jdbc, expiry, 25100, "CE", at(LIVE_DAY, "09:15:30"), 60);    // outside the first range
+        SessionPanelsController panels = new SessionPanelsController(new ChartDb(dataSource));
+
+        Map<String, Map<String, Double>> first = panels.liveCloses(LIVE_DAY, "NIFTY", expiry, 24950, 25050,
+                at(LIVE_DAY, "09:17:00").toInstant());
+        assertThat(first).containsOnlyKeys("25000.0|CE", "25000.0|PE");
+        assertThat(first.get("25000.0|CE")).isEqualTo(Map.of("09:15", 100.0, "09:16", 101.0));
+
+        // a tick written late into the minute still re-read, a new minute, and the day's range reaching 25,100;
+        // a changed 09:15 price proves the day so far is not read again for the strikes already read
+        jdbc.update("update md.option_tick set ltp = 1 where strike = 25000 and option_type = 'CE' and recv_ts = ?",
+                at(LIVE_DAY, "09:15:10"));
+        tick(jdbc, expiry, 25000, "CE", at(LIVE_DAY, "09:16:50"), 102);
+        tick(jdbc, expiry, 25000, "CE", at(LIVE_DAY, "09:17:30"), 103);
+        Map<String, Map<String, Double>> second = panels.liveCloses(LIVE_DAY, "NIFTY", expiry, 24950, 25150,
+                at(LIVE_DAY, "09:18:00").toInstant());
+        assertThat(second.get("25000.0|CE")).isEqualTo(Map.of("09:15", 100.0, "09:16", 102.0, "09:17", 103.0));
+        assertThat(second.get("25100.0|CE")).isEqualTo(Map.of("09:15", 60.0));
+        assertThat(second.get("25000.0|PE")).isEqualTo(Map.of("09:15", 90.0));
+        assertThat(first.get("25000.0|CE")).as("an answer given out is not changed later").hasSize(2);
+    }
+
+    @Test
+    void oneComputationPerKeyAtATime() throws Exception {
+        SessionPanelsController panels = new SessionPanelsController(new ChartDb(dataSource));
+        java.util.concurrent.atomic.AtomicInteger runs = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.CountDownLatch started = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+        java.util.function.Supplier<Map<String, Object>> slow = () -> {
+            int n = runs.incrementAndGet();
+            started.countDown();
+            try {
+                release.await();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            return Map.of("run", n);
+        };
+        var pool = java.util.concurrent.Executors.newFixedThreadPool(4);
+        try {
+            var a = pool.submit(() -> panels.cached("k", false, 0, slow));
+            started.await();
+            var b = pool.submit(() -> panels.cached("k", false, 0, slow));
+            var c = pool.submit(() -> panels.cached("k", false, 0, slow));
+            Thread.sleep(200);
+            release.countDown();
+            assertThat(a.get()).isEqualTo(Map.of("run", 1));
+            assertThat(b.get()).as("waits for the running one, no answer yet").isEqualTo(Map.of("run", 1));
+            assertThat(c.get()).isEqualTo(Map.of("run", 1));
+            assertThat(runs).hasValue(1);
+
+            // with an older answer, an asker during a recompute gets the older one at once
+            java.util.concurrent.CountDownLatch started2 = new java.util.concurrent.CountDownLatch(1);
+            java.util.concurrent.CountDownLatch release2 = new java.util.concurrent.CountDownLatch(1);
+            var d = pool.submit(() -> panels.cached("k", false, 0, () -> {
+                started2.countDown();
+                try {
+                    release2.await();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                return Map.<String, Object>of("run", 2);
+            }));
+            started2.await();
+            assertThat(panels.cached("k", false, 0, slow)).isEqualTo(Map.of("run", 1));
+            release2.countDown();
+            assertThat(d.get()).isEqualTo(Map.of("run", 2));
+            assertThat(runs).hasValue(1);
+        } finally {
+            pool.shutdownNow();
+        }
+    }
 }
