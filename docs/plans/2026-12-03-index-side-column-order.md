@@ -22,3 +22,31 @@ day-context tiles (Expiry, Gap, VIX, Expected move…); green = "How each strate
 tsc clean; e2e `cockpit` (two new tests: column order on a live and an earlier day, chart-line listed first, the
 read from ma-cross, tile pairs level), `floatingOi`, `mobile`, `phase3`, `overview`: 84 passed. Not checked against
 real GCP data (the local 8095 has no December live session, and it was busy with another session's replays).
+
+## Round 2: no side column (3 Dec, ~23:10 IST)
+
+User (local 8095 screenshot): "I don't want right panel, adjust it and make it full size on the screen". The chart
+now spans the page (1372 of 1440 px). The cards that were the side column follow it, same order, in a grid
+(two across from `lg`, three from `2xl`): the market read card across the page (gauges in one row, the seven
+day-context tiles in one row), then position, manual buy, closing auction, details, strategies (live) or session,
+PCR, how each strategy ended (earlier day). Then the OI tape with the strike ladder, then (earlier day) the trades.
+Nothing was removed. Phone: the same single column as before.
+
+Verified: e2e cockpit (layout assertions updated: chart ≥ 85 % of the width, cards below it, gauges and tiles each in
+one row), floatingOi, mobile, phase3, overview, proChart: 97 passed. Mac 8095 = `348e6f5b-fullwidth-local` (this UI
+layered on the main 348e6f5b image); not committed.
+
+## Round 3: day context on top, market read and PCR at the bottom (3 Dec, ~23:40 IST)
+
+User (screenshots marked): "keep the day context at the top and 2 others marked in red to the bottom", then "even
+session and How each strategy also should come later after OI tape and OI ladder". Page order now:
+
+- Live day: tape · Day context · chart · Position, manual buy, closing auction (grid) · OI tape and ladder ·
+  Strategies · Market read | details (volatility regime, auction, PCR).
+- Earlier day: tape · Day context · chart · OI tape and ladder · Session | How each strategy ended · Trades ·
+  Market read | PCR through the day.
+- Day context is its own card (seven tiles in one row); the market read card has only the gauges. On a phone the
+  day context is a "Day context" button until tapped, so the chart stays first (mobile phase 3 rule).
+
+Verified: cockpit (order asserted on both days), phase3, mobile, floatingOi, overview, proChart: 97 passed. Mac 8095
+= `348e6f5b-fullwidth-local` (checked: Day context, chart, OI tape, Trades, Market read, PCR); not committed.

@@ -171,30 +171,25 @@ function LiveDay({ underlying, s, nav, inspect, read, member }: { underlying: st
   const auctionNow = !!market?.cas && (market.cas.indicative !== undefined || market.cas.iepPressurePct !== undefined)
     && market.time.slice(0, 5) >= "15:00" && market.time.slice(0, 5) <= "15:31";
   /*
-   * The index cockpit (user 2 Dec 2026: "Give me the best UI for this page"): the tape on top; the chart and the OI tape
-   * (with the strike ladder) on the left; on the right, top to bottom (user 3 Dec 2026: the market read and day context
-   * "to the top", the strategies "to the bottom"): the market read with the day's context in one card, what to act on
-   * (position, manual buy, the closing auction while it runs), the details, then what each strategy is doing. On a
-   * phone the right column follows the chart.
+   * The index cockpit (user 2 Dec 2026: "Give me the best UI for this page"), no side column (user 3 Dec 2026: "I don't
+   * want right panel ... make it full size on the screen"): the tape; the day's context ("keep the day context at the
+   * top"; on a phone folded, the chart first); the chart across the whole width; what to act on (position, manual buy,
+   * the closing auction while it runs); the OI tape with the strike ladder; what each strategy is doing ("session and
+   * How each strategy also should come later after OI tape and OI ladder"); at the bottom the market read and the
+   * details (volatility regime, auction, PCR) ("2 others marked in red to the bottom").
    */
   return (
     <>
       {s.date && <IndexTape underlying={underlying} date={s.date} live until={until} spot={market?.spot} time={market?.time}
         volatility={market?.volatility} status={s.status} pnl={member ? undefined : { net: Math.round(pnl), open: tradeGroups(open).length, closed: tradeGroups(closed.filter(filled)).length }} />}
-      <div className="flex flex-wrap items-start gap-4">
-        <div className="min-w-0 flex-[999_1_40rem] space-y-4">
-          <SurgePanel live date={s.date} underlying={underlying} nav={nav} until={until} sessionId={read ? s.session : undefined} percent={member} waiting={waiting}
-            drawing={tradable ? desk.drawing : undefined} desk={deskNode ?? undefined}
-            floating={windows.length ? { tools: <FloatingTools windows={windows} unavailable={unavailable} />, panels: <FloatingWindows windows={windows} /> } : undefined}
-            trades={chartTrades([...open, ...closed].filter((p) => p.opened).map((p) => liveAsStored(p, s.date!)), underlying, null, strategyShort, noSpot)} />
-          <PhoneFold label="OI tape and strikes">
-            {s.date && <OiTapePanel underlying={underlying} date={s.date} live until={until} trades={tapeTrades} />}
-          </PhoneFold>
-        </div>
-        <aside aria-label={`${underlying}: position, trade and context`} className="flex min-w-0 flex-[1_1_24rem] flex-col gap-4 lg:max-w-[27rem]">
-          <MarketRead state={reader?.state} time={reader?.time ?? market?.time}>
-            {s.date && <DayContextCard date={s.date} underlying={underlying} live until={until} rail />}
-          </MarketRead>
+      <div className="space-y-4">
+        {/* the day's context on top, the market read and PCR at the bottom (user 3 Dec 2026, marked on a screenshot) */}
+        {s.date && <DayContextPanel date={s.date} underlying={underlying} live until={until} />}
+        <SurgePanel live date={s.date} underlying={underlying} nav={nav} until={until} sessionId={read ? s.session : undefined} percent={member} waiting={waiting}
+          drawing={tradable ? desk.drawing : undefined} desk={deskNode ?? undefined}
+          floating={windows.length ? { tools: <FloatingTools windows={windows} unavailable={unavailable} />, panels: <FloatingWindows windows={windows} /> } : undefined}
+          trades={chartTrades([...open, ...closed].filter((p) => p.opened).map((p) => liveAsStored(p, s.date!)), underlying, null, strategyShort, noSpot)} />
+        <aside aria-label={`${underlying}: position and trade`} className="grid items-start gap-4 lg:grid-cols-2 2xl:grid-cols-3">
           {/* the model account's rupees are the owner's; every trade reads as % of premium here (23 Nov 2026) */}
           <Panel title="Position" right={<span className="text-xs text-muted">session {s.session}</span>}>
             <LiveTradeList rows={open} closed={false} empty="Flat." percentOnly />
@@ -209,6 +204,14 @@ function LiveDay({ underlying, s, nav, inspect, read, member }: { underlying: st
           {/* one-click manual buy on this index (user 1 Dec 2026); renders nothing for someone who may not act on an account */}
           {manualOn && <ManualTradePanel index={underlying} />}
           {auctionNow && <div className="[&>div]:mt-0 [&>div]:rounded-lg [&>div]:bg-panel"><FactPanel title="Closing auction · now" facts={market!.cas} /></div>}
+        </aside>
+        <PhoneFold label="OI tape and strikes">
+          {s.date && <OiTapePanel underlying={underlying} date={s.date} live until={until} trades={tapeTrades} />}
+        </PhoneFold>
+        {/* after the OI tape and ladder (user 3 Dec 2026: "session and How each strategy also should come later") */}
+        {cells.length > 0 && <Panel title={`Strategies on ${underlying}`}><StrategyList cells={cells} positions={open} underlying={underlying} percentOnly={member} /></Panel>}
+        <section aria-label={`${underlying}: market read and PCR`} className="grid items-start gap-4 lg:grid-cols-2">
+          <MarketRead wide state={reader?.state} time={reader?.time ?? market?.time} />
           <Details>
             <FactPanel title="Volatility regime" facts={market?.volatility} />
             {!auctionNow && market?.cas && (market.cas.indicative !== undefined || market.cas.iepPressurePct !== undefined)
@@ -216,8 +219,7 @@ function LiveDay({ underlying, s, nav, inspect, read, member }: { underlying: st
             {/* a replay's own day (review 2 Dec 2026: the panel showed today's PCR beside the replay) */}
             <div className="mt-4"><PcrPanel underlying={underlying} date={until ? s.date : undefined} until={until} live /></div>
           </Details>
-          {cells.length > 0 && <Panel title={`Strategies on ${underlying}`}><StrategyList cells={cells} positions={open} underlying={underlying} percentOnly={member} /></Panel>}
-        </aside>
+        </section>
       </div>
     </>
   );
@@ -226,7 +228,21 @@ function LiveDay({ underlying, s, nav, inspect, read, member }: { underlying: st
 const istToday = () => new Date(Date.now() + 330 * 60_000).toISOString().slice(0, 10);
 const istClock = () => new Date(Date.now() + 330 * 60_000).toISOString().slice(11, 16);
 
-/** The side column's last panel: the volatility regime, the closing auction and the PCR, folded until asked for. */
+/** The day's context (expiry, gap, VIX, expected move, straddle, FII, shape) as one row of tiles, at the top of the page. */
+function DayContextPanel({ date, underlying, live, until }: { date: string; underlying: string; live?: boolean; until?: string }) {
+  return (
+    // a phone keeps the chart first (mobile phase 3): there the context is a one-line button until tapped
+    <PhoneFold label="Day context">
+      <div role="region" aria-label={`Day context · ${underlying}`}>
+        <Panel title={`Day context · ${underlying}`}>
+          <div className="[&>[data-day-context]]:mb-0"><DayContextCard date={date} underlying={underlying} live={live} until={until} /></div>
+        </Panel>
+      </div>
+    </PhoneFold>
+  );
+}
+
+/** A folded panel (the volatility regime, the closing auction and the PCR), shut until asked for. */
 function Details({ children, title = "Volatility regime · closing auction · PCR" }: { children: ReactNode; title?: string }) {
   const [open, setOpen] = useState(false);
   return (
@@ -272,35 +288,37 @@ function PastDay({ underlying, day, sessionId, nav, read, inspect, member }: { u
     <>
       {/* today with no session: live (refreshing) only while the market is open; after it the tape reads "at the close" */}
       <IndexTape underlying={underlying} date={day} live={day === istToday() && istClock() < "15:31"} />
-      <div className="flex flex-wrap items-start gap-4">
-        <div className="min-w-0 flex-[999_1_40rem] space-y-4">
-          <SurgePanel date={day} underlying={underlying} nav={nav} sessionId={read ? sessionId : undefined} percent={member} trades={chartTrades(trades, underlying, null, strategyShort, noSpot)}
-            floating={{ tools: <FloatingTools windows={windows} unavailable={unavailable} />, panels: <FloatingWindows windows={windows} /> }} />
-          <PhoneFold label="OI tape and strikes"><OiTapePanel underlying={underlying} date={day} trades={tapeTrades} /></PhoneFold>
-          <Panel title={`Trades on ${underlying} · ${day}`}>
-            {member && <p className="mb-2 text-xs text-muted">{SIGNAL_NOTE}</p>}
-            <TradesTable rows={trades} showStrategy percentOnly={member} empty={sessionId == null ? "No live session of this day is recorded on this server (its market data is)."
-              : positions.isLoading ? "Loading…" : "No trades on this index that day."} />
-          </Panel>
-        </div>
-        <aside aria-label={`${underlying}: how the day ended and its context`} className="flex min-w-0 flex-[1_1_24rem] flex-col gap-4 lg:max-w-[27rem]">
-          <MarketRead state={reader?.state} time={reader?.t}>
-            <DayContextCard date={day} underlying={underlying} rail />
-          </MarketRead>
-          {r && (
-            <Panel title="Session" right={<span className="text-xs text-muted">{day} at close</span>}>
-              <p className="text-sm">{inspect ? <Link to={`/sessions/${sessionId}`} className="text-accent hover:underline">session #{sessionId}</Link>
-                : <>session #{sessionId}</>} · {trades.length} trade{trades.length === 1 ? "" : "s"} on {underlying}</p>
-            </Panel>
-          )}
+      <div className="space-y-4">
+        <DayContextPanel date={day} underlying={underlying} />
+        <SurgePanel date={day} underlying={underlying} nav={nav} sessionId={read ? sessionId : undefined} percent={member} trades={chartTrades(trades, underlying, null, strategyShort, noSpot)}
+          floating={{ tools: <FloatingTools windows={windows} unavailable={unavailable} />, panels: <FloatingWindows windows={windows} /> }} />
+        <PhoneFold label="OI tape and strikes"><OiTapePanel underlying={underlying} date={day} trades={tapeTrades} /></PhoneFold>
+        {/* after the OI tape and ladder (user 3 Dec 2026: "session and How each strategy also should come later") */}
+        {(r || rows.length > 0) && (
+          <aside aria-label={`${underlying}: how the day ended`} className="grid items-start gap-4 lg:grid-cols-2 2xl:grid-cols-3">
+            {r && (
+              <Panel title="Session" right={<span className="text-xs text-muted">{day} at close</span>}>
+                <p className="text-sm">{inspect ? <Link to={`/sessions/${sessionId}`} className="text-accent hover:underline">session #{sessionId}</Link>
+                  : <>session #{sessionId}</>} · {trades.length} trade{trades.length === 1 ? "" : "s"} on {underlying}</p>
+              </Panel>
+            )}
+            {rows.length > 0 && (
+              <Panel title={`How each strategy ended on ${underlying}`}>
+                <StrategyList underlying={underlying} cells={rows.map((x) => ({ strategy: x.strategy_id, underlying, time: x.t,
+                  ce: storedScores(x.ce_scores, x.ce_stage), pe: storedScores(x.pe_scores, x.pe_stage) }))} />
+              </Panel>
+            )}
+          </aside>
+        )}
+        <Panel title={`Trades on ${underlying} · ${day}`}>
+          {member && <p className="mb-2 text-xs text-muted">{SIGNAL_NOTE}</p>}
+          <TradesTable rows={trades} showStrategy percentOnly={member} empty={sessionId == null ? "No live session of this day is recorded on this server (its market data is)."
+            : positions.isLoading ? "Loading…" : "No trades on this index that day."} />
+        </Panel>
+        <section aria-label={`${underlying}: market read and PCR`} className="grid items-start gap-4 lg:grid-cols-2">
+          <MarketRead wide state={reader?.state} time={reader?.t} />
           <Details title="PCR through the day"><PcrPanel underlying={underlying} date={day} /></Details>
-          {rows.length > 0 && (
-            <Panel title={`How each strategy ended on ${underlying}`}>
-              <StrategyList underlying={underlying} cells={rows.map((x) => ({ strategy: x.strategy_id, underlying, time: x.t,
-                ce: storedScores(x.ce_scores, x.ce_stage), pe: storedScores(x.pe_scores, x.pe_stage) }))} />
-            </Panel>
-          )}
-        </aside>
+        </section>
       </div>
     </>
   );

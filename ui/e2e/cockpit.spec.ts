@@ -87,7 +87,7 @@ test.describe("desktop", () => {
   test.use({ viewport: { width: 1536, height: 960 }, isMobile: false, hasTouch: false });
   test.beforeEach(({}, info) => { test.skip(info.project.name !== "small-375", "desktop checks run once"); });
 
-  test("the tape, the chart on the left and the side column on the right", async ({ page }) => {
+  test("the tape, the day context, the chart across the page and the cards under it", async ({ page }) => {
     const errors = await mock(page);
     await page.goto("/index/NIFTY");
     const tape = page.getByRole("region", { name: "NIFTY now" });
@@ -104,24 +104,27 @@ test.describe("desktop", () => {
     await tape.screenshot({ path: "e2e-out/cockpit_tape.png" });
     expect((await tape.boundingBox())!.height).toBeLessThan(110);   // one row at 1536 px: it follows the page
 
-    const side = page.getByRole("complementary", { name: /NIFTY: position, trade and context/ });
+    const side = page.getByRole("complementary", { name: /NIFTY: position and trade/ });
+    const bottom = page.getByRole("region", { name: "NIFTY: market read and PCR" });
     await expect(side).toBeVisible();
     await expect(side).toContainText("NIFTY 25600 PE");                // the open one
     await expect(side).toContainText("Closed today");
     await expect(side).toContainText("+12.7%");                        // 207.73 → 234.15
     await expect(side).toContainText("+5.6%");
-    await expect(side).toContainText("Strategies on NIFTY");
-    await expect(side).toContainText("Idle on both sides: ETR, CHT");
-    await expect(side).toContainText("Market read");
-    await expect(side).toContainText("Gap at the open");
-    await expect(side.getByText("Volatility regime · closing auction · PCR")).toBeVisible();
+    await expect(page.getByRole("main")).toContainText("Strategies on NIFTY");
+    await expect(page.getByRole("main")).toContainText("Idle on both sides: ETR, CHT");
+    await expect(bottom).toContainText("Market read");
+    await expect(page.getByRole("region", { name: "Day context · NIFTY" })).toContainText("Gap at the open");
+    await expect(bottom.getByText("Volatility regime · closing auction · PCR")).toBeVisible();
 
-    // the chart is left of the side column, side by side
+    // no side column (user 3 Dec 2026: "I don't want right panel ... make it full size"): the chart spans the page and
+    // the cards follow it
     const chart = page.locator('svg[aria-roledescription="chart"]');
     await expect(chart).toBeVisible();
     const c = (await chart.boundingBox())!, s = (await side.boundingBox())!;
-    expect(c.x + c.width).toBeLessThanOrEqual(s.x);
-    expect(s.width).toBeGreaterThan(350);
+    expect(c.width).toBeGreaterThan(page.viewportSize()!.width * 0.85);
+    expect(s.y).toBeGreaterThan(c.y + c.height);
+    expect(s.width).toBeGreaterThan(page.viewportSize()!.width * 0.9);
 
     // the tape stays under the header while the page scrolls
     await page.mouse.wheel(0, 0);
@@ -172,41 +175,58 @@ test.describe("desktop", () => {
     expect(errors).toEqual([]);
   });
 
-  // user 3 Dec 2026: the market read and day context at the top of the side column, the strategies at the bottom
-  const order = (side: ReturnType<Page["getByRole"]>) => side.locator(":scope > section > header, :scope > details > summary").allInnerTexts();
-  test("side column: market read with the day context on top, strategies at the bottom; never chart-line's empty read", async ({ page }) => {
+  // user 3 Dec 2026, marked on screenshots: no side column; the day context at the top, the chart, the position, the
+  // OI tape and ladder, then the session and the strategies, and the market read and PCR at the bottom
+  const heads = async (page: Page) => (await page.locator("main section > header h2, main details > summary > span:first-child").allInnerTexts())
+    .map((h) => h.split("\n")[0]);
+  const top = async (page: Page, name: string | RegExp) => (await page.getByRole("heading", { name }).first().boundingBox())!.y;
+  test("page order: day context on top, market read and PCR at the bottom; never chart-line's empty read", async ({ page }) => {
     const errors = await mock(page);
     await page.goto("/index/NIFTY");
-    const side = page.getByRole("complementary", { name: /NIFTY: position, trade and context/ });
-    await expect(side).toContainText("Gap at the open");
-    const heads = (await order(side)).map((h) => h.split("\n")[0]);
-    expect(heads[0]).toBe("Market read");
-    expect(heads[1]).toBe("Position");
-    expect(heads.at(-1)).toBe("Strategies on NIFTY");
-    const market = side.locator(":scope > section").first();
-    await expect(market).toContainText("Day context");
+    const context = page.getByRole("region", { name: "Day context · NIFTY" });
+    await expect(context).toContainText("Gap at the open");
+    await expect(page.getByRole("complementary", { name: /NIFTY: position and trade/ })).toContainText("Position");
+    await expect(page.getByRole("main")).toContainText("Strategies on NIFTY");
+    const h = await heads(page);
+    const at = (t: string) => h.findIndex((x) => x.startsWith(t));
+    expect(at("Day context")).toBe(0);
+    expect(at("Day context")).toBeLessThan(at("NIFTY · futures surges"));
+    expect(at("Position")).toBeGreaterThan(at("NIFTY · futures surges"));
+    // the strategies after the OI tape and ladder (user 3 Dec 2026)
+    expect(at("Strategies on NIFTY")).toBeGreaterThan(at("NIFTY · OI tape"));
+    expect(at("Market read")).toBe(h.length - 2);
+    expect(at("Volatility regime · closing auction · PCR")).toBe(h.length - 1);
+    expect(await top(page, "Day context · NIFTY")).toBeLessThan(await top(page, /futures surges and OI flow/));
+    expect(await top(page, "Market read")).toBeGreaterThan(await top(page, /OI tape/));
+    const market = page.getByRole("region", { name: "NIFTY: market read and PCR" }).locator("section").first();
     await expect(market).toContainText("14:13 IST · down · TREND_DOWN");
     await expect(market).not.toContainText("CHART_LINE");
-    // the context tiles: two a row, each pair level and the same height, inside the market card; the last spans the row
-    const tiles = market.locator("[data-day-context] > div");
+    await expect(market).not.toContainText("Day context");
+    // the seven context tiles in one row of equal height; the four gauges in one row
+    const tiles = context.locator("[data-day-context] > div");
     await expect(tiles).toHaveCount(7);
-    const r = await tiles.evaluateAll((els) => els.map((e) => { const b = e.getBoundingClientRect(); return [Math.round(b.top), Math.round(b.height), Math.round(b.width)]; }));
-    for (const i of [0, 2, 4]) expect([r[i + 1][0], r[i + 1][1]]).toEqual([r[i][0], r[i][1]]);
-    expect(r[6][2]).toBeGreaterThan(r[0][2] * 1.8);
+    const r = await tiles.evaluateAll((els) => els.map((e) => { const b = e.getBoundingClientRect(); return [Math.round(b.top), Math.round(b.height)]; }));
+    expect(new Set(r.map((x) => x.join())).size).toBe(1);
+    const gauges = await market.getByText(/^(Direction|Structure|Participation|Continuation)$/).evaluateAll((els) => els.map((e) => Math.round(e.getBoundingClientRect().top)));
+    expect(new Set(gauges).size).toBe(1);
     await page.evaluate(() => window.scrollTo(0, 0));
     await page.screenshot({ path: "e2e-out/cockpit_side_live.png", fullPage: true });
     expect(errors).toEqual([]);
   });
 
-  test("an earlier day's side column: the same order, the read from a strategy that read the market", async ({ page }) => {
+  test("an earlier day: the same order, the read from a strategy that read the market", async ({ page }) => {
     const errors = await mock(page, { past: true });
     await page.goto(`/index/NIFTY?date=${DAY}`);
-    const side = page.getByRole("complementary", { name: /NIFTY: how the day ended/ });
-    await expect(side).toContainText("How each strategy ended on NIFTY");
-    await expect(side).toContainText("Gap at the open");
-    const heads = (await order(side)).map((h) => h.split("\n")[0]);
-    expect(heads).toEqual(["Market read", "Session", "PCR through the day", "How each strategy ended on NIFTY"]);
-    const market = side.locator(":scope > section").first();
+    await expect(page.getByRole("complementary", { name: /NIFTY: how the day ended/ })).toContainText("How each strategy ended on NIFTY");
+    await expect(page.getByRole("region", { name: "Day context · NIFTY" })).toContainText("Gap at the open");
+    const h = await heads(page);
+    expect(h[0]).toBe("Day context · NIFTY");
+    expect(h.slice(-2)).toEqual(["Market read", "PCR through the day"]);
+    expect(h.indexOf("Session")).toBeLessThan(h.indexOf("How each strategy ended on NIFTY"));
+    const tapeAt = h.findIndex((x) => x.startsWith("NIFTY · OI tape"));
+    expect(h.indexOf("Session")).toBeGreaterThan(tapeAt);
+    expect(h.indexOf("How each strategy ended on NIFTY")).toBeGreaterThan(tapeAt);
+    const market = page.getByRole("region", { name: "NIFTY: market read and PCR" }).locator("section").first();
     await expect(market).toContainText("15:40 IST · up · TREND_UP");
     await expect(market).toContainText("+35");
     await expect(market).not.toContainText("CHART_LINE");
@@ -225,19 +245,19 @@ test.describe("desktop", () => {
   });
 });
 
-test("phone: the side column follows the chart and nothing is wider than the phone", async ({ page }, info) => {
+test("phone: the cards follow the chart and nothing is wider than the phone", async ({ page }, info) => {
   test.skip(info.project.name !== "small-375", "one phone is enough");
   const errors = await mock(page);
   await page.goto("/index/NIFTY");
   await expect(page.getByRole("region", { name: "NIFTY now" })).toContainText("25,599.25");
   const chart = page.locator('svg[aria-roledescription="chart"]');
-  const side = page.getByRole("complementary", { name: /NIFTY: position, trade and context/ });
+  const side = page.getByRole("complementary", { name: /NIFTY: position and trade/ });
   await expect(side).toBeVisible();
   expect((await side.boundingBox())!.y).toBeGreaterThan((await chart.boundingBox())!.y);
   const width = page.viewportSize()!.width;
   // the cockpit's own parts (the chart-order desk's Account select is known to be wider: not part of this change)
   // every element of the tape and the side column inside the phone's width (not only their outer boxes)
-  const outside = await page.evaluate((w) => [...document.querySelectorAll<HTMLElement>('section[aria-label="NIFTY now"] *, aside *')]
+  const outside = await page.evaluate((w) => [...document.querySelectorAll<HTMLElement>('section[aria-label="NIFTY now"] *, aside *, [aria-label="Day context · NIFTY"] *, section[aria-label="NIFTY: market read and PCR"] *')]
     .filter((e) => e.getBoundingClientRect().width > 0 && e.getBoundingClientRect().right > w + 1)
     .filter((e) => ![...document.querySelectorAll<HTMLElement>("*")].some((p) => p !== e && p.contains(e)
       && getComputedStyle(p).overflowX !== "visible" && p.getBoundingClientRect().right <= w + 1))
