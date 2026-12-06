@@ -41,6 +41,8 @@ import com.autotrade.execution.KillSwitches;
 @RestController
 class AccountsController {
 
+    private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(AccountsController.class);
+
     private static final ZoneId IST = ZoneId.of("Asia/Kolkata");
 
     private final Access access;
@@ -319,20 +321,48 @@ class AccountsController {
                          Map<String, Object> audit) throws Exception;
     }
 
-    private AuditedExitRunner exitRunner;
+    /**
+     * As {@link AuditedExitRunner}, with {@code onSent} told the moment the broker accepted the sell order (user 6 Dec 2026:
+     * "the exit button should immediately trigger the broker exit"); a simulated exit never calls it.
+     */
+    interface AckedExitRunner {
+        List<String> run(long accountId, long positionId, String actor, LocalDate day, Long quantity, boolean byAdmin,
+                         Map<String, Object> audit, java.util.function.Consumer<String> onSent) throws Exception;
+    }
+
+    private AckedExitRunner exitRunner;
 
     /** Tests: the exit is run by {@code runner} instead of the worker. */
     AccountsController withExitRunner(ExitRunner runner) {
-        this.exitRunner = (account, position, actor, day, quantity, byAdmin, audit) -> runner.run(account, position, actor,
-                day, quantity);
+        this.exitRunner = (account, position, actor, day, quantity, byAdmin, audit, sent) -> runner.run(account, position,
+                actor, day, quantity);
         return this;
     }
 
     /** Tests: as above, seeing who asked and the audit detail. */
     AccountsController withExitRunner(AuditedExitRunner runner) {
+        this.exitRunner = (account, position, actor, day, quantity, byAdmin, audit, sent) -> runner.run(account, position,
+                actor, day, quantity, byAdmin, audit);
+        return this;
+    }
+
+    /** Tests: as above, telling the broker's acceptance of the sell. */
+    AccountsController withExitRunner(AckedExitRunner runner) {
         this.exitRunner = runner;
         return this;
     }
+
+    /**
+     * How long an Exit click waits for the broker's acceptance of its sell (or the exit's end, whichever is first) before
+     * it answers QUEUED: the exit then still runs and its result is read from {@link #exitStatus}.
+     */
+    static final java.time.Duration EXIT_ACK_WAIT = java.time.Duration.ofSeconds(30);
+
+    /** An exit answered before its end (SENT or QUEUED): its state as it goes on (DONE, FAILED). */
+    record ExitState(java.time.Instant at, long tenantId, String account, String state, List<String> result) {
+    }
+
+    private final Map<String, ExitState> exits = new java.util.concurrent.ConcurrentHashMap<>();
 
     /** The admin exits' reason, audit detail and member notices (null in tests that never exit as the admin). */
     private AdminExits adminExits;
@@ -417,25 +447,120 @@ class AccountsController {
         }
     }
 
+    /**
+     * Runs one exit and answers at the first of (user 6 Dec 2026: "the exit button should immediately trigger the broker
+     * exit ... still very slow on the exit"): the exit's end (a paper fill, a refusal, nothing to sell: answered as before,
+     * state DONE); the broker's acceptance of the sell order (state SENT: the button shows it at once, the fill follows in
+     * {@code GET /api/execution/exits/{exitId}} and the positions); {@link #EXIT_ACK_WAIT} (state QUEUED: still waiting
+     * for the account's lane; it sells when it gets it, never sent twice). The exit itself runs to its end either way.
+     */
     private Map<String, Object> exitNow(BrokerAccount a, long positionId, Access.User user, Long quantity, String reason)
             throws Exception {
         boolean byAdmin = user.byAdmin(a.tenantId());
         Map<String, Object> audit = byAdmin && adminExits != null ? adminExits.audit(user, a, reason)
                 : new LinkedHashMap<>(Map.of("by_admin", byAdmin));
-        List<String> result;
+        AckedExitRunner runner = exitRunner != null ? exitRunner : service::exitPosition;
+        long asked = System.nanoTime();
+        java.util.concurrent.CompletableFuture<String> sent = new java.util.concurrent.CompletableFuture<>();
+        java.util.concurrent.CompletableFuture<List<String>> done = new java.util.concurrent.CompletableFuture<>();
+        String subject = user.subject();
+        LocalDate day = LocalDate.now(IST);
+        Thread.ofVirtual().name("exit-" + a.id() + "-" + positionId).start(() -> {
+            try {
+                done.complete(runner.run(a.id(), positionId, subject, day, quantity, byAdmin, audit, sent::complete));
+            } catch (Throwable t) {
+                done.completeExceptionally(t);
+            }
+        });
         try {
-            AuditedExitRunner runner = exitRunner != null ? exitRunner : service::exitPosition;
-            result = runner.run(a.id(), positionId, user.subject(), LocalDate.now(IST), quantity, byAdmin, audit);
-        } catch (IllegalArgumentException ex) {
-            throw new ResponseStatusException(HttpStatus.CONFLICT, ex.getMessage());
+            java.util.concurrent.CompletableFuture.anyOf(sent, done).get(EXIT_ACK_WAIT.toMillis(),
+                    java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (java.util.concurrent.TimeoutException | java.util.concurrent.ExecutionException ex) {
+            // a timeout is answered QUEUED below; a failure is read from done
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
         }
-        // Telegram + push to the members (decision 3), only of what it sold or may have (second review 20 Nov 2026: a
-        // position closed by its strategy first, "position 7 is not open", is not an exit by the admin)
+        if (done.isDone()) {
+            List<String> result;
+            try {
+                result = done.join();
+            } catch (java.util.concurrent.CompletionException ex) {
+                Throwable cause = ex.getCause();
+                if (cause instanceof IllegalArgumentException iae) {
+                    throw new ResponseStatusException(HttpStatus.CONFLICT, iae.getMessage());
+                }
+                throw cause instanceof Exception e ? e : ex;
+            }
+            notifyMembers(a, subject, reason, byAdmin, result);
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("account", a.displayName());
+            out.put("result", result);
+            out.put("state", "DONE");
+            out.put("tookMs", (System.nanoTime() - asked) / 1_000_000);
+            return out;
+        }
+        String exitId = java.util.UUID.randomUUID().toString();
+        boolean acked = sent.isDone();
+        List<String> first = acked ? List.of(sent.join()) : List.of("queued: waiting for " + a.displayName() + "'s lane; "
+                + "it sells when it gets it (nothing is sent twice): check the position before doing anything else");
+        java.time.Instant now = java.time.Instant.now();
+        exits.values().removeIf(x -> x.at().isBefore(now.minus(EXIT_KEY_TTL)));
+        exits.put(exitId, new ExitState(now, a.tenantId(), a.displayName(), acked ? "SENT" : "QUEUED", first));
+        if (!acked) {
+            sent.thenAccept(line -> exits.computeIfPresent(exitId, (k, x) -> "QUEUED".equals(x.state())
+                    ? new ExitState(x.at(), x.tenantId(), x.account(), "SENT", List.of(line)) : x));
+        }
+        done.whenComplete((result, failure) -> {
+            if (failure == null) {
+                exits.computeIfPresent(exitId, (k, x) -> new ExitState(x.at(), x.tenantId(), x.account(), "DONE", result));
+                try {
+                    notifyMembers(a, subject, reason, byAdmin, result);
+                } catch (RuntimeException e) {
+                    log.warn("exit {} of account {}: members not told ({})", exitId, a.id(), e.getMessage());
+                }
+            } else {
+                Throwable cause = failure instanceof java.util.concurrent.CompletionException c && c.getCause() != null
+                        ? c.getCause() : failure;
+                log.error("exit {} of position {} (account {}) failed after it was {}", exitId, positionId, a.id(),
+                        acked ? "sent" : "queued", cause);
+                exits.computeIfPresent(exitId, (k, x) -> new ExitState(x.at(), x.tenantId(), x.account(), "FAILED",
+                        List.of("the exit failed after it was " + (acked ? "sent" : "queued") + " (" + cause.getMessage()
+                                + "): it may have sold; check the position before trying again")));
+            }
+        });
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("account", a.displayName());
+        out.put("result", first);
+        out.put("state", acked ? "SENT" : "QUEUED");
+        out.put("exitId", exitId);
+        out.put("tookMs", (System.nanoTime() - asked) / 1_000_000);
+        return out;
+    }
+
+    /**
+     * Telegram + push to the members (decision 3), only of what it sold or may have (second review 20 Nov 2026: a position
+     * closed by its strategy first, "position 7 is not open", is not an exit by the admin).
+     */
+    private void notifyMembers(BrokerAccount a, String subject, String reason, boolean byAdmin, List<String> result) {
         List<String> news = AdminExits.news(result, false);
         if (byAdmin && adminExits != null && !news.isEmpty()) {
-            adminExits.exited(a, user.subject(), reason, news);
+            adminExits.exited(a, subject, reason, news);
         }
-        return Map.of("account", a.displayName(), "result", result);
+    }
+
+    /**
+     * An Exit answered SENT or QUEUED (user 6 Dec 2026): its state now (SENT, QUEUED, DONE with what sold, FAILED), for
+     * {@link #EXIT_KEY_TTL}. Read-only; the caller must see the account's workspace.
+     */
+    @GetMapping("/api/execution/exits/{exitId}")
+    Map<String, Object> exitState(@RequestHeader(value = Access.HEADER, required = false) String subject,
+                                  @PathVariable String exitId) {
+        Access.User user = access.user(subject);
+        ExitState x = exits.get(exitId);
+        if (x == null || !(user.sees(x.tenantId()) || user.admin())) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "no such exit (answers are kept 15 minutes)");
+        }
+        return Map.of("exitId", exitId, "account", x.account(), "state", x.state(), "result", x.result());
     }
 
     /** {@code at}: ISO local date-time in IST (e.g. 2026-11-06T09:57:30); {@code unchecked}: book without a broker read. */

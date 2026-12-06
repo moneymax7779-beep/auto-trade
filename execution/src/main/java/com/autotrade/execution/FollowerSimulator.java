@@ -242,6 +242,25 @@ public final class FollowerSimulator {
      * day's state (the daily loss latch, pending retries) lives on between calls and is rebuilt from the database the
      * first time (after a restart).
      */
+    /**
+     * Whether a person's exit waits for this account's lane (user 6 Dec 2026, exits still slow on 4 Dec): {@link #run}
+     * then stops at its next safe point (before its broker reads, before the next intent) and the rest runs next turn.
+     */
+    private java.util.function.BooleanSupplier yieldTo = () -> false;
+
+    public FollowerSimulator yieldTo(java.util.function.BooleanSupplier exitWaiting) {
+        this.yieldTo = exitWaiting == null ? () -> false : exitWaiting;
+        return this;
+    }
+
+    private boolean yielding(Map<String, Integer> reasons) {
+        if (!yieldTo.getAsBoolean()) {
+            return false;
+        }
+        reasons.merge("YIELDED_TO_EXIT", 1, Integer::sum);
+        return true;
+    }
+
     public DayResult run(BrokerAccount account, long copyGroupId, LocalDate date) {
         // the day's state is rebuilt (latch and retries restored from the database) when the account's sizing settings
         // change, so an edit on the Accounts page applies from the next turn, not the next day
@@ -256,6 +275,10 @@ public final class FollowerSimulator {
         Map<String, Integer> reasons = new LinkedHashMap<>();
         boolean sessionLost = venue.broker() && sessionLost(account);
         BrokerException lostBy = null;                         // what lost it this turn (null: known lost before)
+        if (yielding(reasons)) {
+            // nothing read or sent this turn: the waiting exit has the lane; every step below runs next turn
+            return new DayResult(account.displayName(), 0, 0, 0, 0, day.todayNet(), reasons);
+        }
         if (venue.broker() && !sessionLost) {
             try {
                 for (FollowerVenue.StopFill stop : venue.stopFills(account)) {   // stops that sold while held
@@ -315,9 +338,13 @@ public final class FollowerSimulator {
         List<Pending> pending = pending(account.id(), copyGroupId, date);
         Set<Long> handled = new HashSet<>();
         for (Pending p : pending) {
-            if (!handled.add(p.intentId())) {
+            if (handled.contains(p.intentId())) {
                 continue;                                          // the second leg of a straddle already handled
             }
+            if (yielding(reasons)) {
+                break;                                             // the rest are still pending: read again next turn
+            }
+            handled.add(p.intentId());
             List<String> outcomes = new ArrayList<>();
             if (sessionLost) {
                 // entries refused; exits wait for the next login. Review 8 Nov 2026: so does an entry with orders already at
@@ -1914,8 +1941,10 @@ public final class FollowerSimulator {
                 // second review 20 Nov 2026: a broker prices the sale from its own quote; the estimate only stands in for a
                 // DRY_RUN replay's missing quote, so an estimate that fails or has no price never stops a real exit (the
                 // entry price stands in, as before this change)
+                // user 6 Dec 2026 (exits still slow on 4 Dec): a LIVE broker never uses the estimate, and reading it is a
+                // stored-bid query on md.option_tick by token (no token index) before every sale; it is skipped there
                 try {
-                    priced = price.apply(pos);
+                    priced = venue.live() ? null : price.apply(pos);
                 } catch (RuntimeException e) {
                     log.warn("account {}: exit estimate of {} not read ({}): the broker prices it", account.id(), symbol,
                             e.getMessage());

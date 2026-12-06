@@ -4,6 +4,9 @@ import { get, postJson, type ExecutionAccount, type ExitPreview, type LiveBook, 
 import { PositionTarget, targetActive } from "./PositionTarget";
 import { SpotTarget } from "./SpotTarget";
 import { ErrorNote } from "./ui";
+import { followExit, lotShares, QuickExitButtons, sendExit, type ExitView } from "./QuickExit";
+
+export { lotShares };
 
 /**
  * The Overview page's positions, one design for real money and paper (6 Nov 2026, user: "I just want the application
@@ -123,36 +126,23 @@ export function LiveBooks() {
 /** What an admin exit of a member's position tells the member when the admin typed no reason (user 3 Dec 2026). */
 export const ADMIN_DEFAULT_REASON = "exited by the admin";
 
-/** User 3 Dec 2026 ("quickly choose the percentage of lots"): 25/50/75 % of a position in whole lots (rounded down),
- *  only the shares that are at least 1 lot and less than all of it, each once. */
-export function lotShares(allLots: number): { pct: number; lots: number }[] {
-  const out: { pct: number; lots: number }[] = [];
-  for (const pct of [25, 50, 75]) {
-    const lots = Math.floor(allLots * pct / 100);
-    if (lots >= 1 && lots < allLots && !out.some((o) => o.lots === lots)) out.push({ pct, lots });
-  }
-  return out;
-}
 
 interface EverywhereRow { accountId: number; account: string; positionId: number; quantity: number; lotSize: number | null;
   bid: number | null; needsReason: boolean }
 
 /**
- * One contract out of every LIVE account at once (user 3 Dec 2026: "manual exit of live open positions took a lot of
- * time today ... I want zero lag"). On 3 Dec each account needed its own sheet, a wait for its preview and, on a
- * member's account, a typed reason: 30-115 s from the first sheet to the last sale while the premium fell. Here: one
- * click arms (the summary shows what will be sold where), the second click sends every account's exit at the same
- * moment, each through the per-position Exit (its own key, the account's stop cancelled first, sold at the broker);
- * no kill switch is engaged, the accounts keep trading. Uses the books the panels below already poll (no extra
- * requests until a sale).
+ * One contract out of every LIVE account at once (user 3 Dec 2026: "I want zero lag"; user 6 Dec 2026: "the exit button
+ * should immediately trigger the broker exit", still slow on 4 Dec). One click on a share (25 / 50 / 75 / 100 % of each
+ * account's lots, whole lots, an account under 1 lot keeps its position) sends every account's sale at the same moment,
+ * each through the per-position Exit (its own key, the account's stop cancelled first, sold at the broker); each
+ * account's line shows the broker's acceptance as soon as it comes, then the fill. No kill switch is engaged, the
+ * accounts keep trading. Uses the books the panels below already poll (no extra requests until a sale).
  */
 function ExitEverywhere({ accounts }: { accounts: ExecutionAccount[] }) {
   const client = useQueryClient();
   const books = useQueries({ queries: accounts.map((a) => bookQuery(a.id)) });
-  const [armed, setArmed] = useState<string | null>(null);
-  const [pct, setPct] = useState(100);                    // the share of every account's position the bar sells
   const [sending, setSending] = useState<string | null>(null);
-  const [results, setResults] = useState<Record<string, string[]>>({});
+  const [results, setResults] = useState<Record<string, Record<string, ExitView>>>({});
   const bySymbol = new Map<string, EverywhereRow[]>();
   books.forEach((q, i) => {
     const b = q.data;
@@ -167,71 +157,65 @@ function ExitEverywhere({ accounts }: { accounts: ExecutionAccount[] }) {
   });
   const symbols = [...bySymbol.entries()].filter(([, rows]) => rows.length >= 2);
   if (symbols.length === 0 && Object.keys(results).length === 0) return null;
-  const lotsFor = (r: EverywhereRow): number | null => {
+  /** whole lots of a share of one account's position; null: all of it; 0: under 1 lot (stays open) */
+  const lotsFor = (r: EverywhereRow, pct: number): number | null => {
     if (pct >= 100) return null;
     if (!r.lotSize) return 0;                             // lot size unknown: only all of it
     const held = Math.round(r.quantity / r.lotSize);
     const n = Math.floor(held * pct / 100);
     return n >= held ? null : n;
   };
-  const qtyFor = (r: EverywhereRow) => { const n = lotsFor(r); return n == null ? r.quantity : n * (r.lotSize ?? 0); };
-  const key = () => (typeof crypto !== "undefined" && "randomUUID" in crypto ? crypto.randomUUID() : `${Date.now()}-${Math.random()}`);
-  const sell = async (symbol: string, all: EverywhereRow[]) => {
+  const show = (symbol: string, account: string, v: ExitView) =>
+    setResults((prev) => ({ ...prev, [symbol]: { ...(prev[symbol] ?? {}), [account]: v } }));
+  const sell = async (symbol: string, all: EverywhereRow[], pct: number) => {
     setSending(symbol);
-    setArmed(null);
-    const rows = all.filter((r) => lotsFor(r) !== 0);   // a share under 1 lot leaves that account's position open
-    const answers = await Promise.all(rows.map(async (r) => {
-      const n = lotsFor(r);
-      try {
-        const out = await postJson<{ result: string[] }>(`/api/execution/accounts/${r.accountId}/positions/${r.positionId}/exit`,
-          { confirm: "EXIT", quantity: n == null ? null : n * r.lotSize!, key: key(), reason: r.needsReason ? ADMIN_DEFAULT_REASON : null });
-        return `${r.account}: ${out.result.join(" · ")}`;
-      } catch (e) {
-        // a refusal (4xx) sold nothing; anything else (5xx, timeout) may have sold at the broker: check before retrying
-        const m = (e as Error).message;
-        return /^4\d\d:/.test(m) ? `${r.account}: NOT SOLD (${m})` : `${r.account}: UNKNOWN, check positions before retrying (${m})`;
+    setResults((prev) => ({ ...prev, [symbol]: {} }));
+    const rows = all.filter((r) => lotsFor(r, pct) !== 0);   // a share under 1 lot leaves that account's position open
+    all.filter((r) => lotsFor(r, pct) === 0).forEach((r) => show(symbol, r.account, { phase: "done", text: "stays (under 1 lot)" }));
+    await Promise.all(rows.map(async (r) => {
+      const n = lotsFor(r, pct);
+      show(symbol, r.account, { phase: "sending", text: "sending…" });
+      const { answer, view } = await sendExit(r.accountId, r.positionId, n == null ? null : n * r.lotSize!,
+        r.needsReason ? ADMIN_DEFAULT_REASON : null);
+      show(symbol, r.account, view);
+      if (answer?.exitId && (answer.state === "SENT" || answer.state === "QUEUED")) {
+        void followExit(answer.exitId, (v) => show(symbol, r.account, v), () => false);
       }
     }));
-    setResults((prev) => ({ ...prev, [symbol]: answers }));
     setSending(null);
     accounts.forEach((a) => client.invalidateQueries({ queryKey: ["live-book", a.id] }));
   };
-  const btn = "rounded-md border px-3 py-1.5 text-sm font-semibold disabled:opacity-50";
+  const tone = (p: ExitView["phase"]) => p === "refused" || p === "unknown" ? "font-semibold text-rose-800"
+    : p === "sent" || p === "done" ? "font-semibold text-emerald-800" : "text-rose-900";
   return (
     <div className="space-y-2 rounded-md border border-rose-300 bg-rose-50 px-3 py-2 text-sm">
       {symbols.map(([symbol, rows]) => {
         const name = contract(symbol).name;
-        const total = rows.reduce((s, r) => s + qtyFor(r), 0);
         return (
           <div key={symbol} className="flex flex-wrap items-center gap-2">
-            {armed !== symbol ? (
-              <>
-                <button className={`${btn} border-rose-500 bg-white text-rose-700 hover:bg-rose-100`} disabled={sending != null}
-                  onClick={() => setArmed(symbol)}>
-                  {sending === symbol ? "Selling…" : `Exit ${pct < 100 ? `${pct} % of ` : ""}${name} in all ${rows.length} accounts`}</button>
-                <span className="flex gap-1" role="group" aria-label={`Share of ${name} to sell`}>
-                  {[25, 50, 75, 100].map((v) => (
-                    <button key={v} aria-pressed={pct === v} disabled={sending != null} onClick={() => setPct(v)}
-                      className={`rounded border px-2 py-1 text-xs font-semibold ${pct === v ? "border-rose-600 bg-rose-600 text-white" : "border-rose-300 bg-white text-rose-700"}`}>
-                      {v} %</button>))}
-                </span>
-              </>
-            ) : (
-              <>
-                <button className={`${btn} border-rose-600 bg-rose-600 text-white hover:bg-rose-700`} autoFocus disabled={total === 0}
-                  onClick={() => void sell(symbol, rows)}>Sell {pct < 100 ? `${pct} %: ` : "all "}{total.toLocaleString("en-IN")} now</button>
-                <button className={`${btn} border-line bg-white font-medium`} onClick={() => setArmed(null)}>Cancel</button>
-                <span className="text-rose-900">{rows.map((r) => lotsFor(r) === 0 ? `${r.account} stays (under 1 lot)`
-                  : `${r.account} ${qtyFor(r).toLocaleString("en-IN")}${lotsFor(r) == null ? "" : ` of ${r.quantity.toLocaleString("en-IN")}`}`).join(" · ")}
-                  {rows[0].bid != null ? ` · bid ${px(rows[0].bid)}` : ""}</span>
-              </>
-            )}
+            <span className="font-semibold text-rose-900">Exit {name} in all {rows.length} accounts now:</span>
+            <span className="flex gap-1" role="group" aria-label={`Exit ${name} in all ${rows.length} accounts`}>
+              {[25, 50, 75, 100].map((v) => {
+                const total = rows.reduce((t, r) => { const n = lotsFor(r, v); return t + (n == null ? r.quantity : n * (r.lotSize ?? 0)); }, 0);
+                return (
+                  <button key={v} type="button" disabled={sending != null || total === 0}
+                    aria-label={`Exit ${v} % of ${name} in all ${rows.length} accounts now`}
+                    title={rows.map((r) => { const n = lotsFor(r, v); return n === 0 ? `${r.account} stays (under 1 lot)`
+                      : `${r.account} ${(n == null ? r.quantity : n * r.lotSize!).toLocaleString("en-IN")}`; }).join(" · ")}
+                    onClick={() => void sell(symbol, rows, v)}
+                    className={`rounded-md border px-3 py-1.5 text-sm font-semibold disabled:opacity-50 ${v === 100
+                      ? "border-rose-600 bg-rose-600 text-white hover:bg-rose-700" : "border-rose-500 bg-white text-rose-700 hover:bg-rose-100"}`}>
+                    {sending === symbol ? "…" : `${v} %`}</button>);
+              })}
+            </span>
+            {rows[0].bid != null && <span className="text-xs text-rose-900">bid {px(rows[0].bid)}</span>}
           </div>
         );
       })}
-      {Object.entries(results).map(([symbol, lines]) => (
+      {Object.entries(results).filter(([, byAccount]) => Object.keys(byAccount).length > 0).map(([symbol, byAccount]) => (
         <div key={`r-${symbol}`} className="text-xs text-rose-900">
-          <b>{contract(symbol).name}:</b> {lines.join(" | ")}
+          <b>{contract(symbol).name}:</b> {Object.entries(byAccount).map(([account, v], i) => (
+            <span key={account}>{i > 0 ? " | " : ""}<span className={tone(v.phase)}>{account}: {v.text}</span></span>))}
           <button className="ml-2 underline" onClick={() => setResults((prev) => { const n = { ...prev }; delete n[symbol]; return n; })}>dismiss</button>
         </div>
       ))}
@@ -434,12 +418,14 @@ function PositionActions({ accountId, p, paper, reasonRequired, canTarget }: { a
           {" "}Book the sale at your fill price from Kite → Orders → Trades; then release the kill switch above.
         </div>
       )}
+      {mode === "idle" && !hint && (
+        // user 6 Dec 2026: each share sells on the click (no sheet, no preview, no typed word; an optional reason)
+        <QuickExitButtons accountId={accountId} positionId={p.id} symbol={p.symbol} quantity={p.quantity} lotSize={p.lotSize}
+          reasonDefault={reasonRequired ? ADMIN_DEFAULT_REASON : null} askReason={reasonRequired === true} />
+      )}
       {mode === "idle" && (
-        <div className="flex flex-wrap items-center gap-2">
-          {!hint && lotShares(allLots).map((s) => (
-            <button key={s.pct} className={`${btn} border-rose-300 text-rose-700 hover:bg-rose-50`} title={`${s.lots} of ${allLots} lots`}
-              onClick={() => openExit(s.lots)}>Exit {s.pct} %</button>))}
-          {!hint && <button className={`${btn} border-rose-400 text-rose-700 hover:bg-rose-50`} onClick={() => openExit()}>Exit all</button>}
+        <div className="mt-2 flex flex-wrap items-center gap-2">
+          {!hint && <button className={`${btn} border-line text-muted hover:text-text`} onClick={() => openExit()}>Choose lots…</button>}
           {p.bookedSoFar != null && <span className="text-xs text-muted">booked so far by partial exits <span className={tone(p.bookedSoFar)}>{money(p.bookedSoFar)}</span></span>}
           {!paper && <button className={`${btn} border-line text-muted hover:text-text`} onClick={() => { hand.reset(); setMode("hand"); }}>
             Sold it in Kite? Book the exit</button>}

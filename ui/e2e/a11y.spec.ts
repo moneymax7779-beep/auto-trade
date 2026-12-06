@@ -34,7 +34,7 @@ for (const path of ["/home", "/positions", "/ledger", "/strategies", "/notificat
 test("accessible: the Exit sheet and the More sheet", async ({ page }) => {
   await more(page);
   await page.goto("/positions");
-  await page.getByRole("button", { name: "Exit…" }).click();
+  await page.getByRole("button", { name: "Choose lots…" }).click();
   await page.waitForTimeout(800);
   await audit(page, "exit sheet");
   await page.keyboard.press("Escape");

@@ -942,4 +942,85 @@ class ExecutionLoopIT {
             jdbc.update("update acct.copy_group set enabled = false where id = ?", group);
         }
     }
+
+    /**
+     * User 6 Dec 2026 ("the exit button should immediately trigger the broker exit"; still slow on Fri 4 Dec): a person's
+     * exit is told the moment the broker accepted its sell, with no wait of its own between the call and the place (the
+     * Kite simulator of a DRY_RUN account: nothing real is sent), and the audit says how long that took.
+     */
+    @Test
+    void aPersonsExitIsToldTheBrokersAcceptanceWithNoWaitOfItsOwn() throws Exception {
+        LocalDate today = LocalDate.now(ZoneId.of("Asia/Kolkata"));
+        Kite k = enteredKiteFollower("uma", today);
+        QuoteSource none = (d, u, t, at) -> Double.NaN;
+        try (ExecutionLoop loop = new ExecutionLoop(dataSource, "t-uma", "SET-uma", "worker-U", k.costs(), none, 1e9)) {
+            loop.tick(today, 20_000);
+            long position = jdbc.queryForObject("select id from exec.position where broker_account_id = ? and status = "
+                    + "'OPEN'", Long.class, k.follower());
+            List<String> acks = new java.util.concurrent.CopyOnWriteArrayList<>();
+            java.util.concurrent.atomic.AtomicLong ackAt = new java.util.concurrent.atomic.AtomicLong();
+            long t0 = System.nanoTime();
+            List<String> lines = loop.exitPosition(k.follower(), position, "kc-uma", today, null, false, Map.of(),
+                    line -> { ackAt.compareAndSet(0, System.nanoTime()); acks.add(line); });
+            assertThat(lines).singleElement().asString().contains("1300 sold");
+            assertThat(acks).singleElement().asString().startsWith("NIFTY 23100 PE: sell 1300 sent to the broker at limit ")
+                    .contains("(order F");
+            long sentMs = (ackAt.get() - t0) / 1_000_000;
+            // the lane is free and the simulator answers at once: the stop's cancel and the order-book reads are all that
+            // stand before the place (the stop's cancel is confirmed within one 250 ms poll)
+            assertThat(sentMs).as("call to the broker's acceptance, ms").isLessThan(1_500);
+            assertThat(positionState(k.follower())).isEqualTo("CLOSED:TRADER_EXIT");
+            String audit = jdbc.queryForObject("select detail::text from exec.audit_log where broker_account_id = ? and "
+                    + "action = 'POSITION_EXIT'", String.class, k.follower());
+            assertThat(audit).contains("\"lane_wait_ms\"").contains("\"sent_ms\"");
+            assertThat(loop.exitWaiting(k.follower())).isFalse();
+        } finally {
+            jdbc.update("update acct.copy_group set enabled = false where id = ?", k.group());
+        }
+    }
+
+    /**
+     * User 6 Dec 2026: an exit waited for the account's whole running turn (reconciliation, stop checks, marks, entries).
+     * Now the turn sees the waiting exit at its next safe point and gives the lane up; here a lane task that checks the
+     * flag as a turn does stands for the turn.
+     */
+    @Test
+    void aRunningTurnSeesTheWaitingExitAndGivesTheLaneUp() throws Exception {
+        LocalDate today = LocalDate.now(ZoneId.of("Asia/Kolkata"));
+        Kite k = enteredKiteFollower("val", today);
+        QuoteSource none = (d, u, t, at) -> Double.NaN;
+        try (ExecutionLoop loop = new ExecutionLoop(dataSource, "t-val", "SET-val", "worker-V", k.costs(), none, 1e9)) {
+            loop.tick(today, 20_000);
+            long position = jdbc.queryForObject("select id from exec.position where broker_account_id = ? and status = "
+                    + "'OPEN'", Long.class, k.follower());
+            java.util.concurrent.atomic.AtomicLong saw = new java.util.concurrent.atomic.AtomicLong();
+            java.util.concurrent.CountDownLatch busy = new java.util.concurrent.CountDownLatch(1);
+            loop.onLane(k.follower(), () -> {                       // a long turn: yields as soon as an exit waits
+                busy.countDown();
+                long until = System.nanoTime() + 20_000_000_000L;
+                while (!loop.exitWaiting(k.follower()) && System.nanoTime() < until) {
+                    java.util.concurrent.locks.LockSupport.parkNanos(5_000_000);
+                }
+                saw.set(System.nanoTime());
+            });
+            busy.await(5, java.util.concurrent.TimeUnit.SECONDS);
+            long asked = System.nanoTime();
+            List<String> lines = loop.exitPosition(k.follower(), position, "kc-val", today, null, false, Map.of(), null);
+            long tookMs = (System.nanoTime() - asked) / 1_000_000;
+            assertThat(saw.get()).as("the turn saw the exit").isPositive();
+            assertThat((saw.get() - asked) / 1_000_000).as("ms until the turn saw it").isLessThan(500);
+            assertThat(lines).singleElement().asString().contains("1300 sold");
+            assertThat(tookMs).as("ms: not the turn's 20 s").isLessThan(5_000);
+            assertThat(loop.exitWaiting(k.follower())).isFalse();
+
+            // a turn that starts while an exit waits reads and sends nothing (the exit has the lane)
+            FollowerSimulator.DayResult quiet = new FollowerSimulator(dataSource, k.costs(),
+                    FollowerRisk.load(Path.of("..", "config", "risk", "follower-risk.v3.yaml")), 1e9).yieldTo(() -> true)
+                    .run(new AccountStore(dataSource).byId(k.follower()).orElseThrow(), k.group(), today);
+            assertThat(quiet.reasons()).containsEntry("YIELDED_TO_EXIT", 1);
+            assertThat(quiet.executed() + quiet.rejected() + quiet.skipped()).isZero();
+        } finally {
+            jdbc.update("update acct.copy_group set enabled = false where id = ?", k.group());
+        }
+    }
 }

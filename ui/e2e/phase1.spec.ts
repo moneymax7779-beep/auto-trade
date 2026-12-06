@@ -45,7 +45,7 @@ test("Positions: half exit with a preview, one sale per sheet even on a double t
   await expect(page.getByText("NIFTY 24650 CE 18 NOV 26")).toBeVisible();
   await expect(page.getByText("6 lots")).toBeVisible();
   await page.screenshot({ path: `e2e-out/p1-${test.info().project.name}-positions.png`, fullPage: true });
-  await page.getByRole("button", { name: "Exit…" }).click();
+  await page.getByRole("button", { name: "Choose lots…" }).click();
   const sheet = page.getByRole("dialog", { name: /Exit NIFTY 24650 CE/ });
   await sheet.getByRole("button", { name: "Half" }).click();
   await expect(sheet.getByText("195 qty (3 lots)")).toBeVisible();
@@ -65,7 +65,7 @@ test("Positions: a risky sale shows its warning and sells on one tap (no typed E
   const m = await mock(page);
   m.warnings.push("Spread 6 % of the bid: the sale may fill well below it.");
   await page.goto("/positions");
-  await page.getByRole("button", { name: "Exit…" }).click();
+  await page.getByRole("button", { name: "Choose lots…" }).click();
   const sheet = page.getByRole("dialog", { name: /Exit NIFTY 24650 CE/ });
   await expect(sheet.getByText("Spread 6 %")).toBeVisible();
   const go = sheet.getByRole("button", { name: /^Exit all/ });
@@ -119,7 +119,7 @@ test("Positions: Exit is ready while the preview is still on its way, and its wa
       gross: -2200, net: -2240, orders: 1, how: "x", warnings: ["Spread 6 %"], typeToConfirm: false }) });
   });
   await page.goto("/positions");
-  await page.getByRole("button", { name: "Exit…" }).click();
+  await page.getByRole("button", { name: "Choose lots…" }).click();
   const sheet = page.getByRole("dialog", { name: /Exit NIFTY 24650 CE/ });
   await expect(sheet.getByText("Getting the price…")).toBeVisible();
   await expect(sheet.getByRole("button", { name: /^Exit all/ })).toBeEnabled();      // no wait for the price
@@ -129,7 +129,7 @@ test("Positions: Exit is ready while the preview is still on its way, and its wa
 test("Positions: a reopened sheet shows a new preview, not the last sheet's cached price", async ({ page }) => {
   await mock(page);
   await page.goto("/positions");
-  await page.getByRole("button", { name: "Exit…" }).click();
+  await page.getByRole("button", { name: "Choose lots…" }).click();
   let sheet = page.getByRole("dialog", { name: /Exit NIFTY 24650 CE/ });
   await expect(sheet.getByRole("button", { name: /^Exit all/ })).toBeEnabled();
   await sheet.getByRole("button", { name: "Cancel" }).click();
@@ -139,7 +139,7 @@ test("Positions: a reopened sheet shows a new preview, not the last sheet's cach
       mode: "LIVE", open: 390, lotSize: 65, quantity: 390, lots: 6, remaining: 0, entry: 147.25, price: 120.5, priceFrom: "bid",
       gross: -10600, net: -10640, orders: 1, how: "x", warnings: ["Spread 9 %"], typeToConfirm: true }) });
   });
-  await page.getByRole("button", { name: "Exit…" }).click();
+  await page.getByRole("button", { name: "Choose lots…" }).click();
   sheet = page.getByRole("dialog", { name: /Exit NIFTY 24650 CE/ });
   await expect(sheet.getByText("Getting the price…")).toBeVisible();              // the cached price is not shown
   await expect(sheet.getByRole("button", { name: /^Exit all/ })).toBeEnabled();
@@ -159,7 +159,7 @@ test("Positions: after an unknown outcome the lots are locked and Retry resends 
       : { status: 200, contentType: "application/json", body: JSON.stringify({ result: ["sold 390"], repeat: true }) });
   });
   await page.goto("/positions");
-  await page.getByRole("button", { name: "Exit…" }).click();
+  await page.getByRole("button", { name: "Choose lots…" }).click();
   const sheet = page.getByRole("dialog", { name: /Exit NIFTY 24650 CE/ });
   await sheet.getByRole("button", { name: /^Exit all/ }).click();
   await expect(sheet.getByText(/The broker may have sold already/)).toBeVisible();
