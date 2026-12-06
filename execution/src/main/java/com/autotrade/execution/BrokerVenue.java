@@ -250,7 +250,10 @@ public final class BrokerVenue implements FollowerVenue {
                 return c;
             }
             limit = entry ? q.ask() + rules.entryBufferTicks() * rules.tick() : exitPrice(q.bid());
-            if (!entry && row == null && live()) {
+            // user 6 Dec 2026 (exits still slow on 4 Dec): a person's exit (ExitAck listening) skips this read;
+            // FollowerSimulator#flatten read the broker's holding moments before (and kept the stop when it was short),
+            // and the LIVE guard reads the book again right before the place and refuses a sell beyond what is held
+            if (!entry && row == null && live() && !("EMERGENCY_EXIT".equals(o.role()) && ExitAck.listening())) {
                 Long held = brokerHolds(o.account(), o.instrumentKey());
                 if (held != null && held < quantity) {
                     // review 8 Nov 2026: the broker's book holds less than this sell (a hand sale in Kite): our guard would
@@ -267,6 +270,10 @@ public final class BrokerVenue implements FollowerVenue {
                 broker.place(new OrderRequest(tag, o.token(), o.instrumentKey(), o.symbol(), exchange(o.instrumentKey()),
                         entry ? OrderSide.BUY : OrderSide.SELL, OrderType.LIMIT, quantity, limit, 0, tag));
                 setStatus(o.account().id(), tag, "SUBMITTED", null);
+                if ("EMERGENCY_EXIT".equals(o.role())) {
+                    ExitAck.placed(o.symbol() + ": sell " + quantity + " sent to the broker at limit "
+                            + String.format(java.util.Locale.ROOT, "%.2f", limit) + " (order " + tag + ")");
+                }
             } catch (BrokerException e) {
                 // review 8 Nov 2026: a row placed again (it was recorded, not in the book) may still have an earlier order
                 // live: whatever the failure, its outcome is unknown, never REJECTED

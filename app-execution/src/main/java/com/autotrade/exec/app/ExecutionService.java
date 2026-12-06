@@ -368,6 +368,16 @@ class ExecutionService implements DisposableBean {
         return current.exitPosition(accountId, positionId, actor, day, quantity, byAdmin, audit);
     }
 
+    /** As above; {@code onSent}: told when the broker accepted the sell order (user 6 Dec 2026, see ExecutionLoop). */
+    List<String> exitPosition(long accountId, long positionId, String actor, LocalDate day, Long quantity, boolean byAdmin,
+                              java.util.Map<String, ?> audit, java.util.function.Consumer<String> onSent) throws Exception {
+        ExecutionLoop current = loop;
+        if (current == null) {
+            return List.of("the worker has not started");
+        }
+        return current.exitPosition(accountId, positionId, actor, day, quantity, byAdmin, audit, onSent);
+    }
+
     /** One position's exit judged on its lane (the admin exit desk's batch; see ExecutionLoop#exitPositionOutcome). */
     com.autotrade.execution.ExitOutcome exitPositionOutcome(long accountId, long positionId, String actor, LocalDate day,
                                                             boolean byAdmin, java.util.Map<String, ?> audit)

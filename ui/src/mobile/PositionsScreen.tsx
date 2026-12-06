@@ -5,6 +5,7 @@ import { get, postJson, type ExecutionAccount, type ExitCheck, type ExitPreview,
 import { PositionTarget } from "../components/PositionTarget";
 import { SpotTarget } from "../components/SpotTarget";
 import { ADMIN_DEFAULT_REASON } from "../components/LiveBookPanel";
+import { QuickExitButtons } from "../components/QuickExit";
 import { activeAccounts, Big, Card, ErrorLine, Freshness, istTime, ModeBadge, Sheet, signed, tone, useAccess,
   useAccounts, useArmed } from "./common";
 
@@ -13,7 +14,8 @@ const newKey = () => (typeof crypto !== "undefined" && "randomUUID" in crypto ? 
 
 /**
  * Mobile phase 1 Positions (17 Nov 2026): every open position of the accounts the caller sees, one card each, with its
- * mode, lots, entry → bid, P&L and stop; Exit (all, half or chosen lots) through a sheet that previews the sale. The
+ * mode, lots, entry → bid, P&L and stop; one-tap exits of 25 / 50 / 75 / 100 % (6 Dec 2026), and any other number of lots
+ * through a sheet that previews the sale. The
  * exit endpoint, its preview and its one-key-per-sheet repeat guard are the desktop's (positions phase 2, 17 Nov).
  */
 export function PositionsScreen() {
@@ -118,7 +120,13 @@ function OpenCard({ accountId, p, mode, canAct, canTarget, reasonRequired }: { a
       {canTarget && !p.notAtBroker ? <SpotTarget accountId={accountId} p={p} live={mode === "LIVE"} phone />
         : <SpotTarget accountId={accountId} p={p} readOnly phone />}
       {canAct && !p.notAtBroker && (
-        <div className="mt-2 flex justify-end"><Big kind="danger" onClick={() => setExiting(true)}>Exit…</Big></div>
+        // user 6 Dec 2026: one tap sells that share now (no sheet, no arm delay, no typed word; an optional reason)
+        <QuickExitButtons accountId={accountId} positionId={p.id} symbol={p.symbol} quantity={p.quantity} lotSize={p.lotSize}
+          reasonDefault={reasonRequired ? ADMIN_DEFAULT_REASON : null} askReason={reasonRequired === true} phone />
+      )}
+      {canAct && !p.notAtBroker && (
+        <div className="mt-1 flex justify-end"><button type="button" className="min-h-11 px-2 text-sm font-semibold text-sky-700"
+          onClick={() => setExiting(true)}>Choose lots…</button></div>
       )}
       {exiting && <ExitSheet accountId={accountId} p={p} mode={mode} reasonRequired={reasonRequired}
         onClose={() => setExiting(false)} />}

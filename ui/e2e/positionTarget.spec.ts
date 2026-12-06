@@ -133,7 +133,7 @@ test("Positions: a role that may only stop trouble sees the target but cannot se
   await expect(page.getByText("NIFTY 24650 CE 18 NOV 26")).toBeVisible();
   await expect(page.getByText("Target +15 % = 169.35: waiting for the bid to reach it")).toBeVisible();
   await expect(page.getByRole("button", { name: /target/i })).toHaveCount(0);
-  await expect(page.getByRole("button", { name: "Exit…" })).toBeVisible();     // Exit stays (SUPPORT may stop trouble)
+  await expect(page.getByRole("button", { name: "Choose lots…" })).toBeVisible();     // Exit stays (SUPPORT may stop trouble)
 });
 
 test("Positions: SUPPORT exiting for a member sees the target but sets none (Exit with a reason instead)", async ({ page }) => {
@@ -144,5 +144,5 @@ test("Positions: SUPPORT exiting for a member sees the target but sets none (Exi
   await expect(page.getByText(/Your target 169\.35 triggered at 15:32: the rest is sold at the next try \(15:32:30\)/)).toBeVisible();
   await expect(page.getByText(/log in to the broker again/)).toBeVisible();
   await expect(page.getByRole("button", { name: /target/i })).toHaveCount(0);
-  await expect(page.getByRole("button", { name: "Exit…" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Choose lots…" })).toBeVisible();
 });

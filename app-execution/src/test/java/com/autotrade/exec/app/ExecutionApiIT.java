@@ -262,4 +262,50 @@ class ExecutionApiIT {
                 .isEqualTo(409);
         assertThat(runs).hasValue(3);
     }
+
+    /**
+     * User 6 Dec 2026 ("the exit button should immediately trigger the broker exit"): the click is answered when the broker
+     * accepted the sell (SENT), not when the fill is known, and nothing in the path waits on purpose; the fill is read from
+     * the exit's state. A repeat of the click is answered from the first, never sold again.
+     */
+    @Test
+    void anExitIsAnsweredAtTheBrokersAcceptanceAndItsFillFollowsInItsState() throws Exception {
+        java.util.concurrent.CountDownLatch fill = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.atomic.AtomicInteger runs = new java.util.concurrent.atomic.AtomicInteger();
+        AccountsController stub = new AccountsController(new Access(dataSource), dataSource, null)
+                .withExitRunner((AccountsController.AckedExitRunner) (account, position, actor, day, quantity, byAdmin,
+                                                                       audit, sent) -> {
+                    runs.incrementAndGet();
+                    sent.accept("NIFTY 23100 PE: sell 65 sent to the broker at limit 30.75 (order F9X1)");
+                    fill.await(10, java.util.concurrent.TimeUnit.SECONDS);       // a chase still working at the broker
+                    return List.of("NIFTY 23100 PE: 65 sold at 31.10");
+                });
+        long t0 = System.nanoTime();
+        Map<String, Object> click = stub.exitPosition("kc-alice", aliceAccount, 9,
+                new AccountsController.PositionExit("EXIT", null, "ack-click"));
+        long ms = (System.nanoTime() - t0) / 1_000_000;
+        assertThat(click).containsEntry("state", "SENT").containsEntry("result",
+                List.of("NIFTY 23100 PE: sell 65 sent to the broker at limit 30.75 (order F9X1)"));
+        assertThat(ms).as("click to answer, ms: no wait of its own between the click and the broker's acceptance")
+                .isLessThan(500);
+        String exitId = (String) click.get("exitId");
+        assertThat(stub.exitState("kc-alice", exitId)).containsEntry("state", "SENT");
+        assertThat(code(() -> stub.exitState("kc-bob", exitId))).as("another workspace's exit").isEqualTo(404);
+        assertThat(stub.exitPosition("kc-alice", aliceAccount, 9, new AccountsController.PositionExit("EXIT", null,
+                "ack-click"))).containsEntry("repeat", true).containsEntry("state", "SENT");
+        fill.countDown();
+        long deadline = System.currentTimeMillis() + 5_000;
+        while (!"DONE".equals(stub.exitState("kc-alice", exitId).get("state")) && System.currentTimeMillis() < deadline) {
+            Thread.sleep(20);
+        }
+        assertThat(stub.exitState("kc-alice", exitId)).containsEntry("state", "DONE")
+                .containsEntry("result", List.of("NIFTY 23100 PE: 65 sold at 31.10"));
+        assertThat(runs).hasValue(1);
+
+        // a paper exit (no broker ack) is answered at its end, as before
+        AccountsController paper = new AccountsController(new Access(dataSource), dataSource, null)
+                .withExitRunner((account, position, actor, day, quantity) -> List.of("NIFTY: 65 sold at 31.10"));
+        assertThat(paper.exitPosition("kc-alice", aliceAccount, 10, new AccountsController.PositionExit("EXIT", 65L, "p-1")))
+                .containsEntry("state", "DONE").doesNotContainKey("exitId");
+    }
 }
