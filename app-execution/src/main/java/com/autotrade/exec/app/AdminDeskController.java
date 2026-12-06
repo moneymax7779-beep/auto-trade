@@ -153,6 +153,13 @@ class AdminDeskController implements org.springframework.beans.factory.Disposabl
     }
 
     /**
+     * The global LIVE first target (V72). {@code on} false: off (the only way to turn it off); otherwise {@code pct} is
+     * required. {@code reason}: required to set it (the members are told why), optional to turn it off.
+     */
+    record GlobalTarget(Double pct, Boolean on, String reason) {
+    }
+
+    /**
      * One batch, running in the background (review 20 Nov 2026: a LIVE batch can outlast the UI proxy's 150 s): its
      * planned order, kill switches and one row per position, filled in as each exit answers.
      */
@@ -1051,6 +1058,98 @@ class AdminDeskController implements org.springframework.beans.factory.Disposabl
         out.put("scope", scope.name());
         out.put("count", results.size());
         out.put("results", results);
+        return out;
+    }
+
+    // ------------------------------------------------------------------------------------------------- global LIVE target
+
+    /** The global LIVE first target (V72) and the open LIVE positions holding it now. */
+    @GetMapping("/api/execution/admin/global-target")
+    Map<String, Object> globalTarget(@RequestHeader(value = Access.HEADER, required = false) String subject) {
+        admin(subject);
+        return globalAnswer(targets.global(), List.of());
+    }
+
+    /**
+     * Sets, changes or turns off the global first target for LIVE accounts (user 6 Dec 2026: "I should be able to set for
+     * global for live accounts"; answers: a % of the average entry premium, the per-position target's lock, the whole
+     * position, every LIVE position in every workspace open now and later, a per-position target wins, only the platform
+     * admin sets it). No typed phrase. A reason is required to set it (members are told). Then, per account whose positions
+     * it changed now, an ADMIN_GLOBAL_TARGET audit row and, on members' accounts, one message to the members.
+     */
+    @PostMapping("/api/execution/admin/global-target")
+    Map<String, Object> setGlobalTarget(@RequestHeader(value = Access.HEADER, required = false) String subject,
+                                        @RequestBody GlobalTarget g) {
+        Access.User user = admin(subject);
+        // review 6 Dec 2026: only an explicit on = false turns it off; "on" without a % is refused, never read as off
+        boolean on = g == null || !Boolean.FALSE.equals(g.on());
+        if (on && (g == null || g.pct() == null)) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "pct is required to set the global LIVE target; "
+                    + "send on = false to turn it off");
+        }
+        String reason;
+        if (on) {
+            if (com.autotrade.execution.PositionTargets.pct(g.pct()) == null) {
+                throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "pct: more than 0 and at most "
+                        + (int) com.autotrade.execution.PositionTargets.MAX_PCT + " (two decimals)");
+            }
+            reason = AdminExits.requireReason(g.reason());
+        } else {
+            reason = g == null || g.reason() == null || g.reason().isBlank() ? "the global LIVE target was turned off"
+                    : g.reason().trim();
+        }
+        com.autotrade.execution.PositionTargets.GlobalSet set;
+        try {
+            set = targets.setGlobal(on ? g.pct() : null, reason, user.subject());
+        } catch (IllegalArgumentException e) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, e.getMessage());
+        }
+        tellGlobal(user, set, reason);
+        return globalAnswer(set.global(), set.positions());
+    }
+
+    /** Per account whose positions a global change touched: the audit and, on members' accounts, the members' message. */
+    private void tellGlobal(Access.User user, com.autotrade.execution.PositionTargets.GlobalSet set, String reason) {
+        if (set.positions().isEmpty()) {
+            return;
+        }
+        Map<Long, List<String>> byAccount = new LinkedHashMap<>();
+        for (Map<String, Object> r : jdbc.queryForList("select p.broker_account_id, p.symbol, p.average_entry from "
+                + "exec.position p where p.id = any(?) order by p.broker_account_id, p.id",
+                (Object) set.positions().toArray(Long[]::new))) {
+            Double pct = set.global().pct();
+            String line = pct == null ? r.get("symbol") + ": global first target removed"
+                    : String.format(java.util.Locale.ROOT, "%s: global first target +%s %% = %.2f", r.get("symbol"),
+                    com.autotrade.execution.PositionTargets.pctText(pct), com.autotrade.execution.PositionTargets.priceOf(
+                            ((Number) r.get("average_entry")).doubleValue(), pct));
+            byAccount.computeIfAbsent(((Number) r.get("broker_account_id")).longValue(), k -> new ArrayList<>()).add(line);
+        }
+        for (Map.Entry<Long, List<String>> e : byAccount.entrySet()) {
+            try {
+                BrokerAccount a = accounts.byId(e.getKey()).orElse(null);
+                if (a == null) {
+                    continue;
+                }
+                Map<String, Object> detail = new LinkedHashMap<>(auditOf(user, a, reason));
+                detail.put("pct", set.global().pct());
+                detail.put("generation", set.global().generation());
+                detail.put("positions", e.getValue());
+                kills.audit(a, user.subject(), "ADMIN_GLOBAL_TARGET", detail);
+                if (user.byAdmin(a.tenantId())) {
+                    adminExits.targetSet(a, user.subject(), reason, e.getValue());
+                }
+            } catch (RuntimeException ex) {
+                log.error("global LIVE target: account {}'s audit or message failed", e.getKey(), ex);
+            }
+        }
+    }
+
+    private Map<String, Object> globalAnswer(com.autotrade.execution.PositionTargets.Global g, List<Long> changedNow) {
+        Map<String, Object> out = new LinkedHashMap<>(g.toMap());
+        out.put("holding", jdbc.queryForObject("select count(*) from exec.position_target t join exec.position p on p.id = "
+                + "t.position_id where t.from_global and t.status in ('WAITING', 'ARMED', 'FIRING', 'SELLING') and "
+                + "p.status = 'OPEN'", Long.class));
+        out.put("changedNow", changedNow.size());
         return out;
     }
 

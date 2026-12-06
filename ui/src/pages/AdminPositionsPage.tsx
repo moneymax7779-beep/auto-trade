@@ -2,7 +2,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ADMIN_DEFAULT_REASON } from "../components/LiveBookPanel";
 import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { get, postJson, type BatchResult, type DeskOpenPositions, type DeskPosition, type DeskScope,
-  type EngineSessionPositions, type ExecMe, type PositionRow, type TargetBatchResult } from "../api";
+  type EngineSessionPositions, type ExecMe, type GlobalLiveTarget, type PositionRow, type TargetBatchResult } from "../api";
 import { PositionTarget, targetActive, targetPct, targetPrice } from "../components/PositionTarget";
 import { Big, Card, ErrorLine, Freshness, istTime, ModeBadge, Sheet, signed, tone } from "../mobile/common";
 import { ExitSheet, shareChoices } from "../mobile/PositionsScreen";
@@ -102,6 +102,7 @@ export function AdminPositionsPage() {
         <Freshness at={desk.dataUpdatedAt} />
       </div>
       <ErrorLine error={me.error ?? desk.error} />
+      {me.data?.admin === true && <GlobalTargetPanel onChanged={() => void desk.refetch()} />}
       <div className="flex flex-wrap items-center gap-2">
         <span className="text-sm font-semibold">Book</span>
         <div role="radiogroup" aria-label="Book the page and its exits act on" className="flex overflow-hidden rounded-lg border border-line">
@@ -653,6 +654,57 @@ function EngineExitSheet({ session, p, followers, scope, onClose, onDone }: { se
  * removed from them; a reason (the members are told, per account), the count typed, a tick for LIVE naming the accounts.
  * Each position answers SET, UNCHANGED, CLEARED or REFUSED (why).
  */
+/**
+ * The global first target for LIVE accounts (V72; user 6 Dec 2026: "I should be able to set for global for live accounts";
+ * PAPER keeps its strategies' exits). One % of the average entry premium: the per-position lock on every LIVE position in
+ * every workspace, open now and opened later; a position's own target wins. A reason to set it (members are told); no typed
+ * phrase.
+ */
+function GlobalTargetPanel({ onChanged }: { onChanged: () => void }) {
+  const client = useQueryClient();
+  const g = useQuery({ queryKey: ["admin-global-target"], queryFn: () => get<GlobalLiveTarget>("/api/execution/admin/global-target"),
+    refetchInterval: 10_000 });
+  const [text, setText] = useState("");
+  const [reason, setReason] = useState("");
+  const pct = targetPct(text);
+  const save = useMutation({
+    mutationFn: (on: boolean) => postJson<GlobalLiveTarget>("/api/execution/admin/global-target",
+      on ? { pct, on: true, reason: reason.trim() } : { on: false, reason: reason.trim() || null }),
+    onSuccess: (data) => { client.setQueryData(["admin-global-target"], data); setText(""); onChanged(); },
+  });
+  const now = g.data;
+  return (
+    <Card className="border-down/40">
+      <h2 className="mb-1 text-base font-semibold"><ModeBadge mode="LIVE" /> Global first target, LIVE accounts</h2>
+      <p className="mb-2 text-sm" data-testid="global-target-state">
+        {now == null ? "…" : now.on
+          ? <>On: <b>+{now.pct} %</b> above each LIVE position&apos;s entry · {now.holding} open position{now.holding === 1 ? "" : "s"} on it
+            {now.reason ? <> · reason: {now.reason}</> : null}{now.setAt ? <> · since {istTime(now.setAt)}</> : null}</>
+          : <>Off: LIVE positions keep only their own targets and strategy exits.</>}
+      </p>
+      <p className="mb-2 text-xs text-muted">A lock on every LIVE position in every workspace, open now and opened later: when
+        the bid reaches entry × (1 + %) the price is fixed; a bid back at or below it sells the whole position. A position&apos;s
+        own target (set or removed on it) wins. PAPER is not touched. Members are told, with the reason.</p>
+      <div className="flex flex-wrap items-end gap-2">
+        <label className="flex flex-col text-xs">% above entry
+          <input value={text} onChange={(e) => setText(e.target.value)} inputMode="decimal" aria-label="Global LIVE target %"
+            placeholder={now?.pct != null ? String(now.pct) : "e.g. 20"} className="min-h-11 w-28 rounded-lg border border-line bg-bg px-3 text-base" />
+        </label>
+        <label className="flex min-w-48 flex-1 flex-col text-xs">Reason (members are told)
+          <input value={reason} maxLength={300} onChange={(e) => setReason(e.target.value)} aria-label="Reason for the global LIVE target"
+            className="min-h-11 rounded-lg border border-line bg-bg px-3 text-base" />
+        </label>
+        <Big kind="danger" disabled={save.isPending || pct == null || reason.trim() === ""} onClick={() => save.mutate(true)}>
+          {now?.on ? "Change" : "Set"} global target</Big>
+        {now?.on && <Big disabled={save.isPending} onClick={() => save.mutate(false)}>Turn off</Big>}
+      </div>
+      {save.data && <p role="status" className="mt-2 text-sm text-up">{save.data.on ? `Global target +${save.data.pct} %` : "Global target off"}
+        : {save.data.changedNow} position{save.data.changedNow === 1 ? "" : "s"} changed now.</p>}
+      <ErrorLine error={g.error ?? save.error} />
+    </Card>
+  );
+}
+
 function TargetSheet({ rows, title, scope, onClose, onDone }: { rows: DeskPosition[]; title: string; scope: DeskScope;
   onClose: () => void; onDone: () => void }) {
   const [snapshot] = useState(rows);

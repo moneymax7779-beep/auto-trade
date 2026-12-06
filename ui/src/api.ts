@@ -786,6 +786,22 @@ export interface ManualTarget {
   /** set by the platform admin from the exit desk (V55, 25 Nov 2026), and why */
   byAdmin?: boolean;
   adminReason?: string | null;
+  /** made from the admin's global LIVE target (V72, 6 Dec 2026); setting or removing the position's own replaces it */
+  fromGlobal?: boolean;
+}
+
+/** The admin's global first target for LIVE accounts (V72, GET/POST /api/execution/admin/global-target). */
+export interface GlobalLiveTarget {
+  pct: number | null;
+  on: boolean;
+  reason?: string | null;
+  generation: number;
+  setBy?: string | null;
+  setAt?: string | null;
+  /** open LIVE positions holding it now */
+  holding: number;
+  /** positions the last change set, restarted or removed */
+  changedNow: number;
 }
 
 /** What an Exit of part or all of one open position would do now (GET .../positions/{id}/exit-preview). */

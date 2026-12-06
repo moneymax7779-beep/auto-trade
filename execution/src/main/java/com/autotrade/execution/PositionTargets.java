@@ -20,6 +20,8 @@ import javax.sql.DataSource;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import com.autotrade.account.AccountRole;
 import com.autotrade.account.BrokerAccount;
@@ -105,7 +107,7 @@ public final class PositionTargets {
     /** One position's target as stored; {@code price} is the armed price once armed, else entry x (1 + %) now. */
     public record View(long positionId, long accountId, double pct, double price, String status, String setBy, Instant setAt,
                        Instant armedAt, Double armedBid, Instant firedAt, Double firedBid, int tries, String lastResult,
-                       Instant nextTryAt, boolean byAdmin, String adminReason) {
+                       Instant nextTryAt, boolean byAdmin, String adminReason, boolean fromGlobal) {
 
         public Map<String, Object> toMap() {
             Map<String, Object> m = new LinkedHashMap<>();
@@ -123,6 +125,7 @@ public final class PositionTargets {
             m.put("nextTryAt", nextTryAt == null ? null : nextTryAt.toString());
             m.put("byAdmin", byAdmin);                     // set by the platform admin from the exit desk (V55)
             m.put("adminReason", adminReason);
+            m.put("fromGlobal", fromGlobal);              // made from the admin's global LIVE target (V72)
             return m;
         }
     }
@@ -136,6 +139,8 @@ public final class PositionTargets {
 
     private final JdbcTemplate jdbc;
     private final KillSwitches audit;
+    /** The global LIVE target's changes and applications: one transaction each, on its locked row. */
+    private final TransactionTemplate tx;
     private Clock clock = Clock.systemUTC();
     /** Where a claimed sale runs: a virtual thread each (tests: the calling thread). */
     private Executor sales = r -> Thread.ofVirtual().name("target-sale").start(r);
@@ -147,6 +152,7 @@ public final class PositionTargets {
     public PositionTargets(DataSource dataSource) {
         this.jdbc = new JdbcTemplate(dataSource);
         this.audit = new KillSwitches(dataSource);
+        this.tx = new TransactionTemplate(new DataSourceTransactionManager(dataSource));
     }
 
     /** Tests: the clock of the market-hours gate. */
@@ -235,20 +241,21 @@ public final class PositionTargets {
         Optional<View> now = view(positionId);
         if (now.isPresent() && now.get().pct() == rounded
                 && List.of("WAITING", "ARMED", "FIRING", "SELLING").contains(now.get().status())) {
-            if (now.get().byAdmin() == byAdmin) {
+            if (now.get().byAdmin() == byAdmin && !now.get().fromGlobal()) {
                 return now.get();                               // unchanged: an armed lock is not thrown away
             }
+            // the same % over the global target's (V72) makes it the position's own, keeping the lock as it stands
             // review 25 Nov 2026: the same % by the other side (the owner over the admin's, or the admin over the owner's)
             // makes it theirs, keeping the lock as it stands (its window, its armed price): only who and why change
-            int took = jdbc.update("update exec.position_target set set_by = ?, by_admin = ?, admin_reason = ?, updated_at = "
-                    + "now() where position_id = ? and generation = ? and status in ('WAITING', 'ARMED', 'SELLING')", actor,
+            int took = jdbc.update("update exec.position_target set set_by = ?, by_admin = ?, admin_reason = ?, from_global = "
+                    + "false, global_generation = null, updated_at = now() where position_id = ? and generation = ? and status in ('WAITING', 'ARMED', 'SELLING')", actor,
                     byAdmin, adminReason, positionId, generation(positionId));
             if (took == 0) {
                 throw new IllegalArgumentException("the target is selling this position now: wait for the sale");
             }
             Map<String, Object> detail = new LinkedHashMap<>(Map.of("position", positionId, "symbol", p.get("symbol"),
-                    "pct", rounded, "replaced", now.get().status(), "taken_over_from", now.get().byAdmin() ? "admin"
-                            : "owner"));
+                    "pct", rounded, "replaced", now.get().status(), "taken_over_from", now.get().fromGlobal() ? "global"
+                            : now.get().byAdmin() ? "admin" : "owner"));
             if (admin != null) {
                 detail.putAll(admin);
             }
@@ -259,7 +266,7 @@ public final class PositionTargets {
                 + "set_at, by_admin, admin_reason) values (?, ?, ?, 'WAITING', ?, now(), ?, ?) on conflict (position_id) do "
                 + "update set target_pct = excluded.target_pct, generation = exec.position_target.generation + 1, status = "
                 + "'WAITING', set_by = excluded.set_by, set_at = now(), by_admin = excluded.by_admin, admin_reason = "
-                + "excluded.admin_reason, armed_at = null, armed_bid = null, armed_price = null, armed_entry = null, "
+                + "excluded.admin_reason, from_global = false, global_generation = null, armed_at = null, armed_bid = null, armed_price = null, armed_entry = null, "
                 + "fired_at = null, fired_bid = null, last_try_at = null, next_try_at = null, tries = 0, last_result = null, "
                 + "updated_at = now() where exec.position_target.status <> 'FIRING'", positionId, account.id(), rounded, actor,
                 byAdmin, adminReason);
@@ -299,9 +306,10 @@ public final class PositionTargets {
     /** As above; {@code admin}: the platform admin's audit detail (reason, by_admin; see {@link #set}), into TARGET_CLEARED. */
     public boolean clear(BrokerAccount account, long positionId, String actor, Map<String, ?> admin) {
         openPosition(account, positionId);
+        // a person's removal is the position's own choice: the global target (V72) does not put it back
         int changed = jdbc.update("update exec.position_target set status = 'CLEARED', generation = generation + 1, "
-                + "updated_at = now() where position_id = ? and broker_account_id = ? and status in ('WAITING', 'ARMED', "
-                + "'SELLING', 'FAILED')", positionId, account.id());
+                + "from_global = false, global_generation = null, updated_at = now() where position_id = ? and "
+                + "broker_account_id = ? and status in ('WAITING', 'ARMED', 'SELLING', 'FAILED')", positionId, account.id());
         if (changed == 0) {
             if (view(positionId).map(v -> "FIRING".equals(v.status())).orElse(false)) {
                 throw new IllegalArgumentException("the target is selling this position now: it cannot be removed");
@@ -343,7 +351,7 @@ public final class PositionTargets {
 
     private static final String SELECT = "select t.position_id, t.broker_account_id, t.target_pct, t.status, t.set_by, "
             + "t.set_at, t.armed_at, t.armed_bid, t.armed_price, t.fired_at, t.fired_bid, t.tries, t.last_result, "
-            + "t.next_try_at, t.by_admin, t.admin_reason, p.average_entry from exec.position_target t join exec.position p on p.id = t.position_id ";
+            + "t.next_try_at, t.by_admin, t.admin_reason, t.from_global, p.average_entry from exec.position_target t join exec.position p on p.id = t.position_id ";
 
     private static View viewOf(Map<String, Object> r) {
         double pct = ((Number) r.get("target_pct")).doubleValue();
@@ -353,7 +361,8 @@ public final class PositionTargets {
                 (String) r.get("status"), (String) r.get("set_by"), instant(r.get("set_at")), instant(r.get("armed_at")),
                 dbl(r.get("armed_bid")), instant(r.get("fired_at")), dbl(r.get("fired_bid")),
                 ((Number) r.get("tries")).intValue(), (String) r.get("last_result"), instant(r.get("next_try_at")),
-                Boolean.TRUE.equals(r.get("by_admin")), (String) r.get("admin_reason"));
+                Boolean.TRUE.equals(r.get("by_admin")), (String) r.get("admin_reason"),
+                Boolean.TRUE.equals(r.get("from_global")));
     }
 
     private static Instant instant(Object o) {
@@ -364,6 +373,178 @@ public final class PositionTargets {
         return o instanceof Number n ? n.doubleValue() : null;
     }
 
+    // ------------------------------------------------------------------------------------------------ the global LIVE target
+
+    /**
+     * The admin's global first target for LIVE accounts (V72; user 6 Dec 2026: "I should be able to set for global for live
+     * accounts", PAPER keeps its strategies' exits). {@code pct} null: off.
+     */
+    public record Global(Double pct, String reason, int generation, String setBy, Instant setAt) {
+
+        public boolean on() {
+            return pct != null;
+        }
+
+        public Map<String, Object> toMap() {
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("pct", pct);
+            m.put("on", on());
+            m.put("reason", reason);
+            m.put("generation", generation);
+            m.put("setBy", setBy);
+            m.put("setAt", setAt == null ? null : setAt.toString());
+            return m;
+        }
+    }
+
+    /** A change of the global target: the setting as it now stands, and the positions it set, restarted or removed. */
+    public record GlobalSet(Global global, List<Long> positions) {
+    }
+
+    /** Who the global target's own audits name (its sales still say {@link #EXIT_REASON}, by_admin, with the reason). */
+    public static final String GLOBAL_ACTOR = "global-live-target";
+
+    public Global global() {
+        Map<String, Object> r = jdbc.queryForMap("select target_pct, reason, generation, set_by, set_at from "
+                + "exec.global_live_target where id");
+        return new Global(dbl(r.get("target_pct")), (String) r.get("reason"), ((Number) r.get("generation")).intValue(),
+                (String) r.get("set_by"), instant(r.get("set_at")));
+    }
+
+    /**
+     * Sets the global LIVE target at {@code pct} % above each position's average entry ({@code pct} null: turns it off),
+     * then applies it at once ({@link #applyGlobal}). A new % restarts every position still on the global target from it
+     * (WAITING); the same % again only changes the reason and keeps the locks as they stand; off removes it from the
+     * positions on it, except a sale that has begun (SELLING, FIRING), which finishes. Positions with their own target are
+     * never touched. Returns the setting as it now stands and the positions changed now. IllegalArgumentException for a %
+     * out of range.
+     */
+    public GlobalSet setGlobal(Double pct, String reason, String actor) {
+        Double rounded = null;
+        if (pct != null) {
+            rounded = pct(pct);
+            if (rounded == null) {
+                throw new IllegalArgumentException("the target: more than 0 % and at most " + (int) MAX_PCT
+                        + " % above the entry");
+            }
+        }
+        Double wanted = rounded;
+        // review 6 Dec 2026: the change and its application are one transaction on the setting's locked row, so the
+        // watcher's own applyGlobal (every second, another thread) cannot apply it first and leave these positions out of
+        // what the members are told
+        return tx.execute(status -> {
+            Global before = lockedGlobal();
+            if (java.util.Objects.equals(before.pct(), wanted)) {
+                jdbc.update("update exec.global_live_target set reason = ?, set_by = ?, updated_at = now() where id",
+                        reason, actor);
+                if (wanted != null) {
+                    jdbc.update("update exec.position_target set admin_reason = ?, updated_at = now() where from_global "
+                            + "and status in ('WAITING', 'ARMED', 'FIRING', 'SELLING')", reason);
+                }
+            } else {
+                jdbc.update("update exec.global_live_target set target_pct = ?, reason = ?, generation = generation + 1, "
+                        + "set_by = ?, set_at = now(), updated_at = now() where id", wanted, reason, actor);
+            }
+            Global now = global();
+            Map<String, Object> detail = new LinkedHashMap<>();
+            detail.put("pct", wanted);
+            detail.put("before", before.pct());
+            detail.put("reason", reason);
+            detail.put("generation", now.generation());
+            audit.audit(null, null, actor, "GLOBAL_LIVE_TARGET", detail);
+            return new GlobalSet(now, applyLocked(now));
+        });
+    }
+
+    /**
+     * Puts the global LIVE target on every open LIVE position that has no target row, restarts the positions on an older
+     * global setting, and removes it from them when it is off. The watcher runs this on each look, so a position opened
+     * later gets it within a second. Only LIVE entries of broker accounts that are not signal sources. A position with a
+     * target row of its own (set, removed or finished by a person) is left alone: a per-position target wins. Returns the
+     * positions it changed. Every position it changes gets a TARGET_SET or TARGET_CLEARED audit (by_admin, the reason, a
+     * "global first target" line): the members' in-app notice. Runs in one transaction holding the setting's row
+     * (review 6 Dec 2026), so the watcher and a change of the setting never apply it at the same time.
+     */
+    public List<Long> applyGlobal() {
+        return tx.execute(status -> applyLocked(lockedGlobal()));
+    }
+
+    /** The setting, its row locked until the transaction ends. */
+    private Global lockedGlobal() {
+        jdbc.queryForList("select id from exec.global_live_target where id for update");
+        return global();
+    }
+
+    private List<Long> applyLocked(Global g) {
+        List<Long> changed = new ArrayList<>();
+        if (!g.on()) {
+            for (Map<String, Object> r : jdbc.queryForList("update exec.position_target set status = 'CLEARED', generation "
+                    + "= generation + 1, last_result = 'the global LIVE target was turned off', updated_at = now() where "
+                    + "from_global and status in ('WAITING', 'ARMED') returning position_id, broker_account_id")) {
+                changed.add(told(r, "TARGET_CLEARED", g));
+            }
+            return changed;
+        }
+        String setBy = g.setBy() == null ? GLOBAL_ACTOR : g.setBy();
+        // positions on an older global setting (a new %, or turned on again after off): start over from the new %
+        for (Map<String, Object> r : jdbc.queryForList("update exec.position_target t set target_pct = ?, generation = "
+                + "t.generation + 1, status = 'WAITING', set_by = ?, set_at = now(), by_admin = true, admin_reason = ?, "
+                + "global_generation = ?, armed_at = null, armed_bid = null, armed_price = null, armed_entry = null, "
+                + "fired_at = null, fired_bid = null, last_try_at = null, next_try_at = null, tries = 0, last_result = null, "
+                + "updated_at = now() from exec.position p where p.id = t.position_id and p.status = 'OPEN' and "
+                + "p.quantity_open > 0 and t.from_global and t.global_generation is distinct from ? and t.status in "
+                + "('WAITING', 'ARMED', 'CLEARED') returning t.position_id, t.broker_account_id", g.pct(), setBy, g.reason(),
+                g.generation(), g.generation())) {
+            changed.add(told(r, "TARGET_SET", g));
+        }
+        // open LIVE positions with no target row at all: the global target
+        for (Map<String, Object> r : jdbc.queryForList("insert into exec.position_target (position_id, "
+                + "broker_account_id, target_pct, status, set_by, set_at, by_admin, admin_reason, from_global, "
+                + "global_generation) select p.id, p.broker_account_id, ?, 'WAITING', ?, now(), true, ?, true, ? from "
+                + "exec.position p join exec.trade_intent i on i.id = p.entry_trade_intent_id join acct.broker_account a on "
+                + "a.id = p.broker_account_id where p.status = 'OPEN' and p.quantity_open > 0 and i.execution_mode = 'LIVE' "
+                + "and a.broker_type <> 'PAPER' and a.account_role <> 'SIGNAL_SOURCE' and not exists (select 1 from "
+                + "exec.position_target x where x.position_id = p.id) on conflict (position_id) do nothing "
+                + "returning position_id, broker_account_id", g.pct(), setBy, g.reason(), g.generation())) {
+            changed.add(told(r, "TARGET_SET", g));
+        }
+        return changed;
+    }
+
+    /**
+     * The audit of one position the global target set, restarted or removed: by_admin with the reason and a "global first
+     * target" line, which the members' in-app notice shows. Returns the position's id. A failed audit statement aborts
+     * the transaction, so nothing of that look is kept and the watcher's next look applies it again.
+     */
+    private long told(Map<String, Object> row, String action, Global g) {
+        long positionId = ((Number) row.get("position_id")).longValue();
+        try {
+            Map<String, Object> p = jdbc.queryForMap("select tenant_id, symbol, average_entry from exec.position where id = ?",
+                    positionId);
+            double entry = ((Number) p.get("average_entry")).doubleValue();
+            Map<String, Object> detail = new LinkedHashMap<>();
+            detail.put("position", positionId);
+            detail.put("symbol", p.get("symbol"));
+            if (g.on()) {
+                detail.put("pct", g.pct());
+                detail.put("entry", entry);
+                detail.put("price", priceOf(entry, g.pct()));
+            }
+            detail.put("global", true);
+            detail.put("by_admin", true);
+            detail.put("admin_reason", g.reason());
+            detail.put("positions", List.of(g.on()
+                    ? String.format(Locale.ROOT, "%s: global first target +%s %% = %.2f", p.get("symbol"), pctText(g.pct()),
+                            priceOf(entry, g.pct()))
+                    : p.get("symbol") + ": global first target removed"));
+            audit.audit(((Number) p.get("tenant_id")).longValue(), ((Number) row.get("broker_account_id")).longValue(),
+                    GLOBAL_ACTOR, action, detail);
+        } catch (RuntimeException e) {
+            log.warn("global LIVE target on position {}: changed, its audit not written: {}", positionId, e.toString());
+        }
+        return positionId;
+    }
+
     // ------------------------------------------------------------------------------------------------ the watcher
 
     /**
@@ -372,6 +553,11 @@ public final class PositionTargets {
      * next try is due; each claimed sale runs on its own ({@link #withSales}). Returns one line per thing done or begun.
      */
     public List<String> watch(Exiter exiter) {
+        try {
+            applyGlobal();
+        } catch (RuntimeException e) {
+            log.warn("global LIVE target: not applied this look: {}", e.toString());
+        }
         // a sale left by a stopped worker; targets of positions closed by something else
         jdbc.update("update exec.position_target set status = 'SELLING', next_try_at = now(), last_result = 'the sale was "
                 + "left unfinished (the worker stopped?): sold again', updated_at = now() where status = 'FIRING' and "
@@ -383,7 +569,7 @@ public final class PositionTargets {
         boolean marketOpen = marketOpen();
         List<String> lines = new ArrayList<>();
         List<Map<String, Object>> rows = jdbc.queryForList("select t.position_id, t.broker_account_id, t.target_pct, "
-                + "t.generation, t.status, t.set_at, t.armed_price, t.tries, t.last_result, t.by_admin, t.admin_reason, "
+                + "t.generation, t.status, t.set_at, t.armed_price, t.tries, t.last_result, t.by_admin, t.admin_reason, t.from_global, "
                 + "(t.next_try_at is null or "
                 + "t.next_try_at <= now()) due, now() db_now, p.average_entry, p.instrument_token, p.instrument_key, "
                 + "p.underlying, p.symbol, p.tenant_id from exec.position_target t join exec.position p on p.id = "
@@ -482,6 +668,9 @@ public final class PositionTargets {
             // the admin's target (V55): its sale is the admin's exit in the audit, with the reason (the member's notice)
             detail.put("by_admin", true);
             detail.put("admin_target", true);
+            if (Boolean.TRUE.equals(r.get("from_global"))) {
+                detail.put("global_target", true);               // the admin's global LIVE target (V72)
+            }
             if (r.get("admin_reason") != null) {
                 detail.put("admin_reason", r.get("admin_reason"));
             }
