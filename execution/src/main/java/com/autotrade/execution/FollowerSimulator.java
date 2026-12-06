@@ -39,7 +39,10 @@ import com.autotrade.sim.Side;
  *       scale)), as BudgetSizing; then the size step (0 = one-lot pilot) and the signal's liquidity ceiling.
  *       <b>Pool</b> (follower-risk v24, A-745): below the file's {@code pool.below_equity} the strategy's share and the size
  *       step are not used: the entry takes the free capital (within the broker's usable funds) up to the pool's risk cap,
- *       with the pool's open-position and low-priority limits ({@link #poolLots}); the same checks follow.</li>
+ *       with the pool's open-position and low-priority limits ({@link #poolLots}); the same checks follow. v28 (at most
+ *       Rs 1 L, one position): the stop-risk cap does not size the entry down; its broker stop is fitted to the day's loss
+ *       room instead, before the order and again on the fill ({@link #fitPoolStop}, {@link #fitStopToRoom}), and a
+ *       RESTOP never moves it looser than that room.</li>
  *   <li><b>ADD</b>: max(1, floor(strategy lots x the position's scale)); none in the one-lot pilot.</li>
  *   <li><b>ENTER straddle</b> (both legs, one leg group): lots = floor(min(budget, free capital) / ((call ask + put ask)
  *       x lot size)), as the OMS sizes a straddle (it shrinks to free capital; a single leg is refused instead).</li>
@@ -732,10 +735,33 @@ public final class FollowerSimulator {
             scale = Double.isNaN(scale) ? scale : scale * strategyCap / lots;
             lots = strategyCap;
         }
-        long fit = stopRiskFit(day, p, price);                                         // v14: the stop-risk cap
+        double entryStop = p.stopPct();
+        if (pool != null && pool.applies(day.equity) && pool.fitsStop()) {
+            // v28: the whole entry stays; its broker stop is fitted to the day's loss room (sized down only under the
+            // pool's min_stop_pct)
+            // the room less the round trip's charges (review 6 Dec 2026: the day's loss is counted net of them)
+            long planned = lots * p.lotSize();
+            double room = stopRiskRoom(day) - charge(day.date, p.underlying(), Side.BUY, price, planned)
+                    - charge(day.date, p.underlying(), Side.SELL, price, planned);
+            PoolStop fitted = fitPoolStop(lots, p.lotSize(), price, p.stopPct(), risk.orders().defaultStopPct(),
+                    risk.orders().stopLimitOffsetPct(), room, pool.minStopPct());
+            if (fitted.lots() < 1) {
+                return resumable ? resumeEntry(day, p) : reject(p, "STOP_RISK", stopRiskReason(day, p, price,
+                        Math.min(pool.minStopPct(), Double.isNaN(p.stopPct()) ? risk.orders().defaultStopPct() : p.stopPct())));
+            }
+            if (fitted.lots() < lots || !sameStop(fitted.stopPct(), p.stopPct())) {
+                log.info("account {} ({}): {} {} pool entry {} -> {} lots, broker stop {} -> {} % (the day's loss room "
+                        + "{} after charges)", day.account.id(), day.account.displayName(), p.strategyId(), p.symbol(), lots,
+                        fitted.lots(), Double.isNaN(p.stopPct()) ? "default" : p.stopPct(), fitted.stopPct(),
+                        Math.round(room));
+            }
+            lots = fitted.lots();
+            entryStop = fitted.stopPct();
+        }
+        long fit = stopRiskFit(day, p, price, entryStop);                              // v14: the stop-risk cap
         if (fit < lots) {
             if (fit < 1) {
-                return resumable ? resumeEntry(day, p) : reject(p, "STOP_RISK", stopRiskReason(day, p, price));
+                return resumable ? resumeEntry(day, p) : reject(p, "STOP_RISK", stopRiskReason(day, p, price, entryStop));
             }
             log.info("account {} ({}): {} {} sized {} -> {} lots by the stop-risk cap", day.account.id(),
                     day.account.displayName(), p.strategyId(), p.symbol(), lots, fit);
@@ -751,7 +777,12 @@ public final class FollowerSimulator {
         if (fill.quantity() == 0) {
             return notFilled(day, p, fill);
         }
-        long positionId = insertPosition(day, p, p.side(), fill, step == 0 ? Double.NaN : scale);
+        if (pool != null && pool.applies(day.equity) && pool.fitsStop()) {
+            // review 6 Dec 2026: a LIVE entry fills at the broker's ask + 4 ticks, not at the signal's price the stop was
+            // fitted on: fitted again on what did fill, as the broker venue rounds the stop, charges included
+            entryStop = poolStopAfterFill(day, p, fill, entryStop);
+        }
+        long positionId = insertPosition(day, p, p.side(), fill, step == 0 ? Double.NaN : scale, entryStop);
         protect(day, p, positionId);
         reconcileIfUnknown(day, p, fill);
         return done(p, fill.quantity());
@@ -903,7 +934,13 @@ public final class FollowerSimulator {
         if (fill.quantity() == 0) {
             return notFilled(day, p, fill);
         }
-        long positionId = insertPosition(day, p, p.side(), fill, Double.NaN);
+        double stop = p.stopPct();
+        FollowerRisk.Pool pool = risk.pool();
+        if (pool != null && pool.applies(day.equity) && pool.fitsStop() && p.fixedLots() <= 0) {
+            // v28: an entry resumed after a restart gets its stop fitted to the day's loss room for what did fill
+            stop = poolStopAfterFill(day, p, fill, p.stopPct());
+        }
+        long positionId = insertPosition(day, p, p.side(), fill, Double.NaN, stop);
         protect(day, p, positionId);
         reconcileIfUnknown(day, p, fill);
         return done(p, fill.quantity());
@@ -982,6 +1019,16 @@ public final class FollowerSimulator {
                 || openPosition(day.account.id(), pe.strategyId(), pe.underlying(), "PE") != null) {
             return List.of(skip(ce, "ALREADY_HELD", "the account already holds this straddle"),
                     skip(pe, "ALREADY_HELD", "the account already holds this straddle"));
+        }
+        FollowerRisk.Pool pool = risk.pool();
+        if (pool != null && pool.fitsStop() && pool.applies(day.equity)) {
+            // v28 (user 6 Dec 2026: other strategies' signals are ignored while a position is open): a straddle too
+            // (v24-v25 pools: straddles as before)
+            int open = openPositions(day.account.id());
+            if (open >= pool.maxOpen()) {
+                String why = "the pool holds " + open + " position(s), its limit is " + pool.maxOpen();
+                return List.of(reject(ce, "POOL_MAX_OPEN", why), reject(pe, "POOL_MAX_OPEN", why));
+            }
         }
         double ceAsk = buyPrice(ce.price()), peAsk = buyPrice(pe.price());
         double perLot = (ceAsk + peAsk) * ce.lotSize();
@@ -1307,10 +1354,15 @@ public final class FollowerSimulator {
      * most the cap before their broker stops sell them; Long.MAX_VALUE when the cap is off.
      */
     private long stopRiskFit(Day day, Pending p, double price) {
+        return stopRiskFit(day, p, price, p.stopPct());
+    }
+
+    /** As {@link #stopRiskFit(Day, Pending, double)} with the entry's broker stop at {@code stopPct} (v28: a fitted one). */
+    private long stopRiskFit(Day day, Pending p, double price, double stopPct) {
         if (!risk.capsStopRisk()) {
             return Long.MAX_VALUE;
         }
-        double perLot = p.lotSize() * price * stopLossShare(p.stopPct());
+        double perLot = p.lotSize() * price * stopLossShare(stopPct);
         return perLot > 0 ? Math.max(0, (long) Math.floor(stopRiskRoom(day) / perLot)) : Long.MAX_VALUE;
     }
 
@@ -1328,10 +1380,91 @@ public final class FollowerSimulator {
     }
 
     private String stopRiskReason(Day day, Pending p, double price) {
+        return stopRiskReason(day, p, price, p.stopPct());
+    }
+
+    private String stopRiskReason(Day day, Pending p, double price, double stopPct) {
         return String.format("the stop-risk cap: open positions could lose %.0f before their broker stops%s, one lot of this "
                 + "entry %.0f more, the cap is %.0f", stopRisk(day.account.id()), realisedLossToday(day) > 0
                 ? String.format(" and %.0f is lost today", realisedLossToday(day)) : "",
-                p.lotSize() * price * stopLossShare(p.stopPct()), stopRiskCap(day));
+                p.lotSize() * price * stopLossShare(stopPct), stopRiskCap(day));
+    }
+
+    /** v28: a pool entry's lots and the stop % its broker stop rests at (NaN: the default stop, as the signal's). */
+    record PoolStop(long lots, double stopPct) {
+    }
+
+    /**
+     * v28 (user 6 Dec 2026: 97 % of the capital, and the open positions never past the day's loss limit): the lots of a
+     * pool entry and its broker stop so that, filled at the stop's limit ({@code offsetPct} % under the trigger), the
+     * entry loses at most {@code room}. The strategy's own stop ({@code strategyStopPct}, NaN: {@code defaultStopPct}) when
+     * it fits; else the loosest stop that fits, rounded down to 0.5 %, when that is at least {@code minStopPct} (or the
+     * strategy's own stop when that is tighter); else the lots that fit with a stop there. Lots 0: nothing fits.
+     */
+    static PoolStop fitPoolStop(long lots, int lotSize, double price, double strategyStopPct, double defaultStopPct,
+                                double offsetPct, double room, double minStopPct) {
+        double own = Double.isNaN(strategyStopPct) ? defaultStopPct : strategyStopPct;
+        double lotValue = lotSize * price;
+        if (lots < 1 || !(lotValue > 0) || !(room > 0)) {
+            return new PoolStop(0, strategyStopPct);
+        }
+        if (lots * lotValue * lossShare(own, offsetPct) <= room) {
+            return new PoolStop(lots, strategyStopPct);
+        }
+        double needed = room / (lots * lotValue);
+        double stop = Math.floor(200 * (1 - (1 - needed) / (1 - offsetPct / 100))) / 2;
+        double floor = Math.min(minStopPct, own);
+        if (stop >= floor) {
+            return new PoolStop(lots, stop);
+        }
+        long fit = (long) Math.floor(room / (lotValue * lossShare(floor, offsetPct)));
+        return new PoolStop(Math.max(0, Math.min(lots, fit)), floor);
+    }
+
+    /**
+     * v28 (review 6 Dec 2026): the loosest stop, at most {@code startStop} %, then down in 0.5 % steps, at which a position of
+     * {@code quantity} bought at {@code average}, its broker stop priced as {@link BrokerVenue} prices it (trigger and limit
+     * on the tick) and filled at its limit, loses at most {@code room} with the sale's charges ({@code sellCharges} of the
+     * limit price). 0.5 % when none does (the day's room is spent: the day's loss limit sells it anyway).
+     */
+    static double fitStopToRoom(long quantity, double average, double startStop, double offsetPct, double tick, double room,
+                                java.util.function.DoubleUnaryOperator sellCharges) {
+        double s = startStop;
+        while (s > 0.5) {
+            double trigger = Math.round(average * (1 - s / 100) / tick) * tick;
+            double limit = Math.max(tick, Math.round(trigger * (1 - offsetPct / 100) / tick) * tick);
+            if (quantity * (average - limit) + sellCharges.applyAsDouble(limit) <= room) {
+                return s;
+            }
+            double next = Math.floor(s * 2) / 2;
+            s = next < s ? next : s - 0.5;
+        }
+        return Math.min(startStop, 0.5);
+    }
+
+    /** v28: the stop % (at most {@code planned}; NaN: the default) a filled pool entry rests at, its buy charges paid. */
+    private double poolStopAfterFill(Day day, Pending p, FollowerVenue.Fill fill, double planned) {
+        OrderRules o = risk.orders();
+        double room = stopRiskRoom(day) - buyCharges(day, p, fill);
+        double stop = fitStopToRoom(fill.quantity(), fill.price(), Double.isNaN(planned) ? o.defaultStopPct() : planned,
+                o.stopLimitOffsetPct(), o.tick(), room,
+                limit -> charge(day.date, p.underlying(), Side.SELL, limit, fill.quantity()));
+        if (!sameStop(stop, planned) && !(Double.isNaN(planned) && stop == o.defaultStopPct())) {
+            log.info("account {} ({}): {} {} filled {} at {}: broker stop {} -> {} % (the day's loss room {})",
+                    day.account.id(), day.account.displayName(), p.strategyId(), p.symbol(), fill.quantity(), fill.price(),
+                    Double.isNaN(planned) ? "default" : planned, stop, Math.round(room));
+            return stop;
+        }
+        return planned;
+    }
+
+    /** The share of the premium lost by a stop {@code stopPct} % under the entry filled {@code offsetPct} % under that. */
+    static double lossShare(double stopPct, double offsetPct) {
+        return 1 - (1 - stopPct / 100) * (1 - offsetPct / 100);
+    }
+
+    private static boolean sameStop(double a, double b) {
+        return Double.isNaN(a) ? Double.isNaN(b) : a == b;
     }
 
     // ---------------------------------------------------------------- exits
@@ -1493,13 +1626,18 @@ public final class FollowerSimulator {
 
     /** The new position (its stop_pct: the signal's, else none); returns its id. */
     private long insertPosition(Day day, Pending p, String side, FollowerVenue.Fill fill, double scale) {
+        return insertPosition(day, p, side, fill, scale, p.stopPct());
+    }
+
+    /** As above with the position's stop_pct {@code stopPct} (v28: a pool entry's fitted stop; NaN: none). */
+    private long insertPosition(Day day, Pending p, String side, FollowerVenue.Fill fill, double scale, double stopPct) {
         long id = jdbc.queryForObject("insert into exec.position (tenant_id, broker_account_id, entry_trade_intent_id, "
                         + "strategy_id, underlying, option_side, instrument_token, instrument_key, symbol, quantity_open, "
                         + "average_entry, opened_at, charges, status, sizing_scale, stop_pct) values (?, ?, ?, ?, ?, ?, ?, ?, ?, "
                         + "?, ?, ?, ?, 'OPEN', ?, ?) returning id", Long.class, day.account.tenantId(), day.account.id(),
                 p.intentId(), p.strategyId(), p.underlying(), side, p.token(), p.instrumentKey(), p.symbol(), fill.quantity(),
                 fill.price(), Timestamp.from(fill.at()), buyCharges(day, p, fill), Double.isNaN(scale) ? null : scale,
-                Double.isNaN(p.stopPct()) ? null : p.stopPct());
+                Double.isNaN(stopPct) ? null : stopPct);
         lineStop(day, p, id, side);                // V60: every chart-line position gets its line's index stop (review)
         return id;
     }
@@ -2148,7 +2286,24 @@ public final class FollowerSimulator {
         long positionId = ((Number) pos.get("id")).longValue();
         lineStop(day, p, positionId, (String) pos.get("option_side"));                // V60: the index stop moves first
         double average = ((Number) pos.get("average_entry")).doubleValue();
-        double trigger = average * (1 - p.stopPct() / 100);
+        double moved = p.stopPct();
+        FollowerRisk.Pool pool = risk.pool();
+        if (pool != null && pool.fitsStop() && pool.applies(day.equity)) {
+            // v28 (review 6 Dec 2026: the open positions never past the day's loss limit): a moved stop is never looser
+            // than the day's loss room allows; this position's own stop risk is in the room it may use
+            long held = ((Number) pos.get("quantity_open")).longValue();
+            Object was = pos.get("stop_pct");
+            double room = stopRiskRoom(day) + held * average * stopLossShare(was == null ? Double.NaN
+                    : ((Number) was).doubleValue());
+            double fitted = fitStopToRoom(held, average, moved, risk.orders().stopLimitOffsetPct(), risk.orders().tick(),
+                    room, limit -> charge(day.date, p.underlying(), Side.SELL, limit, held));
+            if (fitted < moved) {
+                log.info("account {} ({}): {} {} RESTOP {} % held to {} % by the day's loss room {}", day.account.id(),
+                        day.account.displayName(), p.strategyId(), p.symbol(), moved, fitted, Math.round(room));
+                moved = fitted;
+            }
+        }
+        double trigger = average * (1 - moved / 100);
         double bid;
         try {
             bid = mark(day.account, pos);
@@ -2162,10 +2317,10 @@ public final class FollowerSimulator {
                     + "the bid %.2f: the old stop is kept", trigger, bid));
         }
         Object oldPct = pos.get("stop_pct");
-        jdbc.update("update exec.position set stop_pct = ? where id = ?", p.stopPct(), positionId);
+        jdbc.update("update exec.position set stop_pct = ? where id = ?", moved, positionId);
         String outcome = restopProtect(day, p, positionId, oldPct);
         log.info("account {} ({}): {} {} stop moved to {} % below entry (RESTOP): {}", day.account.id(),
-                day.account.displayName(), p.strategyId(), p.symbol(), p.stopPct(), outcome);
+                day.account.displayName(), p.strategyId(), p.symbol(), moved, outcome);
         if (outcome != null) {
             return reject(p, "RESTOP_FAILED", outcome);
         }

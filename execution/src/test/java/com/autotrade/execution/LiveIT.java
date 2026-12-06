@@ -73,6 +73,7 @@ class LiveIT {
     private static final String V17 = "../config/risk/follower-risk.v17.yaml";
     private static final String V23 = "../config/risk/follower-risk.v23.yaml";
     private static final String V24 = "../config/risk/follower-risk.v24.yaml";
+    private static final String V28 = "../config/risk/follower-risk.v28.yaml";
     /** The worker's broker rules (16 Nov 2026, A1): ZERODHA's last LIVE entry 15:10, square-off 15:20. */
     private static final BrokerRules RULES = BrokerRules.load(Path.of("..", "config", "brokers", "broker-rules.v1.yaml"));
     private static final int LOT = 65;
@@ -621,6 +622,92 @@ class LiveIT {
             follower.run(a, group, DAY);
             assertThat(intentState(a)).isEqualTo("REJECTED_POOL_LOW_PRIORITY");
         }
+    }
+
+    /**
+     * v28 (user 6 Dec 2026: "If the capital is 1 lac and less - allocate money 100% to any signal if other strategies
+     * generate signals ignore"; "utilize 97% and shouldn't exceed daily stop loss limit", 22 %; "while a position is
+     * open"). Rs 1,00,000 exactly (v25's pool was under Rs 1 L only), day loss limit Rs 22,000: ma-cross's signal takes
+     * 97 % of the capital (14 lots of 65 at ~100), not sized down by the stop-risk cap; its 25 % broker stop would lose
+     * ~26 K, so the stop rests where a fill at its limit loses at most 22 K. oi-burst-cross's signal is refused while it is
+     * open; after ma-cross's exit sells it, wall-break-rider's signal takes the capital again.
+     */
+    @Test
+    void aV28AccountOfOneLakhPutsOneSignalAtATimeOnNinetySevenPercentWithinTheDayLimit() {
+        long group = group();
+        BrokerAccount a = account(group, true, V28, 0, "ma-cross", "oi-burst-cross", "wall-break-rider");
+        jdbc.update("update acct.broker_account set allocated_capital = 100000, daily_loss_limit = 22000 where id = ?",
+                a.id());
+        new LiveStrategies(dataSource).choose(a.id(), FollowerRisk.load(Path.of(V28)),
+                List.of("ma-cross", "oi-burst-cross", "wall-break-rider"));
+        a = new AccountStore(dataSource).byId(a.id()).orElseThrow();
+        long session = signalSession(group);
+        enterWithBudget(group, session, "ma-cross", 0, 50_000);
+        try (BrokerConnections registry = registry()) {
+            FollowerSimulator follower = follower(registry, a);
+            follower.run(a, group, DAY);
+            Map<String, Object> pos = jdbc.queryForMap("select quantity_open, average_entry, stop_pct from exec.position "
+                    + "where broker_account_id = ? and strategy_id = 'ma-cross'", a.id());
+            long quantity = ((Number) pos.get("quantity_open")).longValue();
+            double average = ((Number) pos.get("average_entry")).doubleValue();
+            double stop = ((Number) pos.get("stop_pct")).doubleValue();
+            assertThat(quantity * average).as("97 % of Rs 1 L, whole lots").isBetween(97_000 - LOT * average, 97_000.0);
+            assertThat(stop).as("tighter than the strategy's 25 %, at least the pool's 10 %").isLessThan(25).isGreaterThanOrEqualTo(10);
+            assertThat(quantity * average * FollowerSimulator.lossShare(stop, 5)).as("a fill at the stop's limit")
+                    .isLessThanOrEqualTo(22_000);
+            assertThat(quantity * average * FollowerSimulator.lossShare(stop + 1, 5)).as("not tighter than it needs")
+                    .isGreaterThan(22_000);
+
+            enterWithBudget(group, session, "oi-burst-cross", 1, 250_000);
+            follower.run(a, group, DAY);
+            assertThat(intentState(a)).as("another strategy while one is open").isEqualTo("REJECTED_POOL_MAX_OPEN");
+
+            exit(group, session, 0);
+            follower.run(a, group, DAY);
+            assertThat(jdbc.queryForObject("select count(*) from exec.position where broker_account_id = ? and status = "
+                    + "'OPEN'", Integer.class, a.id())).isZero();
+            enterWithBudget(group, session, "wall-break-rider", 2, 50_000);
+            follower.run(a, group, DAY);
+            assertThat(jdbc.queryForObject("select quantity_open * average_entry from exec.position where "
+                    + "broker_account_id = ? and strategy_id = 'wall-break-rider'", Double.class, a.id()))
+                    .as("sold: the next signal takes the capital again").isGreaterThan(85_000);
+        }
+    }
+
+    /**
+     * v28 review (6 Dec 2026): a LIVE entry fills at the broker's ask (here 103), not the signal's 100 the stop was first
+     * fitted on. The resting stop is fitted again on the fill: the broker's own stop order, filled at its limit, plus the
+     * round trip's charges, loses at most the day's Rs 22,000.
+     */
+    @Test
+    void aV28StopIsFittedAgainOnAFillAboveTheSignal() {
+        kite.depth(KEYS[0], List.of(new Quote.Level(102.5, 65_000)), List.of(new Quote.Level(103.0, 65_000)), 102.8);
+        long group = group();
+        BrokerAccount a = account(group, true, V28, 0, "ma-cross");
+        jdbc.update("update acct.broker_account set allocated_capital = 100000, daily_loss_limit = 22000 where id = ?",
+                a.id());
+        new LiveStrategies(dataSource).choose(a.id(), FollowerRisk.load(Path.of(V28)), List.of("ma-cross"));
+        a = new AccountStore(dataSource).byId(a.id()).orElseThrow();
+        enterWithBudget(group, signalSession(group), "ma-cross", 0, 50_000);
+        try (BrokerConnections registry = registry()) {
+            follower(registry, a).run(a, group, DAY);
+        }
+        Map<String, Object> pos = jdbc.queryForMap("select quantity_open, average_entry, stop_pct, charges from "
+                + "exec.position where broker_account_id = ? and strategy_id = 'ma-cross'", a.id());
+        long quantity = ((Number) pos.get("quantity_open")).longValue();
+        double average = ((Number) pos.get("average_entry")).doubleValue();
+        double stop = ((Number) pos.get("stop_pct")).doubleValue();
+        double buyCharges = ((Number) pos.get("charges")).doubleValue();
+        assertThat(average).as("filled at the broker's ask").isEqualTo(103.0);
+        double trigger = Math.round(average * (1 - stop / 100) / 0.05) * 0.05;
+        double limit = Math.round(trigger * 0.95 / 0.05) * 0.05;
+        assertThat(jdbc.queryForObject("select count(*) from exec.order_execution where broker_account_id = ? and "
+                + "role = 'STOP' and abs(trigger_price - ?) < 0.001", Integer.class, a.id(), trigger))
+                .as("the stop resting at the broker is at that trigger").isPositive();
+        assertThat(quantity * (average - limit) + buyCharges).as("a stop-out, before its own sale charges")
+                .isLessThan(22_000);
+        assertThat(quantity * (average - limit) + buyCharges + 0.005 * quantity * average)
+                .as("not tighter than it needs (0.5 % steps)").isGreaterThan(22_000);
     }
 
     /** V65 (user 1 Dec 2026): an account that trades SENSEX only refuses a NIFTY entry (INDEX_OFF); with NIFTY it buys. */

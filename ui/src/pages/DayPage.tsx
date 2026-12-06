@@ -23,7 +23,7 @@ interface DayAccount {
   plan: DayPlan | null; canEdit: boolean; canSwitchLive: boolean; canStop: boolean; tightenOnly: boolean;
   /** follower-risk v24: a small account's single pool (null: per-strategy shares) */
   pool: { maxRiskPct: number; maxRisk: number; maxOpen: number; lowPriority: string[]; lowPriorityFreePct: number;
-    belowEquity: number } | null;
+    belowEquity: number; atMost?: boolean; fitsStop?: boolean; minStopPct?: number | null } | null;
   /** V65: the indices it trades (null: every index the live set trades) and what the set trades */
   underlyings: string[] | null;
   setIndices: string[];
@@ -175,12 +175,19 @@ function AccountDay({ a, day, admin, onChange }: { a: DayAccount; day: Day; admi
             {" "}{(a.plan.underlyings ?? a.underlyings ?? INDICES).join(", ")}.</p>
             : <p className="text-sm text-warn">No plan for today: this account trades PAPER until you confirm one.</p>}
           <p className="text-xs text-muted">The plan also becomes the account's capital, loss limit and strategies from now on.</p>
-          {a.pool && <p className="rounded border border-accent/40 bg-accent/5 px-2 py-1 text-xs">
-            <b>Small-account pool</b> (capital under {rupees(a.pool.belowEquity)}): the capital is not split between
-            strategies. The first LIVE signal takes what is free, sized so its stop risks at most {rupees(a.pool.maxRisk)}
-            ({a.pool.maxRiskPct} %); at most {a.pool.maxOpen} open
+          {a.pool && (a.pool.fitsStop ? <p className="rounded border border-accent/40 bg-accent/5 px-2 py-1 text-xs"
+            data-testid="pool-full">
+            <b>Small-account pool</b> (capital {a.pool.atMost ? "up to" : "under"} {rupees(a.pool.belowEquity)}): the
+            first signal from any of this account's strategies takes 97 % of the free capital; other signals are ignored
+            while {a.pool.maxOpen === 1 ? "that position is" : `${a.pool.maxOpen} positions are`} open. Its broker stop is
+            set so a stop-out loses no more than what is left of the day's loss limit, so it can sit closer than the
+            strategy's own stop. The entry is sized down only when that stop would be closer than {a.pool.minStopPct} %.
+          </p> : <p className="rounded border border-accent/40 bg-accent/5 px-2 py-1 text-xs">
+            <b>Small-account pool</b> (capital {a.pool.atMost ? "up to" : "under"} {rupees(a.pool.belowEquity)}): the capital
+            is not split between strategies. The first LIVE signal takes what is free, sized so its stop risks at most
+            {" "}{rupees(a.pool.maxRisk)} ({a.pool.maxRiskPct} %); at most {a.pool.maxOpen} open
             {a.pool.lowPriority.length > 0 ? `; ${a.pool.lowPriority.join(", ")} only while ${a.pool.lowPriorityFreePct} % is free` : ""}.
-          </p>}
+          </p>)}
           {changedElsewhere && <p role="status" className="text-xs text-warn">The plan was changed (here or on another
             device): the form now shows it; your unsaved edits were replaced.</p>}
           {a.canEdit ? (
