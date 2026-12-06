@@ -39,11 +39,13 @@ const istClock = (iso: string | null | undefined, seconds = false) => !iso ? "�
 export function targetText(t: ManualTarget): string {
   const last = t.lastResult ? ` · last try: ${t.lastResult}` : "";
   // 25 Nov 2026: a target the admin set from the exit desk says so (the member sees whose it is, and why)
-  const Your = t.byAdmin ? "The admin's target" : "Your target", your = t.byAdmin ? "the admin's target" : "your target";
+  // 6 Dec 2026: the admin's global LIVE target (V72) says it is the global one
+  const Your = t.fromGlobal ? "The admin's global target" : t.byAdmin ? "The admin's target" : "Your target";
+  const your = t.fromGlobal ? "the admin's global target" : t.byAdmin ? "the admin's target" : "your target";
   const why = t.byAdmin && t.adminReason ? ` (admin: ${t.adminReason})` : "";
   switch (t.status) {
-    case "WAITING": return `${t.byAdmin ? "Admin target" : "Target"} +${t.pct} % = ${px(t.price)}: waiting for the bid to reach it${why}`;
-    case "ARMED": return `${t.byAdmin ? "Admin target" : "Target"} ${px(t.price)} reached at ${istClock(t.armedAt)}${t.armedBid != null ? ` (bid ${px(t.armedBid)})` : ""}: `
+    case "WAITING": return `${t.fromGlobal ? "Global admin target" : t.byAdmin ? "Admin target" : "Target"} +${t.pct} % = ${px(t.price)}: waiting for the bid to reach it${why}`;
+    case "ARMED": return `${t.fromGlobal ? "Global admin target" : t.byAdmin ? "Admin target" : "Target"} ${px(t.price)} reached at ${istClock(t.armedAt)}${t.armedBid != null ? ` (bid ${px(t.armedBid)})` : ""}: `
       + `if the bid falls back to ${px(t.price)} everything is sold${last}${why}`;
     case "FIRING": return `Selling at ${your} ${px(t.price)}${t.firedBid != null ? ` (bid ${px(t.firedBid)})` : ""}…`;
     case "SELLING": return `${Your} ${px(t.price)} triggered at ${istClock(t.firedAt)}: the rest is sold at the next try `

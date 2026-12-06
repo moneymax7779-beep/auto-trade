@@ -959,6 +959,173 @@ class AdminDeskIT {
                 new long[] {bobPaper, paper2}))).containsEntry("scope", "BOTH");
     }
 
+    /** A position's target row as stored: pct, status, from_global, by_admin, admin_reason, generation. */
+    private static Map<String, Object> targetRow(long position) {
+        return jdbc.queryForMap("select target_pct::float8 pct, status, from_global, by_admin, admin_reason, generation from "
+                + "exec.position_target where position_id = ?", position);
+    }
+
+    /**
+     * The admin's global first target for LIVE accounts (V72; user 6 Dec 2026: "I should be able to set for global for live
+     * accounts", PAPER keeps its strategies' exits; answers: % of the entry premium, the lock, the whole position, open and
+     * new positions, a per-position target wins, only the platform admin). PAPER only: no broker is called, the watcher's
+     * sales go to an exiter that fails the test if it is ever asked.
+     */
+    @Test
+    @SuppressWarnings("unchecked")
+    void theGlobalLiveTargetLocksEveryLivePositionOpenAndNewAndAPositionsOwnTargetWins() throws Exception {
+        jdbc.update("delete from exec.position_target");
+        jdbc.update("update exec.global_live_target set target_pct = null, reason = null where id");
+        com.autotrade.execution.PositionTargets targets = new com.autotrade.execution.PositionTargets(dataSource);
+        com.autotrade.execution.PositionTargets.Exiter never = (account, position, audit) -> {
+            throw new AssertionError("no sale was due: position " + position);
+        };
+        AccountStore store = new AccountStore(dataSource);
+        long auditBefore = jdbc.queryForObject("select coalesce(max(id), 0) from exec.audit_log", Long.class);
+        try {
+            long live1 = position(aliceTenant, kite1, aliceGroup, "LIVE", 100);
+            long live2 = position(aliceTenant, kite2, aliceGroup, "LIVE", 200);
+            long own = position(aliceTenant, kite1, aliceGroup, "LIVE", 50);
+            long dry = position(aliceTenant, kite2, aliceGroup, "DRY_RUN", 60);
+            long paper = position(bobTenant, bobPaper, bobGroup, "PAPER", 80);
+            targets.set(store.byId(kite1).orElseThrow(), own, 10, "kc-alice");     // the trader's own target first
+            AdminDeskController desk = desk();
+
+            // off by default; only the platform admin; a reason and a valid % to set it; no typed phrase
+            assertThat(desk.globalTarget("kc-admin")).containsEntry("on", false).containsEntry("holding", 0L);
+            assertThat(targets.applyGlobal()).isEmpty();
+            assertThat(code(() -> desk.globalTarget("kc-alice"))).isEqualTo(403);
+            assertThat(code(() -> desk.setGlobalTarget("kc-alice", new AdminDeskController.GlobalTarget(20.0, true,
+                    "r")))).isEqualTo(403);
+            assertThat(code(() -> desk.setGlobalTarget("kc-admin", new AdminDeskController.GlobalTarget(20.0, true,
+                    " ")))).isEqualTo(400);
+            assertThat(code(() -> desk.setGlobalTarget("kc-admin", new AdminDeskController.GlobalTarget(0.0, true,
+                    "r")))).isEqualTo(400);
+            assertThat(code(() -> desk.setGlobalTarget("kc-admin", new AdminDeskController.GlobalTarget(1001.0, true,
+                    "r")))).isEqualTo(400);
+            // review 6 Dec 2026: "on" without a % is refused, never read as off
+            assertThat(code(() -> desk.setGlobalTarget("kc-admin", new AdminDeskController.GlobalTarget(null, true,
+                    "r")))).isEqualTo(400);
+            assertThat(code(() -> desk.setGlobalTarget("kc-admin", new AdminDeskController.GlobalTarget(null, null,
+                    "r")))).isEqualTo(400);
+            assertThat(targets.global().on()).isFalse();
+
+            // on at 20 %: every open LIVE position without a target of its own, as the admin's, with the reason
+            Map<String, Object> on = desk.setGlobalTarget("kc-admin", new AdminDeskController.GlobalTarget(20.0, true,
+                    "lock gains on real money"));
+            assertThat(on).containsEntry("on", true).containsEntry("pct", 20.0).containsEntry("holding", 2L)
+                    .containsEntry("changedNow", 2);
+            for (long p : new long[] {live1, live2}) {
+                assertThat(targetRow(p)).containsEntry("pct", 20.0).containsEntry("status", "WAITING")
+                        .containsEntry("from_global", true).containsEntry("by_admin", true)
+                        .containsEntry("admin_reason", "lock gains on real money");
+            }
+            assertThat(targets.view(live1).orElseThrow().price()).isEqualTo(120.0);    // % of the entry premium
+            assertThat(targets.view(live1).orElseThrow().toMap()).containsEntry("fromGlobal", true);
+            assertThat(targetRow(own)).as("its own target wins").containsEntry("pct", 10.0).containsEntry("from_global",
+                    false);
+            assertThat(jdbc.queryForObject("select count(*) from exec.position_target where position_id in (?, ?)",
+                    Integer.class, dry, paper)).as("PAPER and DRY_RUN keep their strategies' exits").isZero();
+            assertThat(told).anyMatch(t -> t.startsWith("TARGET ALICE-KITE|lock gains on real money|")
+                    && t.contains("global first target +20 % = 120.00"));
+            assertThat(jdbc.queryForObject("select count(*) from exec.audit_log where action = 'ADMIN_GLOBAL_TARGET'",
+                    Integer.class)).isEqualTo(2);                                    // one per account touched
+            assertThat(desk.notices("kc-alice")).as("alice's in-app notice, with the reason")
+                    .filteredOn(n -> "TARGET_SET".equals(n.get("action"))).hasSize(2)
+                    .allSatisfy(n -> assertThat(n).containsEntry("reason", "lock gains on real money")
+                            .extractingByKey("positions").asString().contains("global first target +20 % = "));
+            assertThat(jdbc.queryForObject("select count(*) from exec.audit_log where action = 'GLOBAL_LIVE_TARGET' and "
+                    + "actor = 'kc-admin'", Integer.class)).isGreaterThanOrEqualTo(1);
+
+            // a LIVE position opened later gets it at the watcher's next look; nothing is sold without a bid
+            long later = position(aliceTenant, kite2, aliceGroup, "LIVE", 40);
+            targets.watch(never);
+            assertThat(targetRow(later)).containsEntry("pct", 20.0).containsEntry("from_global", true)
+                    .containsEntry("status", "WAITING");
+            targets.watch(never);                                                    // once: the same row, the same generation
+            assertThat(targetRow(later)).containsEntry("generation", 1);
+
+            // a person removes the target on one position: it stays without one, whatever the global target does next
+            assertThat(targets.clear(store.byId(kite1).orElseThrow(), live1, "kc-alice")).isTrue();
+            // the same % on another, set by its trader: it becomes the position's own, the lock kept as it stands
+            jdbc.update("update exec.position_target set status = 'ARMED', armed_at = now(), armed_bid = 241, armed_price = "
+                    + "240, armed_entry = 200 where position_id = ?", live2);
+            targets.set(store.byId(kite2).orElseThrow(), live2, 20, "kc-alice");
+            assertThat(targetRow(live2)).containsEntry("status", "ARMED").containsEntry("from_global", false)
+                    .containsEntry("by_admin", false);
+            // a sale that has begun on the later one
+            jdbc.update("update exec.position_target set status = 'SELLING', next_try_at = now() + interval '1 hour' where "
+                    + "position_id = ?", later);
+            long fresh = position(aliceTenant, kite1, aliceGroup, "LIVE", 300);
+            targets.applyGlobal();
+            jdbc.update("update exec.position_target set status = 'ARMED', armed_at = now(), armed_bid = 361, armed_price = "
+                    + "360, armed_entry = 300 where position_id = ?", fresh);
+
+            // the same % with a new reason: only the reason changes, an armed lock stays armed
+            desk.setGlobalTarget("kc-admin", new AdminDeskController.GlobalTarget(20.0, true, "still locking"));
+            assertThat(targetRow(fresh)).containsEntry("status", "ARMED").containsEntry("admin_reason", "still locking");
+
+            // a new %: positions on the global target start over from it; a sale under way, its own targets: untouched
+            Map<String, Object> changed = desk.setGlobalTarget("kc-admin", new AdminDeskController.GlobalTarget(30.0, null,
+                    "wider"));
+            assertThat(changed).containsEntry("pct", 30.0).containsEntry("changedNow", 1);
+            assertThat(targetRow(fresh)).containsEntry("pct", 30.0).containsEntry("status", "WAITING")
+                    .containsEntry("admin_reason", "wider");
+            assertThat(targets.view(fresh).orElseThrow().price()).isEqualTo(390.0);
+            assertThat(targetRow(later)).containsEntry("pct", 20.0).containsEntry("status", "SELLING");
+            assertThat(targetRow(live1)).containsEntry("status", "CLEARED").containsEntry("from_global", false);
+            assertThat(targetRow(live2)).containsEntry("pct", 20.0).containsEntry("from_global", false);
+            assertThat(targetRow(own)).containsEntry("pct", 10.0);
+            // review 6 Dec 2026: the restarted position's members see it in the app too
+            assertThat(desk.notices("kc-alice")).anySatisfy(n -> assertThat(n).containsEntry("action", "TARGET_SET")
+                    .containsEntry("reason", "wider").extractingByKey("positions").asString()
+                    .contains("global first target +30 % = 390.00"));
+
+            // off: removed from the positions on it, except the sale under way; on again: back on them, at the new %
+            Map<String, Object> off = desk.setGlobalTarget("kc-admin", new AdminDeskController.GlobalTarget(null, false,
+                    null));
+            assertThat(off).containsEntry("on", false).containsEntry("changedNow", 1);
+            assertThat(targetRow(fresh)).containsEntry("status", "CLEARED").containsEntry("from_global", true);
+            assertThat(desk.notices("kc-alice")).anySatisfy(n -> assertThat(n).containsEntry("action", "TARGET_CLEARED")
+                    .extractingByKey("positions").asString().contains("global first target removed"));
+            assertThat(targetRow(later)).containsEntry("status", "SELLING");
+            targets.watch(never);
+            assertThat(targetRow(fresh)).containsEntry("status", "CLEARED");
+            desk.setGlobalTarget("kc-admin", new AdminDeskController.GlobalTarget(25.0, true, "back on"));
+            assertThat(targetRow(fresh)).containsEntry("pct", 25.0).containsEntry("status", "WAITING");
+            assertThat(targetRow(live1)).as("removed by its trader: stays removed").containsEntry("status", "CLEARED");
+            assertThat(desk.globalTarget("kc-admin")).containsEntry("pct", 25.0).containsEntry("reason", "back on");
+
+            // review 6 Dec 2026: the watcher applying it at the same time never takes a position away from what the
+            // members are told (the change and its application hold the setting's row)
+            java.util.concurrent.atomic.AtomicBoolean stop = new java.util.concurrent.atomic.AtomicBoolean();
+            Thread watcher = Thread.ofVirtual().start(() -> {
+                while (!stop.get()) {
+                    targets.applyGlobal();
+                }
+            });
+            try {
+                for (int i = 0; i < 5; i++) {
+                    told.clear();
+                    int round = i;
+                    double pct = 40 + i;
+                    Map<String, Object> raced = desk.setGlobalTarget("kc-admin", new AdminDeskController.GlobalTarget(pct,
+                            true, "race " + i));
+                    assertThat(raced).as("round %d", i).containsEntry("changedNow", 1);
+                    assertThat(told).as("round %d", i).anyMatch(t -> t.contains("global first target +" + (40 + round) + " %"));
+                }
+            } finally {
+                stop.set(true);
+                watcher.join();
+            }
+        } finally {
+            jdbc.update("update exec.global_live_target set target_pct = null, reason = null where id");
+            jdbc.update("delete from exec.position_target");
+            jdbc.update("delete from exec.audit_log where id > ?", auditBefore);   // the other tests' notices start clean
+            told.clear();
+        }
+    }
+
     private static AdminDeskController.Targets targets(String scope, Double pct, String confirm, long[]... positions) {
         List<AdminDeskController.BatchPosition> list = new ArrayList<>();
         for (long[] p : positions) {

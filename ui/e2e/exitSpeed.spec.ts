@@ -206,6 +206,7 @@ test("Exit desk: Exit everything stops nothing by default and needs no typed rea
         positions: [desk(1, "ZERODHA-1", 87, 390), desk(21, "KOTAK-21", 210, 130)] }));
     }
     if (p === "/api/sessions/open-positions") return route.fulfill(json([]));
+    if (p === "/api/execution/admin/global-target") return route.fulfill(json({ pct: null, on: false, generation: 0, holding: 0, changedNow: 0 }));
     if (p === "/api/alerts") return route.fulfill(json({ active: [], telegram: true }));
     return route.fulfill({ status: 404, contentType: "text/plain", body: "not mocked" });
   });
