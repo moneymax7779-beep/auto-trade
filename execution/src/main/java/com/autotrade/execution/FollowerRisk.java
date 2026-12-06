@@ -51,9 +51,25 @@ public record FollowerRisk(String version, CapitalLimits limits, int maxOpenPosi
      * strategy ({@code pool.low_priority}) enters only while at least {@code lowPriorityFreePct} % of the equity is free
      * ({@code pool.low_priority_free_pct}). Pool entries take no adds. Every other check (daily loss, stop-risk cap,
      * capital, broker funds, liquidity, the strategy's own ceilings) still applies.
+     * <p>
+     * v28 (user 6 Dec 2026: "If the capital is 1 lac and less - allocate money 100% to any signal if other strategies
+     * generate signals ignore"; then "utilize 97% and shouldn't exceed daily stop loss limit ... any open position or all
+     * positions daily loss limit shouldn't exceed 22%", and "while a position is open"): {@code atMost}
+     * ({@code pool.at_most_equity} in place of below_equity): the pool applies at its limit too (Rs 1,00,000 itself).
+     * {@code minStopPct} ({@code pool.fit_stop_to_daily_loss: true} with {@code pool.min_stop_pct}; NaN = off): an entry is
+     * not sized down by the stop-risk cap; its resting broker stop is set instead where a fill at the stop's limit loses at
+     * most the day's loss room (the cap less the open positions' stop risk and today's realised loss), never looser than the
+     * strategy's own stop. Only when that stop would be tighter than {@code minStopPct} is the entry sized down, to what
+     * fits with a stop at {@code minStopPct}.
      */
     public record Pool(double belowEquity, double maxRiskPct, int maxOpen, java.util.Set<String> lowPriority,
-                       double lowPriorityFreePct) {
+                       double lowPriorityFreePct, boolean atMost, double minStopPct) {
+
+        /** A v24-v25 pool: under below_equity, sized by its risk cap. */
+        public Pool(double belowEquity, double maxRiskPct, int maxOpen, java.util.Set<String> lowPriority,
+                    double lowPriorityFreePct) {
+            this(belowEquity, maxRiskPct, maxOpen, lowPriority, lowPriorityFreePct, false, Double.NaN);
+        }
 
         public Pool {
             if (!(belowEquity > 0) || !(maxRiskPct > 0 && maxRiskPct <= 100) || maxOpen < 1
@@ -61,12 +77,20 @@ public record FollowerRisk(String version, CapitalLimits limits, int maxOpenPosi
                 throw new IllegalArgumentException("pool: below_equity > 0, max_risk_pct in (0, 100], max_open >= 1, "
                         + "low_priority_free_pct in [0, 100]");
             }
+            if (!Double.isNaN(minStopPct) && !(minStopPct > 0 && minStopPct < 100)) {
+                throw new IllegalArgumentException("pool.min_stop_pct must be in (0, 100), not " + minStopPct);
+            }
             lowPriority = java.util.Set.copyOf(lowPriority);
         }
 
         /** True when an account of this equity trades from the pool. */
         public boolean applies(double equity) {
-            return equity > 0 && equity < belowEquity;
+            return equity > 0 && (atMost ? equity <= belowEquity : equity < belowEquity);
+        }
+
+        /** v28: true when a pool entry's broker stop is fitted to the day's loss room instead of the entry sized down. */
+        public boolean fitsStop() {
+            return !Double.isNaN(minStopPct);
         }
     }
 
@@ -143,6 +167,11 @@ public record FollowerRisk(String version, CapitalLimits limits, int maxOpenPosi
         }
         if (fillLiveAllocation && live == null) {
             throw new IllegalArgumentException("live.fill_allocation needs a live section");
+        }
+        if (pool != null && pool.fitsStop() && (Double.isNaN(maxStopRiskPct) || orders == null)) {
+            // v28: the fitted stop is fitted to the stop-risk cap's room, and the stop-limit offset is the orders'
+            throw new IllegalArgumentException("pool.fit_stop_to_daily_loss needs capital.max_stop_risk_pct_of_daily_loss "
+                    + "and the orders section");
         }
         strategyLimits = strategyLimits == null ? StrategyLimits.NONE : strategyLimits;
         if (!strategyLimits.maxLots().isEmpty() && live == null) {
@@ -224,12 +253,22 @@ public record FollowerRisk(String version, CapitalLimits limits, int maxOpenPosi
 
     /** v24: the small-account pool; null when the file has no {@code pool.below_equity}. */
     private static Pool pool(ThresholdConfig c) {
-        if (!c.has("pool.below_equity")) {
+        boolean below = c.has("pool.below_equity"), atMost = c.has("pool.at_most_equity");
+        if (!below && !atMost) {
             return null;
         }
-        return new Pool(c.getDouble("pool.below_equity"), c.getDouble("pool.max_risk_pct"), c.getInt("pool.max_open"),
+        if (below && atMost) {
+            throw new IllegalArgumentException("pool: below_equity or at_most_equity, not both");
+        }
+        boolean fit = c.has("pool.fit_stop_to_daily_loss") && c.getBoolean("pool.fit_stop_to_daily_loss");
+        if (fit != c.has("pool.min_stop_pct")) {
+            throw new IllegalArgumentException("pool.fit_stop_to_daily_loss: true goes with pool.min_stop_pct");
+        }
+        return new Pool(c.getDouble(atMost ? "pool.at_most_equity" : "pool.below_equity"), c.getDouble("pool.max_risk_pct"),
+                c.getInt("pool.max_open"),
                 c.has("pool.low_priority") ? names(c.get("pool.low_priority")) : java.util.Set.of(),
-                c.has("pool.low_priority_free_pct") ? c.getDouble("pool.low_priority_free_pct") : 0);
+                c.has("pool.low_priority_free_pct") ? c.getDouble("pool.low_priority_free_pct") : 0, atMost,
+                fit ? c.getDouble("pool.min_stop_pct") : Double.NaN);
     }
 
     /** v22: {@code live.max_lots} and {@code capital.strategy_daily_loss}, by strategy id. */

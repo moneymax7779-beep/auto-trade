@@ -239,6 +239,10 @@ class DayPlanController {
             pool.put("lowPriority", List.copyOf(new TreeSet<>(risk.pool().lowPriority())));
             pool.put("lowPriorityFreePct", risk.pool().lowPriorityFreePct());
             pool.put("belowEquity", risk.pool().belowEquity());
+            pool.put("atMost", risk.pool().atMost());                                   // v28: Rs 1 L itself too
+            // v28: the entry takes 97 % of the free capital and its broker stop is fitted to the day's loss limit
+            pool.put("fitsStop", risk.pool().fitsStop());
+            pool.put("minStopPct", risk.pool().fitsStop() ? risk.pool().minStopPct() : null);
             m.put("pool", pool);
         } else {
             m.put("pool", null);

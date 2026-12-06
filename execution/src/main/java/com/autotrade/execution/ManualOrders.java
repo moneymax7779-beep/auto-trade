@@ -271,7 +271,9 @@ public final class ManualOrders {
         try {
             FollowerRisk risk = FollowerRisk.load(java.nio.file.Path.of(account.riskFile()));
             if (risk.pool() != null && risk.pool().applies(capital)) {
-                riskPct = risk.pool().maxRiskPct();
+                // v28: a pool fitted to the day's loss: a manual buy (its fixed 25 % stop) risks at most the day's limit
+                riskPct = risk.pool().fitsStop() ? Math.min(risk.pool().maxRiskPct(), risk.limits().dailyLossPct())
+                        : risk.pool().maxRiskPct();
                 sizing = "the small-account pool: " + riskPct + " % of the capital at the stop";
             }
         } catch (RuntimeException e) {
