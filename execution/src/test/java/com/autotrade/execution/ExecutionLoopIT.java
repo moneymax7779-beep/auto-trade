@@ -21,6 +21,7 @@ import org.testcontainers.postgresql.PostgreSQLContainer;
 import org.testcontainers.utility.DockerImageName;
 
 import com.autotrade.account.AccountStore;
+import com.autotrade.account.BrokerAccount;
 import com.autotrade.account.BrokerType;
 import com.autotrade.account.EquityMode;
 import com.autotrade.account.TradeMode;
@@ -980,12 +981,13 @@ class ExecutionLoopIT {
     }
 
     /**
-     * User 6 Dec 2026: an exit waited for the account's whole running turn (reconciliation, stop checks, marks, entries).
-     * Now the turn sees the waiting exit at its next safe point and gives the lane up; here a lane task that checks the
-     * flag as a turn does stands for the turn.
+     * User 6 Dec 2026: an exit waited for the account's whole running turn (reconciliation, stop checks, marks, entries);
+     * the turn then gave the lane up at its next safe point. Since 7 Dec 2026 a person's exit does not wait for the lane
+     * at all: here the running turn never gives it up and the exit sells anyway. A lane exit (another worker's lease, a
+     * manual exit's lane step) still makes a starting turn yield (below).
      */
     @Test
-    void aRunningTurnSeesTheWaitingExitAndGivesTheLaneUp() throws Exception {
+    void aRunningTurnNeedNotGiveTheLaneUpForAnExit() throws Exception {
         LocalDate today = LocalDate.now(ZoneId.of("Asia/Kolkata"));
         Kite k = enteredKiteFollower("val", today);
         QuoteSource none = (d, u, t, at) -> Double.NaN;
@@ -993,24 +995,29 @@ class ExecutionLoopIT {
             loop.tick(today, 20_000);
             long position = jdbc.queryForObject("select id from exec.position where broker_account_id = ? and status = "
                     + "'OPEN'", Long.class, k.follower());
-            java.util.concurrent.atomic.AtomicLong saw = new java.util.concurrent.atomic.AtomicLong();
+            java.util.concurrent.atomic.AtomicBoolean yielded = new java.util.concurrent.atomic.AtomicBoolean();
+            java.util.concurrent.atomic.AtomicBoolean end = new java.util.concurrent.atomic.AtomicBoolean();
             java.util.concurrent.CountDownLatch busy = new java.util.concurrent.CountDownLatch(1);
-            loop.onLane(k.follower(), () -> {                       // a long turn: yields as soon as an exit waits
+            java.util.concurrent.Future<?> turn = loop.onLane(k.follower(), () -> {   // a long turn that would yield
                 busy.countDown();
                 long until = System.nanoTime() + 20_000_000_000L;
-                while (!loop.exitWaiting(k.follower()) && System.nanoTime() < until) {
+                while (!end.get() && System.nanoTime() < until) {
+                    if (loop.exitWaiting(k.follower())) {
+                        yielded.set(true);
+                        return;
+                    }
                     java.util.concurrent.locks.LockSupport.parkNanos(5_000_000);
                 }
-                saw.set(System.nanoTime());
             });
-            busy.await(5, java.util.concurrent.TimeUnit.SECONDS);
+            assertThat(busy.await(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
             long asked = System.nanoTime();
             List<String> lines = loop.exitPosition(k.follower(), position, "kc-val", today, null, false, Map.of(), null);
             long tookMs = (System.nanoTime() - asked) / 1_000_000;
-            assertThat(saw.get()).as("the turn saw the exit").isPositive();
-            assertThat((saw.get() - asked) / 1_000_000).as("ms until the turn saw it").isLessThan(500);
             assertThat(lines).singleElement().asString().contains("1300 sold");
             assertThat(tookMs).as("ms: not the turn's 20 s").isLessThan(5_000);
+            assertThat(yielded.get()).as("the turn was never asked to give the lane up").isFalse();
+            end.set(true);
+            turn.get(10, java.util.concurrent.TimeUnit.SECONDS);
             assertThat(loop.exitWaiting(k.follower())).isFalse();
 
             // a turn that starts while an exit waits reads and sends nothing (the exit has the lane)
@@ -1019,6 +1026,208 @@ class ExecutionLoopIT {
                     .run(new AccountStore(dataSource).byId(k.follower()).orElseThrow(), k.group(), today);
             assertThat(quiet.reasons()).containsEntry("YIELDED_TO_EXIT", 1);
             assertThat(quiet.executed() + quiet.rejected() + quiet.skipped()).isZero();
+        } finally {
+            jdbc.update("update acct.copy_group set enabled = false where id = ?", k.group());
+        }
+    }
+
+    /**
+     * User 7 Dec 2026 ("exit has become dead slow ... no exception to this, we are losing money"): myzerodha's exit waited
+     * 289 s behind its account's turn. A person's exit now runs on its own thread: here the account's lane is held by a
+     * "turn" that never yields, and the exit still sells at once (the Kite simulator of a DRY_RUN account: nothing real).
+     */
+    @Test
+    void aPersonsExitSellsWhileTheAccountsTurnIsStuck() throws Exception {
+        LocalDate today = LocalDate.now(ZoneId.of("Asia/Kolkata"));
+        Kite k = enteredKiteFollower("wes", today);
+        QuoteSource none = (d, u, t, at) -> Double.NaN;
+        try (ExecutionLoop loop = new ExecutionLoop(dataSource, "t-wes", "SET-wes", "worker-W", k.costs(), none, 1e9)) {
+            loop.tick(today, 20_000);
+            long position = jdbc.queryForObject("select id from exec.position where broker_account_id = ? and status = "
+                    + "'OPEN'", Long.class, k.follower());
+            java.util.concurrent.CountDownLatch busy = new java.util.concurrent.CountDownLatch(1);
+            java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+            java.util.concurrent.Future<?> stuck = loop.onLane(k.follower(), () -> {   // a turn that never yields
+                busy.countDown();
+                try {
+                    release.await(60, java.util.concurrent.TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            assertThat(busy.await(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            long asked = System.nanoTime();
+            List<String> lines = loop.exitPosition(k.follower(), position, "kc-wes", today, null, false, Map.of(), null);
+            long tookMs = (System.nanoTime() - asked) / 1_000_000;
+            assertThat(lines).singleElement().asString().contains("1300 sold");
+            assertThat(tookMs).as("ms, with the lane held the whole time").isLessThan(3_000);
+            assertThat(stuck.isDone()).as("the turn is still stuck").isFalse();
+            assertThat(positionState(k.follower())).isEqualTo("CLOSED:TRADER_EXIT");
+            String audit = jdbc.queryForObject("select detail::text from exec.audit_log where broker_account_id = ? and "
+                    + "action = 'POSITION_EXIT'", String.class, k.follower());
+            assertThat(audit).contains("\"path\": \"exit thread\"").contains("\"sent_ms\"");
+            release.countDown();
+            stuck.get(5, java.util.concurrent.TimeUnit.SECONDS);
+            loop.tick(today, 20_000);                              // the next turn: nothing left to sell, nothing breaks
+            assertThat(jdbc.queryForObject("select count(*) from exec.order_execution where broker_account_id = ? and "
+                    + "role = 'EMERGENCY_EXIT'", Integer.class, k.follower())).isEqualTo(1);
+        } finally {
+            jdbc.update("update acct.copy_group set enabled = false where id = ?", k.group());
+        }
+    }
+
+    /** User 7 Dec 2026: four clicks on myzerodha's Exit queued four exits. Clicks at the same moment sell once. */
+    @Test
+    void clicksAtTheSameMomentSellOnce() throws Exception {
+        LocalDate today = LocalDate.now(ZoneId.of("Asia/Kolkata"));
+        Kite k = enteredKiteFollower("xan", today);
+        QuoteSource none = (d, u, t, at) -> Double.NaN;
+        try (ExecutionLoop loop = new ExecutionLoop(dataSource, "t-xan", "SET-xan", "worker-X", k.costs(), none, 1e9)) {
+            loop.tick(today, 20_000);
+            long position = jdbc.queryForObject("select id from exec.position where broker_account_id = ? and status = "
+                    + "'OPEN'", Long.class, k.follower());
+            java.util.concurrent.ExecutorService clicks = java.util.concurrent.Executors.newFixedThreadPool(4);
+            java.util.concurrent.CountDownLatch go = new java.util.concurrent.CountDownLatch(1);
+            List<java.util.concurrent.Future<List<String>>> answers = new java.util.ArrayList<>();
+            for (int i = 0; i < 4; i++) {
+                answers.add(clicks.submit(() -> {
+                    go.await();
+                    return loop.exitPosition(k.follower(), position, "kc-xan", today, null, false, Map.of(), null);
+                }));
+            }
+            go.countDown();
+            List<String> all = new java.util.ArrayList<>();
+            for (java.util.concurrent.Future<List<String>> a : answers) {
+                all.addAll(a.get(60, java.util.concurrent.TimeUnit.SECONDS));
+            }
+            clicks.shutdown();
+            assertThat(all).anyMatch(l -> l.contains("1300 sold"));
+            assertThat(jdbc.queryForObject("select coalesce(sum(quantity_filled), 0) from exec.order_execution where "
+                    + "broker_account_id = ? and role = 'EMERGENCY_EXIT'", Long.class, k.follower()))
+                    .as("sold once").isEqualTo(1300L);
+            assertThat(positionState(k.follower())).isEqualTo("CLOSED:TRADER_EXIT");
+        } finally {
+            jdbc.update("update acct.copy_group set enabled = false where id = ?", k.group());
+        }
+    }
+
+    /**
+     * User 7 Dec 2026, Ravali's 09:24 exit: Kotak's order book could not be read, the LIVE guard sent nothing (NOT_SENT),
+     * and nothing tried again; it was sold by hand 3 minutes later. A person's exit now tries again: here the first sale is
+     * not sent (the venue says what the guard said), the second sells. The turn's own flatten still tries once.
+     */
+    @Test
+    void anExitThatWasNotSentIsTriedAgain() throws Exception {
+        LocalDate today = LocalDate.now(ZoneId.of("Asia/Kolkata"));
+        Kite k = enteredKiteFollower("yen", today);
+        QuoteSource none = (d, u, t, at) -> Double.NaN;
+        try (ExecutionLoop loop = new ExecutionLoop(dataSource, "t-yen", "SET-yen", "worker-Y", k.costs(), none, 1e9)) {
+            loop.tick(today, 20_000);
+            BrokerAccount account = new AccountStore(dataSource).byId(k.follower()).orElseThrow();
+            FollowerRisk risk = FollowerRisk.load(Path.of(account.riskFile()));
+            FollowerVenue real = loop.connections().route(account, risk).venue();
+            java.util.concurrent.atomic.AtomicInteger notSent = new java.util.concurrent.atomic.AtomicInteger(1);
+            FollowerVenue flaky = (FollowerVenue) java.lang.reflect.Proxy.newProxyInstance(FollowerVenue.class
+                    .getClassLoader(), new Class<?>[] {FollowerVenue.class}, (proxy, method, args) -> {
+                        if (method.getName().equals("execute") && notSent.getAndDecrement() > 0) {
+                            return FollowerVenue.Fill.none("NOT_SENT", "LIVE guard: the order book could not be read, "
+                                    + "F1X1 not sent: GET /quick/user/orders timed out", Instant.now());
+                        }
+                        try {
+                            return method.invoke(real, args);
+                        } catch (java.lang.reflect.InvocationTargetException e) {
+                            throw e.getCause();
+                        }
+                    });
+            long position = jdbc.queryForObject("select id from exec.position where broker_account_id = ? and status = "
+                    + "'OPEN'", Long.class, k.follower());
+
+            // the turn's own flatten (no retries): one try, the rest keeps its stop
+            List<String> once = new FollowerSimulator(dataSource, k.costs(), risk, flaky, none)
+                    .flatten(account, today, p -> 100.0, "TRADER_EXIT", position);
+            assertThat(once).singleElement().asString().contains("0 of 1300 sold (NOT_SENT LIVE guard: the order book "
+                    + "could not be read").contains("1300 stay open");
+
+            // a person's exit: tried again, sold
+            notSent.set(1);
+            List<Long> pauses = new java.util.concurrent.CopyOnWriteArrayList<>();
+            List<String> lines = new FollowerSimulator(dataSource, k.costs(), risk, flaky, none)
+                    .asExit(java.time.Duration.ofSeconds(5), java.time.Duration.ofSeconds(10)).exitPause(pauses::add)
+                    .flatten(account, today, p -> new FollowerSimulator.ExitPrice(100, "given", null), "TRADER_EXIT",
+                            position, null, Map.of());
+            assertThat(lines).singleElement().asString().contains("1300 sold at").endsWith("(2 tries)");
+            assertThat(pauses).containsExactly(250L);
+            assertThat(positionState(k.follower())).isEqualTo("CLOSED:TRADER_EXIT");
+            assertThat(jdbc.queryForObject("select detail->'tries'->>'NIFTY 23100 PE' from exec.audit_log where "
+                    + "broker_account_id = ? and action = 'POSITION_EXIT' order by id desc limit 1", String.class,
+                    k.follower())).isEqualTo("2");
+        } finally {
+            jdbc.update("update acct.copy_group set enabled = false where id = ?", k.group());
+        }
+    }
+
+    /**
+     * User 7 Dec 2026: with exits beside the turn, the turn's account-wide steps and the reconciliation's verdict must not
+     * act on what an exit is selling. A reconciliation whose broker read saw an exit run is skipped (nothing judged, no
+     * kill); one that starts while an exit runs is skipped; the turn's stop checks wait for the next turn.
+     */
+    @Test
+    void theReconciliationAndTheTurnsStopChecksStandAsideWhileAnExitRuns() throws Exception {
+        LocalDate today = LocalDate.now(ZoneId.of("Asia/Kolkata"));
+        Kite k = enteredKiteFollower("zed", today);
+        QuoteSource none = (d, u, t, at) -> Double.NaN;
+        try (ExecutionLoop loop = new ExecutionLoop(dataSource, "t-zed", "SET-zed", "worker-Z", k.costs(), none, 1e9)) {
+            loop.tick(today, 20_000);
+            BrokerAccount account = new AccountStore(dataSource).byId(k.follower()).orElseThrow();
+            FollowerRisk risk = FollowerRisk.load(Path.of(account.riskFile()));
+            com.autotrade.broker.BrokerConnection real = loop.connections().route(account, risk).connection();
+            ExitGate gate = new ExitGate();
+            // the broker shows the account flat (as right after an exit's fill) and an exit runs during the read
+            com.autotrade.broker.BrokerConnection flatDuringExit = (com.autotrade.broker.BrokerConnection)
+                    java.lang.reflect.Proxy.newProxyInstance(com.autotrade.broker.BrokerConnection.class.getClassLoader(),
+                            new Class<?>[] {com.autotrade.broker.BrokerConnection.class}, (proxy, method, args) -> {
+                                if (method.getName().equals("positions")) {
+                                    assertThat(gate.enterExit(java.time.Duration.ofSeconds(1))).isTrue();
+                                    gate.leaveExit();
+                                    return List.of();
+                                }
+                                try {
+                                    return method.invoke(real, args);
+                                } catch (java.lang.reflect.InvocationTargetException e) {
+                                    throw e.getCause();
+                                }
+                            });
+            BrokerReconciler reconciler = new BrokerReconciler(dataSource, k.costs());
+            int kills = jdbc.queryForObject("select count(*) from exec.kill_switch", Integer.class);
+            for (int i = 0; i < 3; i++) {                         // a difference seen twice would engage the kill switch
+                BrokerReconciler.Check c = reconciler.check(account, flatDuringExit, gate);
+                assertThat(c.skipped()).isEqualTo("an exit ran during the check");
+            }
+            assertThat(jdbc.queryForObject("select count(*) from exec.kill_switch", Integer.class)).isEqualTo(kills);
+
+            // an exit running now: the check does not even read; the turn's stop checks wait (WAITS_FOR_EXIT)
+            java.util.concurrent.CountDownLatch inExit = new java.util.concurrent.CountDownLatch(1);
+            java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(1);
+            Thread exit = Thread.ofPlatform().start(() -> {
+                gate.enterExit(java.time.Duration.ofSeconds(1));
+                inExit.countDown();
+                try {
+                    done.await(30, java.util.concurrent.TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                } finally {
+                    gate.leaveExit();
+                }
+            });
+            assertThat(inExit.await(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            assertThat(reconciler.check(account, flatDuringExit, gate).skipped()).isEqualTo("an exit runs on the account");
+            FollowerSimulator.DayResult turn = new FollowerSimulator(dataSource, k.costs(), risk,
+                    loop.connections().route(account, risk).venue(), none).exitGate(gate).run(account, k.group(), today);
+            assertThat(turn.reasons()).containsKey("WAITS_FOR_EXIT");
+            done.countDown();
+            exit.join(5_000);
+            assertThat(gate.exitsRunning()).isFalse();
+            assertThat(reconciler.check(account, real, gate).skipped()).as("no exit: judged").isNull();
         } finally {
             jdbc.update("update acct.copy_group set enabled = false where id = ?", k.group());
         }

@@ -98,6 +98,54 @@ public final class ExecutionLoop implements AutoCloseable {
      */
     private final Map<Long, java.util.concurrent.atomic.AtomicInteger> exitsWaiting = new ConcurrentHashMap<>();
     private final Map<Long, Future<?>> busy = new ConcurrentHashMap<>();
+    /**
+     * Exits beside the turn (user 7 Dec 2026, "exit has become dead slow, ravali kite failed to close on broker ... find
+     * best optimal robust concurrent positions exit, no exception to this"). On 7 Dec a person's exit waited for the
+     * account's lane: myzerodha's first click waited 289 s behind a turn, four clicks queued, three callers gave up at
+     * 120 s; ZERODHA-1 and Ravali's waited 35-89 s. A person's exit of an account this worker holds now runs at once on
+     * its own thread: it takes only its positions' locks ({@link PositionLocks}) and the account's {@link ExitGate}
+     * (shared by exits; the turn's account-wide book-keeping takes it alone and only tries), never the lane. Several
+     * exits of one account or of many accounts run at the same time; the LIVE guard checks and sends sells one at a time.
+     */
+    private final ExecutorService exitRunners = Executors.newCachedThreadPool(
+            Thread.ofPlatform().name("exit-run-", 0).daemon(true).factory());
+    private final Map<Long, ExitGate> gates = new ConcurrentHashMap<>();
+    /**
+     * The exit of each account:position:quantity (ALL for a whole account or position) running now: the same click again
+     * joins it, never sells twice.
+     */
+    private final Map<String, Flight> flights = new ConcurrentHashMap<>();
+
+    private record Flight(java.util.concurrent.CompletableFuture<List<String>> done,
+                          java.util.concurrent.CompletableFuture<String> sent) {
+    }
+
+    /** How long an exit waits for a step that is selling or re-stopping its position (a strategy exit's chase). */
+    static final java.time.Duration EXIT_POSITION_WAIT = java.time.Duration.ofSeconds(60);
+    /** How long an exit waits for one account-wide step of the turn (a stop check, the reconciliation's verdict). */
+    static final java.time.Duration EXIT_GATE_WAIT = java.time.Duration.ofSeconds(60);
+    /** How long an exit keeps trying a sale that was not sent or not filled ({@link FollowerSimulator#asExit}). */
+    static final java.time.Duration EXIT_RETRY_FOR = java.time.Duration.ofSeconds(45);
+    /** How long a caller waits for its exit's end (it runs on to its end either way). */
+    static final java.time.Duration EXIT_RESULT_WAIT = java.time.Duration.ofMinutes(5);
+    /** A lane busy this long has its stack logged (once per {@link #LANE_DUMP_EVERY}): what held it is then known. */
+    static final java.time.Duration LANE_SLOW = java.time.Duration.ofSeconds(20);
+    static final java.time.Duration LANE_DUMP_EVERY = java.time.Duration.ofSeconds(30);
+    private final Map<Long, Thread> laneThreads = new ConcurrentHashMap<>();
+    private final Map<Long, Long> laneStarted = new ConcurrentHashMap<>();
+    private final Map<Long, Long> laneDumped = new ConcurrentHashMap<>();
+    private volatile java.time.Duration exitRetryFor = EXIT_RETRY_FOR;
+
+    /** Tests: how long an exit keeps trying a sale. */
+    ExecutionLoop withExitRetryFor(java.time.Duration retryFor) {
+        this.exitRetryFor = retryFor;
+        return this;
+    }
+
+    /** The account's exits against its turn's account-wide steps. */
+    ExitGate gate(long accountId) {
+        return gates.computeIfAbsent(accountId, id -> new ExitGate());
+    }
     private final Map<Long, AccountLease> leases = new ConcurrentHashMap<>();
     private final Map<Long, FollowerSimulator> simulators = new ConcurrentHashMap<>();
     private final Map<Long, Instant> reconciled = new ConcurrentHashMap<>();
@@ -265,7 +313,7 @@ public final class ExecutionLoop implements AutoCloseable {
             List<Long> its = groupsOf.get(account.id());
             Future<?> turn = lanes.computeIfAbsent(account.id(), id -> Executors.newSingleThreadExecutor(
                     Thread.ofPlatform().name("exec-account-" + id).daemon(true).factory()))
-                    .submit(() -> turn(account, its, day));
+                    .submit(() -> timedTurn(account, its, day));
             busy.put(account.id(), turn);
             turns.add(turn);
         }
@@ -278,7 +326,45 @@ public final class ExecutionLoop implements AutoCloseable {
             }
         }
         squareOffAgain(day);
+        watchLanes();
         return turns.size();
+    }
+
+    /** A turn, its start noted for {@link #watchLanes}. */
+    private void timedTurn(BrokerAccount account, List<Long> groupIds, LocalDate day) {
+        laneThreads.put(account.id(), Thread.currentThread());
+        laneStarted.put(account.id(), System.nanoTime());
+        try {
+            turn(account, groupIds, day);
+        } finally {
+            laneStarted.remove(account.id());
+        }
+    }
+
+    /**
+     * User 7 Dec 2026: myzerodha's lane was busy for minutes with nothing in the log, so what held it is not known. A turn
+     * running longer than {@link #LANE_SLOW} now has its thread's stack logged (each {@link #LANE_DUMP_EVERY}).
+     */
+    private void watchLanes() {
+        long now = System.nanoTime();
+        laneStarted.forEach((id, started) -> {
+            long busyMs = (now - started) / 1_000_000;
+            Long dumped = laneDumped.get(id);
+            if (busyMs < LANE_SLOW.toMillis() || dumped != null && now - dumped < LANE_DUMP_EVERY.toNanos()) {
+                return;
+            }
+            laneDumped.put(id, now);
+            Thread t = laneThreads.get(id);
+            StringBuilder stack = new StringBuilder();
+            if (t != null) {
+                StackTraceElement[] frames = t.getStackTrace();
+                for (int i = 0; i < Math.min(frames.length, 40); i++) {
+                    stack.append("\n\tat ").append(frames[i]);
+                }
+            }
+            log.warn("account {}: its turn has run {} s (exits do not wait for it); the lane is at:{}", id,
+                    busyMs / 1000, stack);
+        });
     }
 
     /** The square-off tried again when the last one did not leave everything flat (see {@link #SQUARE_OFF_RETRY}). */
@@ -496,11 +582,20 @@ public final class ExecutionLoop implements AutoCloseable {
             String check = "";
             if (route.connection() != null) {
                 Instant last = reconciled.get(account.id());
-                if ((last == null || last.plus(RECONCILE_EVERY).isBefore(Instant.now())) && !exitWaiting(account.id())) {
+                if ((last == null || last.plus(RECONCILE_EVERY).isBefore(Instant.now())) && !exitWaiting(account.id())
+                        && !gate(account.id()).exitsRunning()) {
+                    boolean judged = true;
                     try {
-                        BrokerReconciler.Check c = reconciler(account).check(account, route.connection());
-                        check = c.matched() ? "" : ", RECONCILIATION " + c.differences();
-                        reconcileSucceeded(account, Instant.now());     // read; a difference is the reconciler's kill
+                        BrokerReconciler.Check c = reconciler(account).check(account, route.connection(),
+                                gate(account.id()));
+                        if (c.skipped() != null) {
+                            // user 7 Dec 2026: an exit ran beside the check; nothing judged, checked again next turn
+                            check = ", RECONCILIATION NEXT TURN (" + c.skipped() + ")";
+                            judged = false;
+                        } else {
+                            check = c.matched() ? "" : ", RECONCILIATION " + c.differences();
+                            reconcileSucceeded(account, Instant.now());     // read; a difference is the reconciler's kill
+                        }
                     } catch (BrokerException e) {
                         reconcileFailed(account, e);
                         if (e.isNoMarketData()) {
@@ -524,11 +619,14 @@ public final class ExecutionLoop implements AutoCloseable {
                             check = ", RECONCILIATION NOT DONE (" + e.kind() + ": " + e.getMessage() + ")";
                         }
                     }
-                    reconciled.put(account.id(), Instant.now());
+                    if (judged) {
+                        reconciled.put(account.id(), Instant.now());
+                    }
                 }
             }
             FollowerSimulator simulator = simulators.computeIfAbsent(account.id(), id -> follower(account, risk, route,
                     epoch));
+            simulator.exitGate(gate(account.id()));
             String hold = route.connection() != null ? entryHold(account.id(), Instant.now()) : null;
             simulator.holdEntries(hold);
             simulator.yieldTo(() -> exitWaiting(account.id()));
@@ -853,23 +951,38 @@ public final class ExecutionLoop implements AutoCloseable {
         FollowerRisk risk = risks.computeIfAbsent(account.id(), id -> FollowerRisk.load(Path.of(account.riskFile())));
         BrokerConnections.Route route = connections.route(account, risk);
         return onLane(account, (epoch, borrowed) -> {
-            String key = jdbc.queryForList("select instrument_key from exec.position where id = ? and broker_account_id = ?",
-                    String.class, positionId, accountId).stream().findFirst().orElse(null);
-            ManualExit.BrokerHolding holding;
-            if (route.connection() == null) {
-                holding = new ManualExit.BrokerHolding(null, route.description());
-            } else {
-                try {
-                    holding = new ManualExit.BrokerHolding(route.connection().positions().stream()
-                            .filter(x -> key != null && key.equals(x.instrumentKey() == null ? x.symbol() : x.instrumentKey()))
-                            .mapToLong(x -> x.netQuantity()).sum(), null);
-                } catch (RuntimeException e) {
-                    holding = new ManualExit.BrokerHolding(null, String.valueOf(e.getMessage()));
-                }
+            // user 7 Dec 2026: an exit may be selling it beside the turn: booked once that one ends (it reads it again)
+            if (!PositionLocks.lock(positionId, EXIT_POSITION_WAIT)) {
+                throw new IllegalArgumentException("position " + positionId + " is being sold by an exit right now: book "
+                        + "the hand exit once that ends");
             }
-            return new ManualExit(dataSource, costsOf(account)).book(account, positionId, price, at, actor, holding,
-                    unchecked);
+            try {
+                return bookManualExitHere(account, positionId, price, at, actor, unchecked, route);
+            } finally {
+                PositionLocks.unlock(positionId);
+            }
         });
+    }
+
+    private String bookManualExitHere(BrokerAccount account, long positionId, double price, Instant at, String actor,
+                                      boolean unchecked, BrokerConnections.Route route) {
+        long accountId = account.id();
+        String key = jdbc.queryForList("select instrument_key from exec.position where id = ? and broker_account_id = ?",
+                String.class, positionId, accountId).stream().findFirst().orElse(null);
+        ManualExit.BrokerHolding holding;
+        if (route.connection() == null) {
+            holding = new ManualExit.BrokerHolding(null, route.description());
+        } else {
+            try {
+                holding = new ManualExit.BrokerHolding(route.connection().positions().stream()
+                        .filter(x -> key != null && key.equals(x.instrumentKey() == null ? x.symbol() : x.instrumentKey()))
+                        .mapToLong(x -> x.netQuantity()).sum(), null);
+            } catch (RuntimeException e) {
+                holding = new ManualExit.BrokerHolding(null, String.valueOf(e.getMessage()));
+            }
+        }
+        return new ManualExit(dataSource, costsOf(account)).book(account, positionId, price, at, actor, holding,
+                unchecked);
     }
 
     private ManualOrders manual() {
@@ -982,11 +1095,42 @@ public final class ExecutionLoop implements AutoCloseable {
         }
         String u = underlying == null || underlying.isBlank() ? null : underlying.trim().toUpperCase(java.util.Locale.ROOT);
         FollowerRisk risk = risks.computeIfAbsent(account.id(), id -> FollowerRisk.load(Path.of(account.riskFile())));
+        // user 7 Dec 2026: what is open is sold now on an exit thread, beside the turn; a buy not yet run is cancelled on
+        // the lane (the running turn may be sending it right now), and what that turn bought is sold there after it
+        List<String> soldNow = new ArrayList<>();
+        List<Long> openNow = manual().openPositions(account.id(), u, entryIntent);
+        java.util.Set<Long> triedNow = new java.util.HashSet<>();
+        if (!openNow.isEmpty() && leases.containsKey(account.id())) {
+            BrokerConnections.Route route = connections.route(account, risk);
+            if (route.venue() != null) {
+                triedNow.addAll(openNow);
+                try {
+                    soldNow.addAll(onExitThreadAwait(account, (epoch, fresh) -> {
+                        List<String> lines = new ArrayList<>();
+                        for (long positionId : openNow) {
+                            lines.addAll(flattenHere(account, risk, route, epoch, true, day, "TRADER_EXIT", positionId, null,
+                                    withActor(actor, Map.of("path", "exit thread"))));
+                        }
+                        return lines;
+                    }));
+                } catch (IllegalStateException e) {
+                    soldNow.add(String.valueOf(e.getMessage()));          // not started: the lane below tries them
+                    triedNow.clear();
+                } catch (java.util.concurrent.TimeoutException e) {
+                    soldNow.add("the exit is still selling after " + EXIT_RESULT_WAIT.toMinutes() + " min (it goes on); "
+                            + "watch the orders here before doing anything in the broker's app");
+                }
+            }
+        }
         try {
             return onLane(account, true, (epoch, borrowed) -> {
                 List<String> lines = new ArrayList<>();
                 lines.addAll(manual().cancelNotRun(account, u, actor, entryIntent));
-                List<Long> open = manual().openPositions(account.id(), u, entryIntent);
+                lines.addAll(soldNow);
+                // what the exit thread tried is its own (it kept trying for EXIT_RETRY_FOR); a buy that filled meanwhile
+                // in the turn this waited for is sold here
+                List<Long> open = manual().openPositions(account.id(), u, entryIntent).stream()
+                        .filter(id -> !triedNow.contains(id) && !PositionLocks.busy(id)).toList();
                 if (open.isEmpty()) {
                     // code review 9 Nov 2026: no broker route is opened for nothing to sell (an idle workspace account
                     // has none by design, and a route that cannot open was a 500 instead of this answer)
@@ -1009,8 +1153,12 @@ public final class ExecutionLoop implements AutoCloseable {
         } catch (java.util.concurrent.TimeoutException e) {
             // review 9 Nov 2026: the EXIT is still queued on the account's lane and runs when its turn ends; it is not a
             // failure the trader should answer by selling in the broker's app too
-            return List.of("EXIT queued behind the account's running turn: it sells when that turn ends; watch the orders "
-                    + "here before doing anything in the broker's app");
+            List<String> lines = new ArrayList<>(soldNow);
+            lines.add(soldNow.isEmpty() ? "EXIT queued behind the account's running turn: it sells when that turn ends; "
+                    + "watch the orders here before doing anything in the broker's app"
+                    : "a buy not yet sent is cancelled (or, if it filled, sold) when the account's running turn ends; watch "
+                    + "the orders here before doing anything in the broker's app");
+            return lines;
         } catch (IllegalStateException e) {
             if (!String.valueOf(e.getMessage()).startsWith("another worker")) {
                 throw e;
@@ -1036,9 +1184,26 @@ public final class ExecutionLoop implements AutoCloseable {
             return List.of("not flattened: " + route.description());
         }
         long asked = System.nanoTime();
+        boolean person = PERSON_EXITS.contains(reason);
+        if (person && leases.containsKey(account.id())) {
+            List<String> lines;
+            try {
+                lines = exitNow(account, risk, route, day, reason, positionId, quantity, audit, onSent, asked);
+            } catch (IllegalStateException e) {
+                String why = String.valueOf(e.getMessage());
+                if (!why.startsWith("not exited") && !why.startsWith("another worker")) {
+                    throw e;
+                }
+                // nothing was sent: said as a line, as a refused lane exit always was
+                return List.of(why.startsWith("not exited") ? why : "not flattened here: " + why);
+            }
+            if (positionId == null) {
+                sweepLater(account, risk, route, day, reason, audit);
+            }
+            return lines;
+        }
         try {
             // user 3 Dec 2026 (manual exits felt slow): the audit says how long the exit waited for the account's lane
-            boolean person = PERSON_EXITS.contains(reason);
             return onLane(account, person, (epoch, borrowed) -> {
                 Map<String, Object> timed = new LinkedHashMap<>(audit);
                 timed.put("lane_wait_ms", (System.nanoTime() - asked) / 1_000_000);
@@ -1060,16 +1225,168 @@ public final class ExecutionLoop implements AutoCloseable {
         }
     }
 
-    /** A flatten already on the account's lane, under its lease ({@code borrowed}: a simulator of its own). */
+    /**
+     * A flatten under the account's lease, on its lane or an exit thread ({@code borrowed}: a simulator of its own). A
+     * person's exit always has a simulator of its own (user 7 Dec 2026: it may run beside the turn, whose simulator is not
+     * shared), waits for its positions and keeps trying a sale that was not sent or not filled ({@link #EXIT_RETRY_FOR}).
+     */
     private List<String> flattenHere(BrokerAccount account, FollowerRisk risk, BrokerConnections.Route route, long epoch,
                                      boolean borrowed, LocalDate day, String reason, Long positionId, Long quantity,
                                      Map<String, ?> audit) {
-        // main 16 Nov 2026 (multi-broker): the account's own costs and the broker's rules, as every follower is built
-        FollowerSimulator simulator = borrowed ? follower(account, risk, route, epoch)
-                : simulators.computeIfAbsent(account.id(), id -> follower(account, risk, route, epoch));
         boolean person = PERSON_EXITS.contains(reason);
-        return simulator.flatten(account, day, position -> flattenPrice(position, person), reason, positionId, quantity,
-                audit);
+        // main 16 Nov 2026 (multi-broker): the account's own costs and the broker's rules, as every follower is built
+        FollowerSimulator simulator = borrowed || person ? follower(account, risk, route, epoch)
+                : simulators.computeIfAbsent(account.id(), id -> follower(account, risk, route, epoch));
+        if (person) {
+            simulator.asExit(EXIT_POSITION_WAIT, exitRetryFor);
+        }
+        try {
+            return simulator.flatten(account, day, position -> flattenPrice(position, person), reason, positionId, quantity,
+                    audit);
+        } finally {
+            if (person) {
+                // the turn checks every stop of the account again: a rest left open may not have its stop confirmed yet
+                FollowerSimulator turns = simulators.get(account.id());
+                if (turns != null) {
+                    turns.recheckProtection(account.id());
+                }
+            }
+        }
+    }
+
+    /**
+     * A person's exit now, on an exit thread (user 7 Dec 2026): never queued behind the account's turn. A click on an exit
+     * already running (the same position, or the whole account) joins it: nothing is sold twice and it is told when the
+     * first one's sell reached the broker. The caller waits for the end at most {@link #EXIT_RESULT_WAIT}; the exit runs on
+     * to its end either way.
+     */
+    private List<String> exitNow(BrokerAccount account, FollowerRisk risk, BrokerConnections.Route route, LocalDate day,
+                                 String reason, Long positionId, Long quantity, Map<String, ?> audit,
+                                 java.util.function.Consumer<String> onSent, long asked) throws Exception {
+        // code review 7 Dec 2026: a click joins only the same exit (same position and the same quantity). A different
+        // quantity, above all a whole exit clicked while a 25 % one is still trying, runs as its own exit: it waits for
+        // the position (PositionLocks), reads it again and sells what it asks of what is left; never swallowed
+        String key = account.id() + ":" + (positionId == null ? "ALL" : positionId) + ":"
+                + (quantity == null ? "ALL" : quantity);
+        Flight mine = new Flight(new java.util.concurrent.CompletableFuture<>(),
+                new java.util.concurrent.CompletableFuture<>());
+        Flight running = flights.putIfAbsent(key, mine);
+        if (running != null) {
+            if (onSent != null) {
+                running.sent().thenAccept(onSent);
+            }
+            List<String> first = awaitExit(running.done(), account, positionId);
+            List<String> joined = new ArrayList<>(first);
+            joined.add("(this exit was already running when asked again: nothing more was sent)");
+            return joined;
+        }
+        try {
+            exitRunners.execute(() -> {
+                try {
+                    mine.done().complete(onExitThread(account, (epoch, fresh) -> {
+                        Map<String, Object> timed = new LinkedHashMap<>(audit);
+                        // user 3 Dec 2026: how long from the click to the exit's start (no lane any more: milliseconds)
+                        timed.put("lane_wait_ms", (System.nanoTime() - asked) / 1_000_000);
+                        timed.put("path", "exit thread");
+                        return ExitAck.listen(line -> {
+                            // user 6 Dec 2026: how long from the click to the broker's acceptance of the sell, in the audit
+                            timed.putIfAbsent("sent_ms", (System.nanoTime() - asked) / 1_000_000);
+                            mine.sent().complete(line);
+                            if (onSent != null) {
+                                onSent.accept(line);
+                            }
+                        }, () -> flattenHere(account, risk, route, epoch, true, day, reason, positionId, quantity, timed));
+                    }));
+                } catch (Throwable t) {
+                    mine.done().completeExceptionally(t);
+                } finally {
+                    flights.remove(key, mine);
+                }
+            });
+        } catch (java.util.concurrent.RejectedExecutionException e) {
+            flights.remove(key, mine);
+            throw new IllegalStateException("the worker is stopping: not exited", e);
+        }
+        return awaitExit(mine.done(), account, positionId);
+    }
+
+    private List<String> awaitExit(java.util.concurrent.CompletableFuture<List<String>> done, BrokerAccount account,
+                                   Long positionId) throws Exception {
+        try {
+            return done.get(EXIT_RESULT_WAIT.toMillis(), TimeUnit.MILLISECONDS);
+        } catch (java.util.concurrent.ExecutionException e) {
+            throw e.getCause() instanceof Exception x ? x : e;
+        } catch (java.util.concurrent.TimeoutException e) {
+            return List.of((positionId == null ? account.displayName() : "position " + positionId) + ": the exit is still "
+                    + "selling after " + EXIT_RESULT_WAIT.toMinutes() + " min (it goes on); watch the orders here before "
+                    + "doing anything in the broker's app");
+        }
+    }
+
+    /**
+     * {@code work} on an exit thread of its own, under the account's lease (the caller checked this worker holds it) and
+     * the account's {@link ExitGate} (shared by exits), its broker calls ahead of ordinary callers on the app's shared rate
+     * limits. {@code fresh} is always true: the work builds its own simulator.
+     */
+    private <T> T onExitThread(BrokerAccount account, LaneWork<T> work) throws Exception {
+        AccountLease lease = leases.get(account.id());
+        if (lease == null) {
+            throw new IllegalStateException("another worker holds the account (do it there)");
+        }
+        long epoch = lease.epoch();
+        ExitGate gate = gate(account.id());
+        Thread me = Thread.currentThread();
+        String name = me.getName();
+        me.setName("exit-" + account.id());
+        try {
+            if (!gate.enterExit(EXIT_GATE_WAIT)) {
+                throw new IllegalStateException("not exited: " + account.displayName() + "'s turn held its stop check for "
+                        + EXIT_GATE_WAIT.toSeconds() + " s; nothing sent, exit again");
+            }
+            try {
+                return com.autotrade.broker.RateLimiter.urgent(() -> work.run(epoch, true));
+            } finally {
+                gate.leaveExit();
+            }
+        } finally {
+            me.setName(name);
+        }
+    }
+
+    /** {@link #onExitThread} from a caller's thread: run there and waited for at most {@link #EXIT_RESULT_WAIT}. */
+    private <T> T onExitThreadAwait(BrokerAccount account, LaneWork<T> work) throws Exception {
+        java.util.concurrent.Future<T> f = exitRunners.submit(() -> onExitThread(account, work));
+        try {
+            return f.get(EXIT_RESULT_WAIT.toMillis(), TimeUnit.MILLISECONDS);
+        } catch (java.util.concurrent.ExecutionException e) {
+            throw e.getCause() instanceof Exception x ? x : e;
+        }
+    }
+
+    /**
+     * After a whole-account exit on an exit thread (Flatten): a position still open (a buy that filled in the turn that
+     * was running meanwhile, or one the exit could not sell) is flattened again on the account's lane, after that turn,
+     * as before 7 Dec 2026. Nothing is waited for.
+     */
+    private void sweepLater(BrokerAccount account, FollowerRisk risk, BrokerConnections.Route route, LocalDate day,
+                            String reason, Map<String, ?> audit) {
+        Integer open = jdbc.queryForObject("select count(*) from exec.position where broker_account_id = ? and status = "
+                + "'OPEN' and quantity_open > 0", Integer.class, account.id());
+        if (open == null || open == 0) {
+            return;
+        }
+        exitRunners.execute(() -> {
+            try {
+                Map<String, Object> swept = new LinkedHashMap<>(audit);
+                swept.put("sweep", true);
+                List<String> lines = onLane(account, true, (epoch, borrowed) -> flattenHere(account, risk, route, epoch,
+                        borrowed, day, reason, null, null, swept));
+                log.info("account {} ({}): {} after the flatten, swept on its lane: {}", account.id(),
+                        account.displayName(), reason, lines);
+            } catch (Exception e) {
+                log.error("account {} ({}): sweep after the flatten failed", account.id(), account.displayName(), e);
+            }
+        });
     }
 
     /** Work on an account's own lane, under its lease (borrowed for the call when this worker does not hold it). */
@@ -1248,68 +1565,89 @@ public final class ExecutionLoop implements AutoCloseable {
                     + "to exit in the broker app, then book a hand exit here" : ""));
         }
         Map<String, ?> detail = withActor(actor, audit);
+        // user 7 Dec 2026: on an exit thread beside the turn when this worker holds the account (else on its lane, which
+        // borrows the lease); the position is held from the read before to the read after, so another exit or a strategy
+        // step cannot sell it in between
+        LaneWork<ExitOutcome> work = (epoch, borrowed) -> {
+            if (!PositionLocks.lock(positionId, EXIT_POSITION_WAIT)) {
+                return ExitOutcome.unknown(List.of(), "another step has been selling or re-stopping position " + positionId
+                        + " for " + EXIT_POSITION_WAIT.toSeconds() + " s; nothing sent by this exit");
+            }
+            try {
+                return exitOutcomeHere(account, risk, route, epoch, borrowed, day, positionId, quantity, byAdmin, detail);
+            } finally {
+                PositionLocks.unlock(positionId);
+            }
+        };
         try {
-            return onLane(account, true, (epoch, borrowed) -> {
-                Map<String, Object> before = jdbc.queryForList("select status, quantity_open, entry_trade_intent_id from "
-                        + "exec.position where id = ? and broker_account_id = ?", positionId, accountId).stream().findFirst()
-                        .orElse(null);
-                if (before == null) {
-                    return ExitOutcome.refused(List.of(), "no position " + positionId + " in " + account.displayName());
-                }
-                long open = ((Number) before.get("quantity_open")).longValue();
-                if ("CLOSED".equals(before.get("status")) || open <= 0) {
-                    return new ExitOutcome(ExitOutcome.ALREADY_CLOSED, open, open, List.of(), "closed before the exit "
-                            + "got its turn (its strategy, a stop or another exit)");
-                }
-                if (!"OPEN".equals(before.get("status"))) {
-                    // second review 20 Nov 2026: RECONCILIATION_REQUIRED (our record and the broker's disagree): the flatten
-                    // sells only OPEN positions, so nothing is sent; at a broker what it holds is not known
-                    String why = "nothing sent: the position is " + before.get("status") + " (our record and the broker's "
-                            + "disagree); reconcile it first";
-                    return route.venue().broker() ? new ExitOutcome(ExitOutcome.UNKNOWN, open, open, List.of(), why + ": "
-                            + ExitOutcome.UNKNOWN_ADVICE) : new ExitOutcome(ExitOutcome.REFUSED, open, open, List.of(), why);
-                }
-                long intent = ((Number) before.get("entry_trade_intent_id")).longValue();
-                long mark = jdbc.queryForObject("select coalesce(max(id), 0) from exec.order_execution", Long.class);
-                // what is open on the lane decides: asking for all of it (or more) is a whole exit
-                Long sell = quantity == null || quantity >= open ? null : quantity;
-                List<String> lines;
-                RuntimeException failure = null;
-                try {
-                    lines = flattenHere(account, risk, route, epoch, borrowed, day, byAdmin ? "ADMIN_EXIT" : "TRADER_EXIT",
-                            positionId, sell, detail);
-                } catch (RuntimeException e) {
-                    failure = e;
-                    lines = List.of("the exit failed: " + e.getMessage());
-                    log.error("account {} ({}): exit of position {} failed", account.id(), account.displayName(), positionId,
-                            e);
-                }
-                try {
-                    Map<String, Object> after = jdbc.queryForMap("select status, quantity_open from exec.position where id = ?",
-                            positionId);
-                    List<String> orders = jdbc.queryForList("select status from exec.order_execution where trade_intent_id = ? "
-                            + "and role = 'EMERGENCY_EXIT' and id > ? order by id", String.class, intent, mark);
-                    long left = ((Number) after.get("quantity_open")).longValue();
-                    ExitOutcome o = ExitOutcome.classify(open, left, "CLOSED".equals(after.get("status")), lines, orders,
-                            failure, route.venue().broker());
-                    if (sell != null && ExitOutcome.PARTLY.equals(o.outcome()) && open - left == sell) {
-                        return new ExitOutcome(ExitOutcome.SOLD, open, left, lines, sell + " of " + open + " sold as asked, "
-                                + left + " stay open");
-                    }
-                    return o;
-                } catch (RuntimeException e) {
-                    return new ExitOutcome(ExitOutcome.UNKNOWN, open, null, lines, "the exit was sent but its result could "
-                            + "not be read (" + e.getMessage() + "): " + ExitOutcome.UNKNOWN_ADVICE);
-                }
-            });
+            return leases.containsKey(account.id()) ? onExitThreadAwait(account, work) : onLane(account, true, work);
         } catch (java.util.concurrent.TimeoutException e) {
-            return ExitOutcome.unknown(List.of(), "the exit is still queued behind the account's running turn and may "
-                    + "still sell");
+            return ExitOutcome.unknown(List.of(), "the exit is still running and may still sell");
         } catch (IllegalStateException e) {
             if (!String.valueOf(e.getMessage()).startsWith("another worker")) {
+                if (String.valueOf(e.getMessage()).startsWith("not exited")) {
+                    return ExitOutcome.refused(List.of(e.getMessage()), e.getMessage());
+                }
                 throw e;
             }
             return ExitOutcome.refused(List.of("not exited here: " + e.getMessage()), e.getMessage());
+        }
+    }
+
+    private ExitOutcome exitOutcomeHere(BrokerAccount account, FollowerRisk risk, BrokerConnections.Route route, long epoch,
+                                        boolean borrowed, LocalDate day, long positionId, Long quantity, boolean byAdmin,
+                                        Map<String, ?> detail) {
+        long accountId = account.id();
+        Map<String, Object> before = jdbc.queryForList("select status, quantity_open, entry_trade_intent_id from "
+                + "exec.position where id = ? and broker_account_id = ?", positionId, accountId).stream().findFirst()
+                .orElse(null);
+        if (before == null) {
+            return ExitOutcome.refused(List.of(), "no position " + positionId + " in " + account.displayName());
+        }
+        long open = ((Number) before.get("quantity_open")).longValue();
+        if ("CLOSED".equals(before.get("status")) || open <= 0) {
+            return new ExitOutcome(ExitOutcome.ALREADY_CLOSED, open, open, List.of(), "closed before the exit "
+                    + "got its turn (its strategy, a stop or another exit)");
+        }
+        if (!"OPEN".equals(before.get("status"))) {
+            // second review 20 Nov 2026: RECONCILIATION_REQUIRED (our record and the broker's disagree): the flatten
+            // sells only OPEN positions, so nothing is sent; at a broker what it holds is not known
+            String why = "nothing sent: the position is " + before.get("status") + " (our record and the broker's "
+                    + "disagree); reconcile it first";
+            return route.venue().broker() ? new ExitOutcome(ExitOutcome.UNKNOWN, open, open, List.of(), why + ": "
+                    + ExitOutcome.UNKNOWN_ADVICE) : new ExitOutcome(ExitOutcome.REFUSED, open, open, List.of(), why);
+        }
+        long intent = ((Number) before.get("entry_trade_intent_id")).longValue();
+        long mark = jdbc.queryForObject("select coalesce(max(id), 0) from exec.order_execution", Long.class);
+        // what is open on the lane decides: asking for all of it (or more) is a whole exit
+        Long sell = quantity == null || quantity >= open ? null : quantity;
+        List<String> lines;
+        RuntimeException failure = null;
+        try {
+            lines = flattenHere(account, risk, route, epoch, borrowed, day, byAdmin ? "ADMIN_EXIT" : "TRADER_EXIT",
+                    positionId, sell, detail);
+        } catch (RuntimeException e) {
+            failure = e;
+            lines = List.of("the exit failed: " + e.getMessage());
+            log.error("account {} ({}): exit of position {} failed", account.id(), account.displayName(), positionId,
+                    e);
+        }
+        try {
+            Map<String, Object> after = jdbc.queryForMap("select status, quantity_open from exec.position where id = ?",
+                    positionId);
+            List<String> orders = jdbc.queryForList("select status from exec.order_execution where trade_intent_id = ? "
+                    + "and role = 'EMERGENCY_EXIT' and id > ? order by id", String.class, intent, mark);
+            long left = ((Number) after.get("quantity_open")).longValue();
+            ExitOutcome o = ExitOutcome.classify(open, left, "CLOSED".equals(after.get("status")), lines, orders,
+                    failure, route.venue().broker());
+            if (sell != null && ExitOutcome.PARTLY.equals(o.outcome()) && open - left == sell) {
+                return new ExitOutcome(ExitOutcome.SOLD, open, left, lines, sell + " of " + open + " sold as asked, "
+                        + left + " stay open");
+            }
+            return o;
+        } catch (RuntimeException e) {
+            return new ExitOutcome(ExitOutcome.UNKNOWN, open, null, lines, "the exit was sent but its result could "
+                    + "not be read (" + e.getMessage() + "): " + ExitOutcome.UNKNOWN_ADVICE);
         }
     }
 
@@ -1376,6 +1714,7 @@ public final class ExecutionLoop implements AutoCloseable {
     @Override
     public void close() {
         squareOffs.shutdownNow();
+        exitRunners.shutdownNow();
         lanes.values().forEach(ExecutorService::shutdownNow);
         leases.values().forEach(AccountLease::close);
         leases.clear();

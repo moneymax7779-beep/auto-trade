@@ -20,6 +20,8 @@ public class BrokerException extends RuntimeException {
     private final Kind kind;
     /** True when the broker refuses this app market data (a Kite app without the Connect plan): see {@link #noMarketData}. */
     private boolean noMarketData;
+    /** True when the call certainly never reached the broker: see {@link #notSent}. */
+    private boolean notSent;
 
     public BrokerException(String message) {
         this(Kind.TERMINAL, message, null);
@@ -57,5 +59,22 @@ public class BrokerException extends RuntimeException {
     /** True for {@link #noMarketData}: the app may not read prices; the session itself is valid. */
     public boolean isNoMarketData() {
         return noMarketData;
+    }
+
+    /**
+     * Code review 7 Dec 2026: a call that certainly never reached the broker (the LIVE guard could not read the book it
+     * checks before every order, so it sent nothing). {@link Kind#RETRYABLE}, and safe to send again with a new order. A
+     * plain RETRYABLE from an order call is not enough for that: Kite answers a 5xx / NetworkException on a place as
+     * RETRYABLE although the order may have reached its OMS.
+     */
+    public static BrokerException notSent(String message, Throwable cause) {
+        BrokerException e = new BrokerException(Kind.RETRYABLE, message, cause);
+        e.notSent = true;
+        return e;
+    }
+
+    /** True for {@link #notSent}: nothing reached the broker; a sell may be sent again. */
+    public boolean isNotSent() {
+        return notSent;
     }
 }

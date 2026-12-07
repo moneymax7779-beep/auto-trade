@@ -287,7 +287,12 @@ public final class BrokerVenue implements FollowerVenue {
                 if (session != null) {
                     throw session;                     // the account's session-lost handling (the intent waits, resumed by tag)
                 }
-                c.code = unknown ? "ORDER_UNKNOWN" : "BROKER_REJECTED";
+                // user 7 Dec 2026 (Ravali's exit refused at 09:24: Kotak's book read timed out, nothing sent, nothing tried
+                // again): a sell that certainly did not reach the broker (the LIVE guard's book read) is NOT_SENT, so a
+                // person's exit tries it again. Code review 7 Dec 2026: only a certain "not sent", never any RETRYABLE: Kite
+                // answers a 5xx / NetworkException on a place as RETRYABLE though the order may be at its OMS, and a second
+                // sell then could short the account. A refusal by the broker or the guard's own rule stays BROKER_REJECTED
+                c.code = unknown ? "ORDER_UNKNOWN" : !entry && e.isNotSent() ? "NOT_SENT" : "BROKER_REJECTED";
                 c.reason = e.getMessage();
                 return c;
             }

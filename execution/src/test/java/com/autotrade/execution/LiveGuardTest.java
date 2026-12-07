@@ -79,7 +79,11 @@ class LiveGuardTest {
         book.add(order("F1", CE, OrderSide.BUY, OrderStatus.FILLED, LOT, LOT));
         nextRead = new BrokerException(BrokerException.Kind.UNKNOWN, "GET /orders timed out");
         assertThatThrownBy(() -> guard.place(sell("F1X1", CE, LOT)))
-                .isInstanceOfSatisfying(BrokerException.class, e -> assertThat(e.kind()).isEqualTo(BrokerException.Kind.RETRYABLE))
+                .isInstanceOfSatisfying(BrokerException.class, e -> {
+                    assertThat(e.kind()).isEqualTo(BrokerException.Kind.RETRYABLE);
+                    // code review 7 Dec 2026: certainly not sent, so a person's exit may send it again (NOT_SENT)
+                    assertThat(e.isNotSent()).isTrue();
+                })
                 .hasMessageContaining("not sent");
         nextRead = new BrokerException(BrokerException.Kind.RETRYABLE, "HTTP 500");
         assertThatThrownBy(() -> guard.modify("F1S1", LOT, 70, 75))
@@ -90,6 +94,60 @@ class LiveGuardTest {
         assertThat(sent).isEmpty();
         guard.place(sell("F1X1", CE, LOT));                                       // the book is back: sent
         assertThat(sent).hasSize(1);
+    }
+
+    /**
+     * User 7 Dec 2026: a person's exit runs beside the account's turn now. Two sells of one contract that read the book
+     * at the same moment would both see it held and both be sent (a short); the guard checks and sends them one at a time.
+     */
+    @Test
+    void twoSellsAtTheSameMomentNeverBothPassTheShortCheck() throws Exception {
+        List<BrokerOrder> live = new java.util.concurrent.CopyOnWriteArrayList<>(List.of(order("F1", CE, OrderSide.BUY,
+                OrderStatus.FILLED, LOT, LOT)));
+        Book plain = new Book();
+        BrokerConnection slow = (BrokerConnection) java.lang.reflect.Proxy.newProxyInstance(
+                BrokerConnection.class.getClassLoader(), new Class<?>[] {BrokerConnection.class}, (proxy, m, args) -> {
+                    switch (m.getName()) {
+                        case "orders" -> {
+                            Thread.sleep(200);                            // a slow read: both would read before either sends
+                            return List.copyOf(live);
+                        }
+                        case "place" -> {
+                            OrderRequest r = (OrderRequest) args[0];
+                            live.add(order(r.clientOrderId(), r.instrumentKey(), r.side(), OrderStatus.OPEN, r.quantity(), 0));
+                            return null;
+                        }
+                        default -> {
+                            return m.invoke(plain, args);
+                        }
+                    }
+                });
+        LiveGuard both = new LiveGuard(slow, new FollowerRisk.LiveLimits(1, 2, Set.of("ma-cross")), key -> LOT);
+        java.util.concurrent.ExecutorService two = java.util.concurrent.Executors.newFixedThreadPool(2);
+        java.util.concurrent.CountDownLatch go = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.Future<?> exit = two.submit(() -> {
+            go.await();
+            both.place(sell("F1X1", CE, LOT));
+            return null;
+        });
+        java.util.concurrent.Future<?> stop = two.submit(() -> {
+            go.await();
+            both.place(sell("F1S1", CE, LOT));
+            return null;
+        });
+        go.countDown();
+        int refused = 0;
+        for (java.util.concurrent.Future<?> f : List.of(exit, stop)) {
+            try {
+                f.get(10, java.util.concurrent.TimeUnit.SECONDS);
+            } catch (java.util.concurrent.ExecutionException e) {
+                assertThat(e.getCause()).isInstanceOf(LiveGuard.Refusal.class).hasMessageContaining("never short");
+                refused++;
+            }
+        }
+        two.shutdown();
+        assertThat(refused).isEqualTo(1);
+        assertThat(live.stream().filter(o -> o.side() == OrderSide.SELL)).hasSize(1);
     }
 
     @Test
