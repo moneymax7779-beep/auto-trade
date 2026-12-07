@@ -118,7 +118,7 @@ class NewsService implements org.springframework.beans.factory.DisposableBean {
 
     NewsService(NewsStore store, TelegramNotifier telegram, MarketEvents events, TradingDays tradingDays,
                 @Value("${autotrade.news.enabled:false}") boolean enabled,
-                @Value("${autotrade.news.sources-file:config/news/news-sources.v1.yaml}") String sourcesFile,
+                @Value("${autotrade.news.sources-file:config/news/news-sources.v2.yaml}") String sourcesFile,
                 @Value("${autotrade.news.hourly-cap:10}") int hourlyCap,
                 @Value("${autotrade.news.owner-chat:true}") boolean ownerChat,
                 @Value("${autotrade.news.stocks-file:config/news/nifty-stocks.v1.yaml}") String stocksFile,
