@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent, type ReactNode } from "react";
+import { Fragment, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { get, type SessionStructure } from "../api";
 import { ErrorNote, Loading, Panel } from "./ui";
@@ -272,6 +272,8 @@ function UnderlyingSurgesPanel({ date, data: polled, live, until, sessionId, fil
           {pushed.streaming ? <><span className="mr-1 inline-block h-1.5 w-1.5 rounded-full bg-up align-middle" />live</> : "updates every 30 s"}
         </span>}</>}>
         <div className="mb-2 flex flex-wrap items-center gap-1 text-xs">{tradesToggle}</div>
+        {/* a member's manual buy line (7 Dec 2026), right above the chart as on the full page */}
+        {desk}
         <SurgeChart date={date} live={live} until={until} nav={nav} waiting={waiting} data={data} shown={NO_SURGES} groups={NO_BURSTS} selected={null}
           onSelect={() => {}} levels={undefined} toggles={NO_LEVELS} trades={shownTrades} structure={undefined}
           structureToggles={NO_STRUCTURE} plain />
@@ -511,6 +513,20 @@ const SIZE_KEY = "surge-chart-size";
 export interface Floating { panels: ReactNode; tools: ReactNode }
 /** The indices whose chart is expanded (full screen), across the remount a day step causes. */
 const EXPANDED = new Set<string>();
+const expandListeners = new Set<() => void>();
+const setExpanded = (underlying: string, on: boolean) => {
+  if (EXPANDED.has(underlying) === on) return;
+  if (on) EXPANDED.add(underlying); else EXPANDED.delete(underlying);
+  expandListeners.forEach((f) => f());
+};
+/**
+ * Whether this index's chart is expanded now (review 7 Dec 2026): the page's manual line steps aside while it is, so its
+ * confirm never stays open behind the modal chart next to the floating buy window's own.
+ */
+export function useChartExpanded(underlying: string) {
+  return useSyncExternalStore((f) => { expandListeners.add(f); return () => { expandListeners.delete(f); }; },
+    () => EXPANDED.has(underlying));
+}
 const PRESETS: { label: string; span: number | null }[] = [{ label: "day", span: null }, { label: "2h", span: 120 }, { label: "1h", span: 60 }, { label: "30m", span: 30 }];
 
 interface YRange { lo: number; hi: number }           // a stretched price axis; null = fit the visible minutes
@@ -682,7 +698,7 @@ function SurgeChart({ date, live, until, nav, waiting, data, shown, groups, sele
   // 1:1, a plain scroll zooms (no page to scroll behind it), Esc or Close leaves
   // kept per index outside the component: a day step remounts the chart (the page keys it by day) and stays expanded
   const [full, setFullState] = useState(() => EXPANDED.has(data.underlying));
-  const setFull = (on: boolean) => { if (on) EXPANDED.add(data.underlying); else EXPANDED.delete(data.underlying); setFullState(on); };
+  const setFull = (on: boolean) => { setExpanded(data.underlying, on); setFullState(on); };
   const fullRef = useRef(full);
   fullRef.current = full;
   const rootRef = useRef<HTMLDivElement>(null);

@@ -9,7 +9,7 @@ import { filled, LivePositions, LiveTradeList, tradeGroups } from "../components
 import { FactPanel, hasRead, MarketRead } from "../components/MarketCard";
 import { splitDecisionKey, storedScores, StrategyList, strategyShort } from "../components/strategies";
 import { IndexTape } from "../components/IndexTape";
-import { SurgePanel, type DayNav } from "../components/SurgePanel";
+import { SurgePanel, useChartExpanded, type DayNav } from "../components/SurgePanel";
 import { chartTrades, TradesTable } from "../components/TradesTable";
 import { PcrPanel } from "../components/PcrPanel";
 import { OiTapePanel, type TapeTrade } from "../components/OiTapePanel";
@@ -161,6 +161,12 @@ function LiveDay({ underlying, s, nav, inspect, read, member }: { underlying: st
   // the manual buy, as in the side column (NIFTY and SENSEX, not in a replay; nothing when no account may act)
   const manualShown = useManualTradeShown();
   const manualOn = MANUAL_INDICES.has(underlying) && s.mode !== "PAPER_REPLAY";
+  // the manual buy as one line right above the chart (user 7 Dec 2026: "Move Manual trade to the single line above the
+  // chart"), under the line orders; it renders nothing for someone who may not act on an account
+  // while the chart is expanded the floating buy window is the manual buy; the line steps aside (review 7 Dec 2026)
+  const expanded = useChartExpanded(underlying);
+  const lineOn = manualOn && !expanded;
+  const aboveChart = deskNode || lineOn ? <>{deskNode}{lineOn && <ManualTradePanel index={underlying} line />}</> : null;
   // expanded, these float over the chart (3 Dec 2026): the OI tape and strikes, the line orders and the manual buy
   const windows: FloatWindow[] = s.date ? [...oiWindows({ underlying, date: s.date, live: true, until, trades: tapeTrades }),
     ...tradeWindows(underlying, deskNode, manualOn && manualShown ? <ManualTradePanel index={underlying} /> : null, s.mode === "PAPER_REPLAY")] : [];
@@ -173,8 +179,9 @@ function LiveDay({ underlying, s, nav, inspect, read, member }: { underlying: st
   /*
    * The index cockpit (user 2 Dec 2026: "Give me the best UI for this page"), no side column (user 3 Dec 2026: "I don't
    * want right panel ... make it full size on the screen"): the tape; the day's context ("keep the day context at the
-   * top"; on a phone folded, the chart first); the chart across the whole width; what to act on (position, manual buy,
-   * the closing auction while it runs); the OI tape with the strike ladder; what each strategy is doing ("session and
+   * top"; on a phone folded, the chart first); the manual buy as one line right above the chart (7 Dec 2026); the chart
+   * across the whole width; the OI tape with the strike ladder; the position and the closing auction while it runs
+   * ("Position - after the OI ladder", 7 Dec 2026); what each strategy is doing ("session and
    * How each strategy also should come later after OI tape and OI ladder"); at the bottom the market read and the
    * details (volatility regime, auction, PCR) ("2 others marked in red to the bottom").
    */
@@ -186,10 +193,14 @@ function LiveDay({ underlying, s, nav, inspect, read, member }: { underlying: st
         {/* the day's context on top, the market read and PCR at the bottom (user 3 Dec 2026, marked on a screenshot) */}
         {s.date && <DayContextPanel date={s.date} underlying={underlying} live until={until} />}
         <SurgePanel live date={s.date} underlying={underlying} nav={nav} until={until} sessionId={read ? s.session : undefined} percent={member} waiting={waiting}
-          drawing={tradable ? desk.drawing : undefined} desk={deskNode ?? undefined}
+          drawing={tradable ? desk.drawing : undefined} desk={aboveChart ?? undefined}
           floating={windows.length ? { tools: <FloatingTools windows={windows} unavailable={unavailable} />, panels: <FloatingWindows windows={windows} /> } : undefined}
           trades={chartTrades([...open, ...closed].filter((p) => p.opened).map((p) => liveAsStored(p, s.date!)), underlying, null, strategyShort, noSpot)} />
-        <aside aria-label={`${underlying}: position and trade`} className="grid items-start gap-4 lg:grid-cols-2 2xl:grid-cols-3">
+        <PhoneFold label="OI tape and strikes">
+          {s.date && <OiTapePanel underlying={underlying} date={s.date} live until={until} trades={tapeTrades} />}
+        </PhoneFold>
+        {/* the position after the OI tape and ladder (user 7 Dec 2026: "Position - after the OI ladder") */}
+        <aside aria-label={`${underlying}: position`} className="grid items-start gap-4 lg:grid-cols-2">
           {/* the model account's rupees are the owner's; every trade reads as % of premium here (23 Nov 2026) */}
           <Panel title="Position" right={<span className="text-xs text-muted">session {s.session}</span>}>
             <LiveTradeList rows={open} closed={false} empty="Flat." percentOnly />
@@ -201,13 +212,8 @@ function LiveDay({ underlying, s, nav, inspect, read, member }: { underlying: st
             )}
             <p className="mt-2 text-xs text-muted">{SIGNAL_NOTE}</p>
           </Panel>
-          {/* one-click manual buy on this index (user 1 Dec 2026); renders nothing for someone who may not act on an account */}
-          {manualOn && <ManualTradePanel index={underlying} />}
           {auctionNow && <div className="[&>div]:mt-0 [&>div]:rounded-lg [&>div]:bg-panel"><FactPanel title="Closing auction · now" facts={market!.cas} /></div>}
         </aside>
-        <PhoneFold label="OI tape and strikes">
-          {s.date && <OiTapePanel underlying={underlying} date={s.date} live until={until} trades={tapeTrades} />}
-        </PhoneFold>
         {/* after the OI tape and ladder (user 3 Dec 2026: "session and How each strategy also should come later") */}
         {cells.length > 0 && <Panel title={`Strategies on ${underlying}`}><StrategyList cells={cells} positions={open} underlying={underlying} percentOnly={member} /></Panel>}
         <section aria-label={`${underlying}: market read and PCR`} className="grid items-start gap-4 lg:grid-cols-2">
@@ -326,13 +332,15 @@ function PastDay({ underlying, day, sessionId, nav, read, inspect, member }: { u
 
 /** A member's view of the running session on this index: the chart and the trades, nothing more (user, 10 Nov 2026). */
 function PlainLiveDay({ underlying, s, nav }: { underlying: string; s: Status; nav: DayNav }) {
+  const expanded = useChartExpanded(underlying);
   const mine = <T extends { underlying: string }>(rows: T[] | undefined) => (rows ?? []).filter((r) => r.underlying === underlying);
   const open = mine(s.openPositions), closed = mine(s.closedPositions);
   const until = replayClock(s);
   return (
     <>
-      {MANUAL_INDICES.has(underlying) && s.mode !== "PAPER_REPLAY" && <ManualTradePanel index={underlying} />}
+      {/* the manual buy as one line right above the chart, as on the full page (user 7 Dec 2026) */}
       <SurgePanel plain live date={s.date} underlying={underlying} nav={nav} until={until}
+        desk={MANUAL_INDICES.has(underlying) && s.mode !== "PAPER_REPLAY" && !expanded ? <ManualTradePanel index={underlying} line /> : undefined}
         trades={chartTrades([...open, ...closed].filter((p) => p.opened).map((p) => liveAsStored(p, s.date!)), underlying, null, strategyShort, noSpot)} />
       {/* one above the other (11 Nov 2026): side by side each 11-column table scrolled sideways in half the width */}
       <div className="grid gap-4">

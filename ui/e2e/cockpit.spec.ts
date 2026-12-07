@@ -25,7 +25,18 @@ const EMPTY_READ = { direction: null, participation: null, structure: null, cont
 const LAST = (strategy: string, state: unknown) => ({ underlying: "NIFTY", strategy_id: strategy, t: "15:40:00", spot: 25648.5,
   ce_stage: "WATCH", pe_stage: "WATCH", ce_scores: { early: 0.2 }, pe_scores: { early: 0.1 }, state, orders: null });
 
-async function mock(page: Page, opts: { member?: boolean; replay?: boolean; past?: boolean } = {}) {
+// one LIVE manual account whose LIVE buy is blocked (the screenshot of 7 Dec 2026)
+const MANUAL = { id: 5, name: "ZERODHA-1", broker: "ZERODHA", mode: "LIVE", liveSwitch: true, canBuy: true, canExit: true,
+  liveBlocked: "its risk file follower-risk.v23.yaml does not list manual as a LIVE strategy", blocked: null, lots: 1, open: [] };
+
+// the same account trading PAPER, its buy open (review 7 Dec 2026: the confirm card says how it chose)
+const PAPER_MANUAL = { ...MANUAL, mode: "PAPER", liveSwitch: false, liveBlocked: null };
+const QUOTE = { underlying: "NIFTY", side: "CE", spot: 25599, symbol: "NIFTY 25600 CE 08 DEC 26", strike: 25600, expiry: "2026-12-08",
+  lotSize: 65, bid: 119, ask: 120, spreadPct: 0.8, candidates: [], lots: 2, quantity: 130, cost: 15600, riskPerLot: 1950, risk: 3900,
+  riskBudget: 4000, riskPct: 2, capital: 200000, sizing: "2 lots", stopPct: 25, targetDelta: 0.55, delta: 0.54, gamma: 0.0012,
+  iv: 0.149, thetaPerLotPerDay: -900, zeroDte: false, strikes: [] };
+
+async function mock(page: Page, opts: { member?: boolean; replay?: boolean; past?: boolean; manual?: boolean | "paper" } = {}) {
   const errors: string[] = [];
   page.on("pageerror", (e) => errors.push(e.message));
   const json = (body: unknown, status = 200) => ({ status, contentType: "application/json", body: JSON.stringify(body) });
@@ -38,6 +49,10 @@ async function mock(page: Page, opts: { member?: boolean; replay?: boolean; past
     if (p === "/api/me") return route.fulfill(json(opts.member ? { mode: "oidc", user: "m", operator: false, fullView: true } : { mode: "none", user: "local-owner", operator: true }));
     if (p === "/api/execution/me") return route.fulfill(json({ user: "owner", admin: true, tenants: [{ id: 1, name: "Owner", role: "OWNER", mayAct: true, manages: true, canStop: true }] }));
     if (p === "/api/execution/accounts") return route.fulfill(json(ACCOUNTS));
+    const manual = opts.manual === "paper" ? PAPER_MANUAL : MANUAL;
+    if (p === "/api/execution/manual/accounts" && opts.manual) return route.fulfill(json([manual]));
+    if (p === "/api/execution/accounts/5/manual" && opts.manual) return route.fulfill(json({ ...manual, killSwitch: null, orders: [] }));
+    if (p === "/api/execution/accounts/5/manual/auto-quote" && opts.manual) return route.fulfill(json(QUOTE));
     if (p === "/api/status") {
       if (opts.past) return route.fulfill(json({ session: null, status: "NO_SESSION", mode: "PAPER", date: null, killSwitches: [], strategy: {}, openPositions: [], closedPositions: [] }));
       if (opts.replay) {
@@ -104,7 +119,7 @@ test.describe("desktop", () => {
     await tape.screenshot({ path: "e2e-out/cockpit_tape.png" });
     expect((await tape.boundingBox())!.height).toBeLessThan(110);   // one row at 1536 px: it follows the page
 
-    const side = page.getByRole("complementary", { name: /NIFTY: position and trade/ });
+    const side = page.getByRole("complementary", { name: "NIFTY: position" });
     const bottom = page.getByRole("region", { name: "NIFTY: market read and PCR" });
     await expect(side).toBeVisible();
     await expect(side).toContainText("NIFTY 25600 PE");                // the open one
@@ -135,6 +150,42 @@ test.describe("desktop", () => {
     expect(t.y).toBeLessThan(header.y + header.height + 12);
     await page.evaluate(() => window.scrollTo(0, 0));
     await page.screenshot({ path: "e2e-out/cockpit_desktop.png", fullPage: true });
+    expect(errors).toEqual([]);
+  });
+
+  // user 7 Dec 2026: "Move Manual trade to the single line above the chart"
+  test("the manual trade is one line right above the chart; a blocked buy says why", async ({ page }) => {
+    const errors = await mock(page, { manual: true });
+    await page.goto("/index/NIFTY");
+    const line = page.getByRole("region", { name: "Manual trade · NIFTY" });
+    await expect(line.getByRole("button", { name: "BUY NIFTY CE" })).toBeDisabled();
+    await expect(line).toContainText("LIVE · real money");
+    await expect(line).toContainText("LIVE buy blocked: its risk file follower-risk.v23.yaml");
+    await expect(page.getByRole("heading", { name: /^Manual trade/ })).toHaveCount(0);      // no panel of its own any more
+    // one row: the label, the account, the badge and the three buttons share a line
+    const tops = await line.locator("b, select, span, button").evaluateAll((els) =>
+      els.filter((e) => e.closest("[data-manual-line] > div > div") && e.parentElement === e.closest("[data-manual-line] > div > div"))
+        .map((e) => e.getBoundingClientRect()).filter((r) => r.height > 0).map((r) => Math.round(r.top + r.height / 2)));
+    expect(tops.length).toBeGreaterThanOrEqual(7);
+    expect(Math.max(...tops) - Math.min(...tops)).toBeLessThanOrEqual(4);
+    // between the chart settings and the chart
+    const box = (await line.boundingBox())!;
+    expect(box.y).toBeGreaterThan((await page.getByRole("button", { name: /Chart settings/ }).boundingBox())!.y);
+    expect(box.y + box.height).toBeLessThanOrEqual((await page.locator('svg[aria-roledescription="chart"]').first().boundingBox())!.y);
+    expect(box.height).toBeLessThan(60);
+    await page.screenshot({ path: "e2e-out/cockpit_manual_line.png" });
+    expect(errors).toEqual([]);
+  });
+
+  // review 7 Dec 2026: the line's label tooltip never shows on touch, so the confirm card says how it chose
+  test("the line's BUY card says how the strike and the size were chosen", async ({ page }) => {
+    const errors = await mock(page, { manual: "paper" });
+    await page.goto("/index/NIFTY");
+    const line = page.getByRole("region", { name: "Manual trade · NIFTY" });
+    await line.getByRole("button", { name: "BUY NIFTY CE" }).click();
+    await expect(line).toContainText("Buy 2 lots · 130 qty of NIFTY 25600 CE 08 DEC 26");
+    await expect(line).toContainText("How it was chosen: you pick CE or PE; the strike (delta ≈ 0.55, nearest expiry)");
+    await expect(line.getByRole("button", { name: /^Confirm BUY 2 lots/ })).toBeVisible();
     expect(errors).toEqual([]);
   });
 
@@ -185,13 +236,16 @@ test.describe("desktop", () => {
     await page.goto("/index/NIFTY");
     const context = page.getByRole("region", { name: "Day context · NIFTY" });
     await expect(context).toContainText("Gap at the open");
-    await expect(page.getByRole("complementary", { name: /NIFTY: position and trade/ })).toContainText("Position");
+    await expect(page.getByRole("complementary", { name: "NIFTY: position" })).toContainText("Position");
     await expect(page.getByRole("main")).toContainText("Strategies on NIFTY");
     const h = await heads(page);
     const at = (t: string) => h.findIndex((x) => x.startsWith(t));
     expect(at("Day context")).toBe(0);
     expect(at("Day context")).toBeLessThan(at("NIFTY · futures surges"));
     expect(at("Position")).toBeGreaterThan(at("NIFTY · futures surges"));
+    // the position after the OI tape and ladder (user 7 Dec 2026: "Position - after the OI ladder")
+    expect(at("Position")).toBeGreaterThan(at("NIFTY · OI tape"));
+    expect(at("Strategies on NIFTY")).toBeGreaterThan(at("Position"));
     // the strategies after the OI tape and ladder (user 3 Dec 2026)
     expect(at("Strategies on NIFTY")).toBeGreaterThan(at("NIFTY · OI tape"));
     expect(at("Market read")).toBe(h.length - 2);
@@ -247,22 +301,32 @@ test.describe("desktop", () => {
 
 test("phone: the cards follow the chart and nothing is wider than the phone", async ({ page }, info) => {
   test.skip(info.project.name !== "small-375", "one phone is enough");
-  const errors = await mock(page);
+  const errors = await mock(page, { manual: true });
   await page.goto("/index/NIFTY");
   await expect(page.getByRole("region", { name: "NIFTY now" })).toContainText("25,599.25");
   const chart = page.locator('svg[aria-roledescription="chart"]');
-  const side = page.getByRole("complementary", { name: /NIFTY: position and trade/ });
+  const side = page.getByRole("complementary", { name: "NIFTY: position" });
   await expect(side).toBeVisible();
   expect((await side.boundingBox())!.y).toBeGreaterThan((await chart.boundingBox())!.y);
   const width = page.viewportSize()!.width;
   // the cockpit's own parts (the chart-order desk's Account select is known to be wider: not part of this change)
   // every element of the tape and the side column inside the phone's width (not only their outer boxes)
-  const outside = await page.evaluate((w) => [...document.querySelectorAll<HTMLElement>('section[aria-label="NIFTY now"] *, aside *, [aria-label="Day context · NIFTY"] *, section[aria-label="NIFTY: market read and PCR"] *')]
+  const outside = await page.evaluate((w) => [...document.querySelectorAll<HTMLElement>('section[aria-label="NIFTY now"] *, aside *, [data-manual-line] *, [aria-label="Day context · NIFTY"] *, section[aria-label="NIFTY: market read and PCR"] *')]
     .filter((e) => e.getBoundingClientRect().width > 0 && e.getBoundingClientRect().right > w + 1)
     .filter((e) => ![...document.querySelectorAll<HTMLElement>("*")].some((p) => p !== e && p.contains(e)
       && getComputedStyle(p).overflowX !== "visible" && p.getBoundingClientRect().right <= w + 1))
     .slice(0, 5).map((e) => `${e.tagName.toLowerCase()} "${(e.textContent ?? "").slice(0, 30)}" right=${Math.round(e.getBoundingClientRect().right)}`), width);
   expect(outside).toEqual([]);
+  // the manual line wraps on a phone, inside its width, still above the chart
+  const manual = page.getByRole("region", { name: "Manual trade · NIFTY" });
+  await expect(manual.getByRole("button", { name: "BUY NIFTY PE" })).toBeVisible();
+  expect((await manual.boundingBox())!.y).toBeLessThan((await chart.boundingBox())!.y);
+  // review 7 Dec 2026: two rows at most (three pushed the chart down): the badge and the buttons, then account and reason
+  expect((await manual.boundingBox())!.height).toBeLessThan(90);
+  const row = async (name: string) => Math.round((await manual.getByRole("button", { name }).boundingBox())!.y);
+  expect(await row("BUY NIFTY CE")).toBe(await row("EXIT NIFTY"));
+  await expect(manual.getByText("LIVE", { exact: true })).toBeVisible();          // the short badge, LIVE only
+  await manual.screenshot({ path: "e2e-out/cockpit_manual_line_phone.png" });
   const sideBox = (await side.boundingBox())!;
   expect(sideBox.x + sideBox.width).toBeLessThanOrEqual(width + 1);
   await page.screenshot({ path: "e2e-out/cockpit_phone.png", fullPage: true });

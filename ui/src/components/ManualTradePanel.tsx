@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { type ReactNode, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { get, postJson } from "../api";
 import { ErrorNote } from "./ui";
@@ -98,13 +98,18 @@ const rupees = (v: number | null | undefined) => (v == null || !Number.isFinite(
 const px = (v: number | null | undefined) => (v == null || !Number.isFinite(v) ? "–" : v.toFixed(2));
 const hhmmss = (iso: string | null | undefined) => (iso ? iso.slice(11, 19) : "–");
 const btn = "rounded-md border px-4 py-2 text-sm font-semibold disabled:cursor-not-allowed disabled:opacity-40";
+/** the single line's buttons: the same, lower, so the row stays one line on a desktop */
+const lineBtn = "shrink-0 whitespace-nowrap rounded-md border px-3 py-1 text-sm font-semibold disabled:cursor-not-allowed disabled:opacity-40";
 /** A buy not run to its end yet: not taken by its turn, or its broker orders waiting for a session. */
 const working = (o: ManualOrderRow) => o.state === "CREATED";
 
-function modeBadge(mode: string) {
+function modeBadge(mode: string, short = false) {
   const cls = mode === "LIVE" ? "bg-rose-600 text-white" : mode === "DRY_RUN" ? "bg-warn/15 text-warn"
     : "bg-panel-2 text-muted";
-  return <span className={`rounded px-1.5 py-0.5 text-xs font-bold ${cls}`}>{mode === "LIVE" ? "LIVE · real money" : mode}</span>;
+  // short (the line above the chart, review 7 Dec 2026): a phone shows "LIVE", a wider screen the whole warning
+  const live = short ? <><span className="sm:hidden">LIVE</span><span className="hidden sm:inline">LIVE · real money</span></>
+    : "LIVE · real money";
+  return <span className={`shrink-0 whitespace-nowrap rounded px-1.5 py-0.5 text-xs font-bold ${cls}`}>{mode === "LIVE" ? live : mode}</span>;
 }
 
 function stateTone(state: string) {
@@ -127,12 +132,17 @@ export function useManualTradeShown() {
   return !accounts.error && usable.length > 0;
 }
 
+/** What the buttons do, said once (the line keeps it in the label's tooltip). */
+const HOW = "you pick CE or PE; the strike (delta ≈ 0.55, nearest expiry) and the lots (risk ≤ 2 % of capital) are chosen for you · 25 % broker stop · you exit";
+
 /**
  * {@code index} fixes the index and makes the panel compact (the index page, 2 Dec 2026: buttons and the confirmation
  * only, no order table, and nothing at all when the accounts cannot be read, so the chart page never shows an error for
- * it); without it the panel has a NIFTY / SENSEX switch and today's order table (the live page).
+ * it); without it the panel has a NIFTY / SENSEX switch and today's order table (the live page). {@code line} (with an
+ * index) is the index page's single line right above the chart (user 7 Dec 2026: "Move Manual trade to the single line
+ * above the chart"): label, account, mode and the three buttons in one row; a confirmation opens under it.
  */
-export function ManualTradePanel({ index: fixed }: { index?: string } = {}) {
+export function ManualTradePanel({ index: fixed, line = false }: { index?: string; line?: boolean } = {}) {
   const { accounts, usable } = useManualAccounts();
   const [picked, setPicked] = useState<number | null>(null);
   const [index, setIndex] = useState<(typeof INDICES)[number]>("NIFTY");
@@ -140,6 +150,19 @@ export function ManualTradePanel({ index: fixed }: { index?: string } = {}) {
   if (usable.length === 0) return null;
   const accountId = usable.some((a) => a.id === picked) ? picked! : usable[0].id;
   const shown = fixed ?? index;
+  if (line && fixed) {
+    const picker = (
+      <select aria-label="Account" value={accountId} onChange={(e) => setPicked(Number(e.target.value))}
+        className="w-full min-w-0 rounded border border-line bg-bg px-2 py-1 text-sm text-text sm:w-auto sm:max-w-[18rem]">
+        {usable.map((a) => <option key={a.id} value={a.id}>{a.name} · {a.broker} · {a.mode}</option>)}
+      </select>
+    );
+    return (
+      <section aria-label={`Manual trade · ${fixed}`} data-manual-line className="mb-2 min-w-0 rounded-lg border border-line bg-panel px-3 py-2">
+        <ManualAccountView key={`${accountId}:${shown}`} accountId={accountId} index={shown} compact picker={picker} />
+      </section>
+    );
+  }
   return (
     <section className="min-w-0 rounded-lg border border-line bg-panel">
       <header className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-4 py-2.5">
@@ -164,7 +187,9 @@ export function ManualTradePanel({ index: fixed }: { index?: string } = {}) {
   );
 }
 
-function ManualAccountView({ accountId, index, compact }: { accountId: number; index: string; compact: boolean }) {
+function ManualAccountView({ accountId, index, compact, picker }: { accountId: number; index: string; compact: boolean;
+  /** set: the single line above the chart, with this account picker in it */
+  picker?: ReactNode }) {
   const client = useQueryClient();
   const detail = useQuery({ queryKey: ["manual", accountId],
     queryFn: () => get<ManualDetail>(`/api/execution/accounts/${accountId}/manual`),
@@ -215,23 +240,53 @@ function ManualAccountView({ accountId, index, compact }: { accountId: number; i
     : pending ? "a buy is still working" : null;
   const busy = quote.isPending || buy.isPending || exit.isPending;
 
+  const line = picker !== undefined;
+  const b = line ? lineBtn : btn;
+  const holding = openHere.map((p) => `${p.quantity} ${p.symbol} @ ${px(p.entry)}`).join(", ");
+  // on a phone the line's buttons drop the index from what they show (it is the page's own index); their names keep it
+  const idx = line ? <span className="sr-only sm:not-sr-only">{index} </span> : <>{index} </>;
+  // a phone's line (review 7 Dec 2026): the badge and the three buttons on the first row, the rest under them
+  const first = line ? "order-1 sm:order-none" : "";
+  const buttons = (
+    <>
+      <button className={`${b} ${first} border-emerald-600 bg-emerald-600 text-white hover:bg-emerald-700`} disabled={busy || !!buyBlocked}
+        onClick={() => { setNote(null); buy.reset(); quote.mutate({ side: "CE", mode: a.mode }); }}>BUY {idx}CE</button>
+      <button className={`${b} ${first} border-rose-600 bg-rose-600 text-white hover:bg-rose-700`} disabled={busy || !!buyBlocked}
+        onClick={() => { setNote(null); buy.reset(); quote.mutate({ side: "PE", mode: a.mode }); }}>BUY {idx}PE</button>
+      <button className={`${b} ${first} border-line bg-bg text-text hover:bg-panel-2`}
+        disabled={busy || !a.canExit || (openHere.length === 0 && !pending)}
+        onClick={() => { setNote(null); exit.reset(); setConfirm({ kind: "EXIT" }); }}>EXIT{line ? <span className="sr-only sm:not-sr-only"> {index}</span> : ` ${index}`}</button>
+      {quote.isPending && <span className={`${first} text-sm text-muted`}>Choosing…</span>}
+    </>
+  );
+
   return (
-    <div className="space-y-3">
-      <div className="flex flex-wrap items-center gap-2 text-sm">
-        <b>{a.name}</b> <span className="text-muted">{a.broker}</span> {modeBadge(a.mode)}
-        <span className="text-muted">· you pick CE or PE; the strike (delta ≈ 0.55, nearest expiry) and the lots (risk ≤ 2 % of capital) are chosen for you · 25 % broker stop · you exit</span>
-      </div>
-      <div className="flex flex-wrap items-center gap-2">
-        <button className={`${btn} border-emerald-600 bg-emerald-600 text-white hover:bg-emerald-700`} disabled={busy || !!buyBlocked}
-          onClick={() => { setNote(null); buy.reset(); quote.mutate({ side: "CE", mode: a.mode }); }}>BUY {index} CE</button>
-        <button className={`${btn} border-rose-600 bg-rose-600 text-white hover:bg-rose-700`} disabled={busy || !!buyBlocked}
-          onClick={() => { setNote(null); buy.reset(); quote.mutate({ side: "PE", mode: a.mode }); }}>BUY {index} PE</button>
-        <button className={`${btn} border-line bg-bg text-text hover:bg-panel-2`}
-          disabled={busy || !a.canExit || (openHere.length === 0 && !pending)}
-          onClick={() => { setNote(null); exit.reset(); setConfirm({ kind: "EXIT" }); }}>EXIT {index}</button>
-        {quote.isPending && <span className="text-sm text-muted">Choosing the strike and size…</span>}
-        {buyBlocked && <span className="text-xs text-muted">{buyBlocked}</span>}
-      </div>
+    <div className={line ? "space-y-2" : "space-y-3"}>
+      {line ? (
+        // one row on a desktop: what it is, the account, its mode, the buttons, then what holds or blocks it (cut, whole on
+        // hover). A phone (review 7 Dec 2026: three rows pushed the chart down) gets two: the mode badge (only when LIVE)
+        // and the three buttons, then the account and the reason; the label and its explanation are left to the confirm card
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-sm">
+          <b className="hidden shrink-0 whitespace-nowrap sm:inline" title={HOW}>Manual trade</b>
+          <span className="order-3 flex min-w-0 max-w-[50%] sm:order-none sm:max-w-none">{picker}</span>
+          <span className={`order-1 sm:order-none ${a.mode === "LIVE" ? "" : "hidden sm:inline"}`}>{modeBadge(a.mode, true)}</span>
+          {buttons}
+          <span aria-hidden className="order-2 basis-full sm:hidden" />
+          {openHere.length > 0 && <span className="order-3 min-w-0 flex-1 truncate text-xs text-muted sm:order-none sm:flex-none" title={`Holding ${holding}`}>Holding {holding}</span>}
+          {buyBlocked && openHere.length === 0 && <span className="order-3 min-w-0 flex-1 truncate text-xs text-muted sm:order-none sm:basis-48" title={buyBlocked}>{buyBlocked}</span>}
+        </div>
+      ) : (
+        <>
+          <div className="flex flex-wrap items-center gap-2 text-sm">
+            <b>{a.name}</b> <span className="text-muted">{a.broker}</span> {modeBadge(a.mode)}
+            <span className="text-muted">· {HOW}</span>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {buttons}
+            {buyBlocked && <span className="text-xs text-muted">{buyBlocked}</span>}
+          </div>
+        </>
+      )}
       {quote.error && <p className="text-sm text-down">No contract to buy: {(quote.error as Error).message}</p>}
 
       {confirm?.kind === "BUY" && confirm.mode !== a.mode && (
@@ -240,7 +295,7 @@ function ManualAccountView({ accountId, index, compact }: { accountId: number; i
       )}
       {confirm?.kind === "BUY" && confirm.mode === a.mode && (
         <div className={`space-y-2 rounded-md border px-3 py-2 text-sm ${live ? "border-down/60 bg-down/10" : "border-line bg-panel-2"}`}>
-          <AutoChoice q={confirm.quote} account={a.name} mode={a.mode} broker={a.broker} live={live} />
+          <AutoChoice q={confirm.quote} account={a.name} mode={a.mode} broker={a.broker} live={live} how={line ? HOW : undefined} />
           <div className="flex flex-wrap gap-2">
             <button className={`${btn} ${live ? "border-rose-700 bg-rose-700" : "border-accent bg-accent"} text-white`} disabled={buy.isPending}
               onClick={() => {
@@ -280,7 +335,7 @@ function ManualAccountView({ accountId, index, compact }: { accountId: number; i
       )}
       {note && <p className={`text-sm ${note.startsWith("Not bought") ? "text-down" : "text-muted"}`}>{note}</p>}
 
-      {compact && openHere.length > 0 && (
+      {compact && !line && openHere.length > 0 && (
         <p className="text-xs text-muted">Holding {openHere.map((p) => `${p.quantity} ${p.symbol} @ ${px(p.entry)}`).join(", ")}</p>
       )}
       {!compact && a.orders.length > 0 && (
@@ -318,7 +373,10 @@ function ManualAccountView({ accountId, index, compact }: { accountId: number; i
 }
 
 /** What was chosen and why: the contract, its Greeks, the size and the strikes looked at (1 Dec 2026). */
-function AutoChoice({ q, account, mode, broker, live }: { q: ManualQuote; account: string; mode: string; broker: string; live: boolean }) {
+function AutoChoice({ q, account, mode, broker, live, how }: { q: ManualQuote; account: string; mode: string; broker: string;
+  live: boolean;
+  /** the line's card (review 7 Dec 2026): how the strike and size were chosen, since the line's label tooltip never shows on touch */
+  how?: string }) {
   const pct = (v: number | null) => (v == null ? "–" : `${(v * 100).toFixed(1)} %`);
   return (
     <div className="space-y-2">
@@ -327,6 +385,7 @@ function AutoChoice({ q, account, mode, broker, live }: { q: ManualQuote; accoun
         Buy <b>{q.lots} lot{q.lots === 1 ? "" : "s"} · {q.quantity} qty</b> of <b>{q.symbol}</b> on <b>{account}</b> ({mode})
         {" "}at about ₹{px(q.ask)} — <b>{rupees(q.cost)}</b> premium.
       </div>
+      {how && <p className="text-xs text-muted">How it was chosen: {how}.</p>}
       <div className="grid grid-cols-2 gap-x-4 gap-y-1 text-xs sm:grid-cols-4">
         <span><span className="text-muted">Spot</span> {q.spot.toLocaleString("en-IN")}</span>
         <span><span className="text-muted">Expiry</span> {q.expiry}{q.zeroDte && <b className="text-warn"> · expires today</b>}</span>
