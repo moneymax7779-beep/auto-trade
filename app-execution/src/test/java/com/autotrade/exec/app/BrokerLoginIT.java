@@ -28,6 +28,7 @@ import org.testcontainers.postgresql.PostgreSQLContainer;
 import org.testcontainers.utility.DockerImageName;
 
 import com.autotrade.account.AccountStore;
+import com.autotrade.account.BrokerAccount;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 
@@ -59,6 +60,8 @@ class BrokerLoginIT {
     private static BrokerLoginController logins;
     private static UpstoxLogin upstox;
     private static WorkspaceController workspaces;
+    private static AccountRemoval removal;
+    private static WorkspaceRemoval workspaceRemoval;
     private static KiteLoginProperties kiteProps;
     private static BrokerLoginProperties brokerProps;
     private static SessionActivation activation;
@@ -114,6 +117,8 @@ class BrokerLoginIT {
         logins = new BrokerLoginController(access, db.ds(), upstox, new KotakNeoLogin(sessions, props),
                 new GrowwLogin(sessions, props), sessions);
         workspaces = new WorkspaceController(access, db.ds(), tx, telegram, TestBrokers.live(db.ds()));
+        removal = new AccountRemoval(access, db.ds(), tx, sessions, telegram);
+        workspaceRemoval = new WorkspaceRemoval(access, db.ds(), tx, removal, telegram);
     }
 
     @AfterAll
@@ -298,15 +303,13 @@ class BrokerLoginIT {
         long firstTwin = jdbc.queryForObject("select id from acct.broker_account where paper_of_account_id = ?", Long.class, first);
         assertThat(jdbc.queryForObject("select default_broker_account_id from acct.tenant where id = ?", Long.class, t))
                 .isEqualTo(first);
-        // refused: a wrong name, the twin itself, another workspace, SUPPORT without a grant
-        assertThat(code(() -> admin.remove("ravi", first, new AccountAdminController.Remove("kotak")))).isEqualTo(400);
-        assertThat(code(() -> admin.remove("ravi", firstTwin, new AccountAdminController.Remove("Kotak paper"))))
-                .isEqualTo(400);
+        // refused: the twin itself, another workspace (one click, no typed name: user 7 Dec 2026)
+        assertThat(code(() -> removal.remove("ravi", firstTwin))).isEqualTo(400);
         member("sita");
-        assertThat(code(() -> admin.remove("sita", first, new AccountAdminController.Remove("Kotak")))).isEqualTo(404);
-        assertThat(code(() -> admin.remove("satya", first, new AccountAdminController.Remove("Kotak")))).isEqualTo(403);
+        assertThat(code(() -> removal.remove("sita", first))).isEqualTo(404);
+        assertThat(removal.check("ravi", first)).containsEntry("removable", true).containsEntry("how", "DELETE");
         // removed with its twin; the default broker moves on; the audit rows stay, marked
-        assertThat(admin.remove("ravi", first, new AccountAdminController.Remove("Kotak"))).containsEntry("removed", true);
+        assertThat(removal.remove("ravi", first)).containsEntry("removed", true).containsEntry("how", "DELETED");
         assertThat(jdbc.queryForObject("select count(*) from acct.broker_account where id in (?, ?)", Integer.class, first,
                 firstTwin)).isZero();
         assertThat(jdbc.queryForObject("select default_broker_account_id from acct.tenant where id = ?", Long.class, t))
@@ -318,12 +321,272 @@ class BrokerLoginIT {
                 Integer.class, t)).isEqualTo(1);
         // the client is free again
         account("ravi", t, "Kotak again", "KOTAK_NEO", "V502G");
-        // an account that logged in keeps its record
+        // an account that logged in keeps its record: detached, not deleted (7 Dec 2026)
         jdbc.update("insert into acct.broker_session (broker_account_id, token_ref, acquired_at, expires_at, status) values "
                 + "(?, 'session-file:kotak-x.token', now() - interval '1 day', now() - interval '20 hours', 'EXPIRED')", second);
-        assertThat(code(() -> admin.remove("ravi", second, new AccountAdminController.Remove("Kotak Neo")))).isEqualTo(409);
-        assertThat(jdbc.queryForObject("select count(*) from acct.broker_account where id = ?", Integer.class, second))
-                .isEqualTo(1);
+        assertThat(removal.check("ravi", second)).containsEntry("how", "DETACH");
+        assertThat(removal.remove("ravi", second)).containsEntry("how", "DETACHED");
+        assertThat(jdbc.queryForObject("select count(*) from acct.broker_account where id = ? and removed_at is not null",
+                Integer.class, second)).isEqualTo(1);
+        assertThat(jdbc.queryForObject("select count(*) from acct.broker_session where broker_account_id = ?", Integer.class,
+                second)).as("its session history stays").isEqualTo(1);
+    }
+
+    /**
+     * User, 7 Dec 2026 ("delete the broker details so that some other trading account may or may not use it"): a broker
+     * account that logged in and traded is removed by its trader in one click: refused while it holds a position, has a
+     * pending order or is LIVE today; then its session, token file, app and client id go, it leaves today's choice, its
+     * trades and P&amp;L stay readable, and another trader registers the same client.
+     */
+    @Test
+    void aTradedAccountIsDetachedAndItsClientIsFreeForAnotherTrader() {
+        upstoxUser = "NH4455";
+        try {
+            long t = member("divya");
+            long app = app("divya", t, "UPSTOX", "Neha app");
+            apps.keys("divya", app, new BrokerAppController.Keys("neha-key-123", "up-secret", null));
+            long acc = account("divya", t, "Upstox BM", "UPSTOX", "NH4455");
+            long kotak = account("divya", t, "Kotak", "KOTAK_NEO", "KT7788");
+            long twin = jdbc.queryForObject("select id from acct.broker_account where paper_of_account_id = ?", Long.class, acc);
+            apps.link("divya", acc, new BrokerAppController.Link(app));
+            Access.User neha = new Access(db.ds()).user("divya");
+            String state = upstox.start(neha, acc).getQuery().replaceAll(".*state=", "");
+            assertThat(upstox.callback("good", state, "divya").ok()).isTrue();
+            Path token = dir.resolve("sessions").resolve("upstox-" + acc + ".token");
+            assertThat(token).exists();
+            workspaces.broker("divya", t, new WorkspaceController.Broker(acc));
+            long omarTenant = member("farid");
+            assertThat(code(() -> create("farid", omarTenant, "Upstox", "UPSTOX", "NH4455"))).as("the client is taken")
+                    .isEqualTo(400);
+
+            // a trade on its paper twin: open, then closed (history)
+            long batch = jdbc.queryForObject("insert into exec.trade_batch (tenant_id, source, idempotency_key, status) "
+                    + "values (?, 'MANUAL', 'n1', 'DONE') returning id", Long.class, t);
+            long intent = jdbc.queryForObject("insert into exec.trade_intent (tenant_id, trade_batch_id, broker_account_id, "
+                    + "broker_type, execution_mode, strategy_id, priority, underlying, action, option_side, state, "
+                    + "idempotency_key) values (?, ?, ?, 'PAPER', 'PAPER', 'ma-cross', 1, 'NIFTY', 'ENTER', 'CE', 'EXECUTED', "
+                    + "'n1') returning id", Long.class, t, batch, twin);
+            jdbc.update("insert into exec.position (tenant_id, broker_account_id, entry_trade_intent_id, strategy_id, "
+                    + "underlying, option_side, instrument_token, symbol, quantity_open, average_entry, opened_at, status) "
+                    + "values (?, ?, ?, 'ma-cross', 'NIFTY', 'CE', 77, 'NIFTY 23000 CE', 65, 100, now(), 'OPEN')", t, twin,
+                    intent);
+            assertThat(removal.check("divya", acc)).containsEntry("removable", false).containsEntry("how", "DETACH");
+            assertThat(message(() -> removal.remove("divya", acc))).isEqualTo("409 Upstox BM cannot be removed now: 1 open "
+                    + "position. Exit or cancel first.");
+            assertThat(brokerRow(workspaces.today("divya", t), acc)).containsEntry("canRemove", true)
+                    .extractingByKey("removeBlock").asString().contains("1 open position");
+            jdbc.update("update exec.position set status = 'CLOSED', quantity_open = 0, closed_at = now(), "
+                    + "realised_gross = 1300, charges = 40 where entry_trade_intent_id = ?", intent);
+            // a pending entry
+            long pending = jdbc.queryForObject("insert into exec.trade_intent (tenant_id, trade_batch_id, broker_account_id, "
+                    + "broker_type, execution_mode, strategy_id, priority, underlying, action, option_side, state, "
+                    + "idempotency_key) values (?, ?, ?, 'PAPER', 'PAPER', 'ma-cross', 1, 'NIFTY', 'ENTER', 'PE', 'CREATED', "
+                    + "'n2') returning id", Long.class, t, batch, twin);
+            assertThat(message(() -> removal.remove("divya", acc))).contains("1 pending order");
+            jdbc.update("update exec.trade_intent set state = 'SKIPPED' where id = ?", pending);
+            // LIVE today
+            jdbc.update("insert into acct.trading_day_event (tenant_id, broker_account_id, mode, reason) values (?, ?, "
+                    + "'LIVE', 'IT')", t, acc);
+            assertThat(message(() -> removal.remove("divya", acc))).contains("LIVE today");
+            jdbc.update("insert into acct.trading_day_event (tenant_id, broker_account_id, mode, reason) values (?, ?, "
+                    + "'PAPER', 'IT')", t, acc);
+
+            // who: another workspace no, a TRADER whose account it is not no, the account's own TRADER and the admin yes
+            assertThat(code(() -> removal.remove("farid", acc))).isEqualTo(404);
+            AccountStore store = new AccountStore(db.ds());
+            long tara = store.ensureUser("gauri", "gauri");
+            store.ensureMembership(t, tara, "TRADER");
+            assertThat(code(() -> removal.remove("gauri", acc))).isEqualTo(403);
+            jdbc.update("update acct.broker_account set app_user_id = ? where id = ?", tara, kotak);
+            assertThat(removal.check("gauri", kotak)).containsEntry("removable", true);
+            // removed on a day that is Off (no broker chosen): fine (a null day's broker once threw here)
+            jdbc.update("insert into acct.trading_day_event (tenant_id, broker_account_id, mode, reason) values (?, null, "
+                    + "'PAPER', 'IT')", t);
+            jdbc.update("insert into acct.broker_session (broker_account_id, token_ref, acquired_at, expires_at, status) "
+                    + "values (?, 'session-file:kotak-g.token', now() - interval '1 day', now() - interval '20 hours', "
+                    + "'EXPIRED')", kotak);
+            assertThat(removal.remove("gauri", kotak)).containsEntry("how", "DETACHED");
+            workspaces.broker("divya", t, new WorkspaceController.Broker(acc));
+            assertThat(removal.check("satya", acc)).as("the platform admin").containsEntry("removable", true);
+
+            Map<String, Object> r = removal.remove("divya", acc);
+            assertThat(r).containsEntry("removed", true).containsEntry("how", "DETACHED");
+            Map<String, Object> row = jdbc.queryForMap("select * from acct.broker_account where id = ?", acc);
+            assertThat(row).containsEntry("display_name", "Upstox BM (removed #" + acc + ")")
+                    .containsEntry("removed_name", "Upstox BM").containsEntry("removed_client_id", "NH4455")
+                    .containsEntry("removed_by", "divya").containsEntry("external_broker_user_id", null)
+                    .containsEntry("credential_profile_id", null).containsEntry("enabled", false)
+                    .containsEntry("live_trading_enabled", false).containsEntry("account_role", "DISABLED")
+                    .containsEntry("connection_status", "DISCONNECTED");
+            assertThat(jdbc.queryForObject("select account_role from acct.broker_account where id = ?", String.class, twin))
+                    .isEqualTo("DISABLED");
+            // credentials and tokens gone: sessions revoked, token file deleted, the app (used by nothing else) deleted
+            assertThat(jdbc.queryForObject("select count(*) from acct.broker_session where broker_account_id = ? and "
+                    + "status = 'ACTIVE'", Integer.class, acc)).isZero();
+            assertThat(token).doesNotExist();
+            assertThat(jdbc.queryForObject("select count(*) from acct.broker_credential_profile where id = ?", Integer.class,
+                    app)).isZero();
+            // out of today's choice: the day is Off, the default broker moved on, the Brokers page no longer lists it
+            assertThat(jdbc.queryForObject("select broker_account_id from acct.trading_state(?, now())", Long.class, t))
+                    .isNull();
+            assertThat(jdbc.queryForObject("select default_broker_account_id from acct.tenant where id = ?", Long.class, t))
+                    .as("no other broker left").isNull();
+            assertThat(brokerRow(workspaces.today("divya", t), acc)).isNull();
+            assertThat(jdbc.queryForObject("select detail->>'how' from exec.audit_log where action = 'ACCOUNT_REMOVED' and "
+                    + "broker_account_id = ?", String.class, acc)).isEqualTo("DETACHED");
+            // history stays readable for the workspace
+            assertThat(admin.positions("divya", twin, null)).hasSize(1).first().satisfies(p -> assertThat(p)
+                    .containsEntry("status", "CLOSED"));
+            assertThat(admin.pnl("divya", twin, 30)).hasSize(1);
+            assertThat(admin.details("divya", acc)).containsEntry("name", "Upstox BM (removed #" + acc + ")");
+            // nothing is set on it again
+            assertThatThrownByMessage(() -> upstox.start(neha, acc), "was removed");
+            long other = app("divya", t, "UPSTOX", "Neha app 2");
+            assertThat(code(() -> apps.link("divya", acc, new BrokerAppController.Link(other)))).isEqualTo(400);
+            assertThat(code(() -> workspaces.broker("divya", t, new WorkspaceController.Broker(acc)))).isEqualTo(400);
+            assertThat(code(() -> removal.remove("divya", acc))).as("removed already").isEqualTo(400);
+            // review 7 Dec 2026: a second click that passed the checks before the first removal committed reaches the
+            // locked part with the row it read then; it is refused there and changes nothing (no second suffix, the saved
+            // client id kept)
+            BrokerAccount before = new AccountStore(db.ds()).byId(acc).orElseThrow();
+            assertThat(message(() -> transactions.execute(x -> removal.removeLocked(neha, before, new java.util.LinkedHashMap<>(),
+                    new java.util.ArrayList<>())))).isEqualTo("409 Upstox BM (removed #" + acc + ") is removed already");
+            assertThat(jdbc.queryForMap("select display_name, removed_client_id from acct.broker_account where id = ?", acc))
+                    .containsEntry("display_name", "Upstox BM (removed #" + acc + ")").containsEntry("removed_client_id", "NH4455");
+
+            // the client is free: another trader registers it; the name is free in the workspace
+            create("farid", omarTenant, "Upstox", "UPSTOX", "NH4455");
+            create("divya", t, "Upstox BM", "UPSTOX", "NH4456");
+        } finally {
+            upstoxUser = "7AB12C";
+        }
+    }
+
+    /**
+     * User, 7 Dec 2026 ("I should be also able to delete workspace, if by mistake duplicate is created"): a duplicate that
+     * never traded is deleted entirely (its unused broker account and app with it) and its name is free; the owner's only
+     * workspace, the platform's own and someone else's are refused.
+     */
+    @Test
+    void aDuplicateWorkspaceIsDeletedEntirely() {
+        long home = member("hari");
+        long dup = ((Number) members.addWorkspace("satya", new MembersController.NewWorkspace("hari two", "hari", "OWNER"))
+                .get("tenantId")).longValue();
+        long app = app("hari", dup, "UPSTOX", "Hari dup app");
+        apps.keys("hari", app, new BrokerAppController.Keys("hari-key-123", "up-secret", null));
+        long acc = create("hari", dup, "Upstox", "UPSTOX", "HR1234");
+        apps.link("hari", acc, new BrokerAppController.Link(app));
+        Path keyFile = dir.resolve("store");
+        long storedBefore = count(keyFile);
+
+        // who: another member's workspace 404; the platform's own 400; the owner's only workspace 403 (here: not the only)
+        member("iqbal");
+        assertThat(code(() -> workspaceRemoval.delete("iqbal", dup))).isEqualTo(404);
+        long owner = jdbc.queryForObject("select id from acct.tenant where name = 'owner'", Long.class);
+        assertThat(message(() -> workspaceRemoval.delete("satya", owner))).contains("platform's own workspace");
+        assertThat(message(() -> workspaceRemoval.delete("iqbal", jdbc.queryForObject("select tenant_id from "
+                + "acct.tenant_membership m join acct.app_user u on u.id = m.app_user_id where u.external_subject = 'iqbal'",
+                Long.class)))).startsWith("403").contains("only workspace");
+
+        assertThat(workspaceRemoval.check("hari", dup)).containsEntry("removable", true).containsEntry("how", "DELETE");
+        assertThat(workspaceRemoval.delete("hari", dup)).containsEntry("how", "DELETED").containsEntry("accounts", 1);
+        assertThat(jdbc.queryForObject("select count(*) from acct.tenant where id = ?", Integer.class, dup)).isZero();
+        assertThat(jdbc.queryForObject("select count(*) from acct.broker_account where tenant_id = ? or id = ?",
+                Integer.class, dup, acc)).isZero();
+        assertThat(jdbc.queryForObject("select count(*) from acct.broker_credential_profile where id = ?", Integer.class,
+                app)).isZero();
+        assertThat(count(keyFile)).as("the app's stored key gone").isLessThan(storedBefore);
+        assertThat(jdbc.queryForObject("select count(*) from acct.tenant_membership where tenant_id = ?", Integer.class, dup))
+                .isZero();
+        assertThat(jdbc.queryForObject("select count(*) from exec.audit_log where action = 'WORKSPACE_DELETED' and "
+                + "detail->>'name' = 'hari two'", Integer.class)).isEqualTo(1);
+        assertThat(jdbc.queryForObject("select count(*) from exec.audit_log where detail->>'deletedTenantId' = ?",
+                Integer.class, String.valueOf(dup))).as("its audit rows stay, marked").isPositive();
+        // hari is back to one workspace: their only one is not theirs to delete
+        assertThat(code(() -> workspaceRemoval.delete("hari", home))).isEqualTo(403);
+        // the name and the client are free again
+        long again = ((Number) members.addWorkspace("satya", new MembersController.NewWorkspace("hari two", "hari", "OWNER"))
+                .get("tenantId")).longValue();
+        create("hari", again, "Upstox", "UPSTOX", "HR1234");
+    }
+
+    /**
+     * User, 7 Dec 2026: a workspace that traded is closed, not erased: refused while a position is open; then its broker
+     * accounts are removed (detached), it is renamed and marked deleted, nothing is added or chosen there again, and its
+     * trades stay readable.
+     */
+    @Test
+    void aWorkspaceThatTradedIsClosedAndItsTradesStayReadable() {
+        long t = member("kiran");
+        long acc = create("kiran", t, "Kotak", "KOTAK_NEO", "KR5566");
+        long twin = jdbc.queryForObject("select id from acct.broker_account where paper_of_account_id = ?", Long.class, acc);
+        jdbc.update("insert into acct.broker_session (broker_account_id, token_ref, acquired_at, expires_at, status) values "
+                + "(?, 'session-file:kotak-k.token', now() - interval '1 hour', now() + interval '8 hours', 'ACTIVE')", acc);
+        workspaces.broker("kiran", t, new WorkspaceController.Broker(acc));
+        long batch = jdbc.queryForObject("insert into exec.trade_batch (tenant_id, source, idempotency_key, status) values "
+                + "(?, 'MANUAL', 'k1', 'DONE') returning id", Long.class, t);
+        long intent = jdbc.queryForObject("insert into exec.trade_intent (tenant_id, trade_batch_id, broker_account_id, "
+                + "broker_type, execution_mode, strategy_id, priority, underlying, action, option_side, state, "
+                + "idempotency_key) values (?, ?, ?, 'PAPER', 'PAPER', 'ma-cross', 1, 'NIFTY', 'ENTER', 'CE', 'EXECUTED', 'k1') "
+                + "returning id", Long.class, t, batch, twin);
+        jdbc.update("insert into exec.position (tenant_id, broker_account_id, entry_trade_intent_id, strategy_id, underlying, "
+                + "option_side, instrument_token, symbol, quantity_open, average_entry, opened_at, status) values "
+                + "(?, ?, ?, 'ma-cross', 'NIFTY', 'CE', 77, 'NIFTY 23000 CE', 65, 100, now(), 'OPEN')", t, twin, intent);
+        assertThat(workspaceRemoval.check("satya", t)).containsEntry("removable", false).containsEntry("how", "CLOSE");
+        assertThat(message(() -> workspaceRemoval.delete("satya", t))).startsWith("409").contains("1 open position");
+        jdbc.update("update exec.position set status = 'CLOSED', quantity_open = 0, closed_at = now(), realised_gross = 500, "
+                + "charges = 20 where entry_trade_intent_id = ?", intent);
+
+        assertThat(workspaceRemoval.delete("satya", t)).containsEntry("how", "CLOSED").containsEntry("accounts", 1);
+        Map<String, Object> row = jdbc.queryForMap("select name, deleted_name, deleted_by, deleted_at is not null deleted "
+                + "from acct.tenant where id = ?", t);
+        assertThat(row).containsEntry("name", "family-kiran (deleted #" + t + ")").containsEntry("deleted_name",
+                "family-kiran").containsEntry("deleted_by", "satya").containsEntry("deleted", true);
+        assertThat(jdbc.queryForMap("select removed_client_id, account_role, enabled from acct.broker_account where id = ?",
+                acc)).containsEntry("removed_client_id", "KR5566").containsEntry("account_role", "DISABLED")
+                .containsEntry("enabled", false);
+        assertThat(jdbc.queryForObject("select count(*) from acct.broker_session where broker_account_id = ? and status = "
+                + "'ACTIVE'", Integer.class, acc)).isZero();
+        assertThat(jdbc.queryForObject("select broker_account_id from acct.trading_state(?, now())", Long.class, t)).isNull();
+        // its people keep reading it; nothing is added or chosen there again
+        assertThat(admin.positions("kiran", twin, null)).hasSize(1);
+        assertThat(admin.pnl("kiran", twin, 30)).hasSize(1);
+        assertThat(members.me("kiran").get("tenants").toString()).contains("deleted=true");
+        assertThat(message(() -> create("kiran", t, "Kotak again", "KOTAK_NEO", "KR5567"))).contains("workspace is deleted");
+        assertThat(message(() -> app("kiran", t, "KOTAK_NEO", "Another app"))).contains("workspace is deleted");
+        assertThat(code(() -> workspaces.broker("kiran", t, new WorkspaceController.Broker(acc)))).isEqualTo(400);
+        assertThat(message(() -> workspaceRemoval.delete("satya", t))).contains("deleted already");
+        // the client is free for another workspace
+        long other = member("lalit");
+        create("lalit", other, "Kotak", "KOTAK_NEO", "KR5566");
+    }
+
+    private static long count(Path dir) {
+        try (var files = Files.walk(dir)) {
+            return files.filter(Files::isRegularFile).count();
+        } catch (IOException e) {
+            return 0;
+        }
+    }
+
+    private static long create(String who, long tenant, String name, String brokerType, String clientId) {
+        return ((Number) admin.create(who, new AccountAdminController.NewAccount(name, brokerType, null, clientId, null,
+                200_000.0, "FIXED", null, null, List.of("ma-cross"), true, tenant)).get("id")).longValue();
+    }
+
+    private static String message(Runnable call) {
+        try {
+            call.run();
+        } catch (ResponseStatusException e) {
+            return e.getStatusCode().value() + " " + e.getReason();
+        }
+        throw new AssertionError("expected a refusal");
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> brokerRow(Map<String, Object> today, long id) {
+        return ((List<Map<String, Object>>) today.get("brokers")).stream()
+                .filter(b -> ((Number) b.get("id")).longValue() == id).findFirst().orElse(null);
     }
 
     /** User, 8 Nov 2026: the app is set up from the account's row (created, linked, keys stored) in one step. */

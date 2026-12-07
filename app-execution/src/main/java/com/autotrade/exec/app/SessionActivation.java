@@ -67,6 +67,9 @@ class SessionActivation {
         if (a.brokerType() != broker) {
             throw new IllegalArgumentException(a.displayName() + " is not a " + broker + " account");
         }
+        if (AccountRemoval.removed(jdbc, a.id())) {                           // V73 (7 Dec 2026)
+            throw new IllegalArgumentException(a.displayName() + " was removed: add the broker again to log in");
+        }
         return a;
     }
 

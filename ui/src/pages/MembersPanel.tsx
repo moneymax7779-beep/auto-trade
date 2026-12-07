@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
-import { get, postJson, type ExecMe, type MemberTenant } from "../api";
+import { get, postJson, type ExecMe, type MemberTenant, type WorkspaceDeleteCheck } from "../api";
 import { ErrorNote, Panel, Table } from "../components/ui";
 
 // Family members (user, 29 Oct 2026: "family only"; trader workspaces, 7 Nov 2026), platform admin only. Each member gets a
@@ -178,6 +178,64 @@ export function MembersPanel({ onDone }: { onDone: (text: string, ok: boolean) =
             {addWorkspace.isPending ? "Creating…" : "New workspace"}</button>
         </div>
       </div>
+      {(members.data ?? []).some((t) => !t.deleted) && (
+        <div className="mt-3 border-t border-line pt-3">
+          <p className="mb-2 text-xs text-muted">
+            Workspaces. Delete one made by mistake (a duplicate): one that never had a broker login, trade or day's choice is
+            deleted entirely; any other is closed: its brokers are removed (logins, apps and client ids cleared) and nothing
+            is added or traded there again, while its trades stay readable.
+          </p>
+          <div className="space-y-2">
+            {(members.data ?? []).filter((t) => !t.deleted).map((t) => (
+              <WorkspaceRow key={t.tenantId} tenant={t} onDone={done} onError={fail} />
+            ))}
+          </div>
+        </div>
+      )}
     </Panel>
+  );
+}
+
+/** One workspace with its Delete: one click, then a one-click confirm or the reason it cannot go now (7 Dec 2026). */
+function WorkspaceRow({ tenant, onDone, onError }: { tenant: MemberTenant; onDone: (text: string) => void;
+  onError: (e: unknown) => void }) {
+  const [check, setCheck] = useState<WorkspaceDeleteCheck | null>(null);
+  const ask = useMutation({
+    mutationFn: () => get<WorkspaceDeleteCheck>(`/api/execution/workspaces/${tenant.tenantId}/delete-check`),
+    onSuccess: setCheck,
+    onError,
+  });
+  const remove = useMutation({
+    mutationFn: () => postJson<{ how: string; accounts: number }>(`/api/execution/workspaces/${tenant.tenantId}/delete`, {}),
+    onSuccess: (r) => { setCheck(null); onDone(`workspace ${tenant.tenant} ${r.how === "DELETED" ? "deleted"
+      : `closed: ${r.accounts} broker account${r.accounts === 1 ? "" : "s"} removed, its trades stay readable`}`); },
+    onError: (e) => { setCheck(null); onError(e); },
+  });
+  const people = tenant.members.filter((m) => m.role !== "SUPPORT" && m.role !== "ADMIN").map((m) => `${m.username} (${m.role})`);
+  return (
+    <div className="rounded border border-line p-2 text-sm" data-workspace={tenant.tenantId}>
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+        <span className="font-semibold">{tenant.tenant}</span>
+        <span className="text-xs text-muted">{people.length ? people.join(", ") : "no members"} · {tenant.accounts} broker
+          account{tenant.accounts === 1 ? "" : "s"}</span>
+        <button className={`${button} ml-auto`} disabled={ask.isPending || remove.isPending}
+          onClick={() => check ? setCheck(null) : ask.mutate()}>{check ? "Keep it" : "Delete"}</button>
+      </div>
+      {check && (
+        <div role="alert" className="mt-2 flex flex-wrap items-center gap-2 rounded border border-down/40 p-2 text-xs">
+          {!check.removable ? <span className="text-down">{check.reason}</span> : <>
+            <span>{check.how === "DELETE" ? `Delete ${tenant.tenant}? Nothing ever happened there: it goes entirely, with `
+              + "its members' access to it, its broker accounts and apps."
+              : `Close ${tenant.tenant}? Its ${tenant.accounts} broker account${tenant.accounts === 1 ? "" : "s"} are removed `
+              + "(logins, apps and client ids cleared, free for another workspace) and nothing is added or traded there "
+              + "again; its trades and P&L stay readable."}</span>
+            <button className="rounded bg-down px-3 py-1 text-sm font-semibold text-white disabled:opacity-40"
+              disabled={remove.isPending} onClick={() => remove.mutate()}>
+              {check.how === "DELETE" ? "Yes, delete" : "Yes, close it"}</button>
+          </>}
+          <button className={button} onClick={() => setCheck(null)}>Cancel</button>
+        </div>
+      )}
+    </div>
   );
 }
