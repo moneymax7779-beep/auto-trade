@@ -201,6 +201,9 @@ test.describe("desktop, live day", () => {
     await expect(lines.getByRole("button", { name: "Draw Buy CE" })).toBeVisible();
     await expect(lines.getByRole("button", { name: "Exit now" })).toBeVisible();          // the open trade #3
     await expect(buy.getByRole("button", { name: /BUY NIFTY CE/ })).toBeVisible();
+    // review 7 Dec 2026: the floating buy window is the only manual buy while expanded (the page's line steps aside, so no
+    // second confirm stays open behind the modal chart); it comes back on Close
+    await expect(page.locator("[data-manual-line]")).toHaveCount(0);
 
     // the day's trades take the palette in turn; the three working together never share a colour
     expect(await lineFill(page, /^#3 PE entered/)).toBe("#c026d3");
@@ -221,6 +224,7 @@ test.describe("desktop, live day", () => {
     expect(outside).toBe(0);
     await page.getByRole("button", { name: "✕ Close" }).click();
     expect(await page.locator("[inert]").count()).toBe(0);
+    await expect(page.locator("[data-manual-line]")).toHaveCount(1);
     expect(errors).toEqual([]);
   });
 });
