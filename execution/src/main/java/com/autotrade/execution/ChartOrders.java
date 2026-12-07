@@ -36,14 +36,14 @@ import tools.jackson.databind.ObjectMapper;
  * version and is written to {@code exec.chart_order_event} with who made it and the index at that moment.
  * <p>
  * P0 rules: PAPER accounts only; one working chart order per account and index (the manual path holds one manual
- * position per index); 1 to {@link ManualOrders#MAX_LOTS} lots; entries until {@code valid_until} (14:45 by default,
+ * position per index); 1 to {@link ManualOrders#MAX_LOTS} lots; entries until {@code valid_until} (15:00 by default,
  * never after the last manual buy time); a refusal is an IllegalArgumentException with the reason for the trader.
  */
 public final class ChartOrders {
 
     /** The statuses of an order still at work (the unique index allows one per account and index). */
     public static final List<String> WORKING = List.of("ARMED", "TRIGGERED", "OPEN", "EXITING");
-    public static final LocalTime DEFAULT_VALID_UNTIL = LocalTime.of(14, 45);
+    public static final LocalTime DEFAULT_VALID_UNTIL = LocalTime.of(15, 0);   // 8 Dec 2026: entries until 15:00 (was 14:45)
     /** The index must have ticked this recently for a line to be armed or moved against it. */
     static final Duration SPOT_MAX_AGE = Duration.ofSeconds(60);
     private static final ZoneId IST = ZoneId.of("Asia/Kolkata");

@@ -321,7 +321,7 @@ class ChartLineController {
 
     /**
      * The latest a line may wait: the strategy file's, and no later than any session trading the lines takes a new entry
-     * (review 28 Nov 2026: PAPER-1's paper-risk v69 and SIGNAL-1's signal-source v3 take none after 14:45, so a line
+     * (review 28 Nov 2026: PAPER-1's paper-risk v69 and SIGNAL-1's signal-source v3 took none after 14:45 (15:00 from v78 / v4), so a line
      * crossed at 14:50 was refused in both and never reached the followers).
      */
     static LocalTime latestValidUntil(LocalTime fileLatest, List<TradingSession> sessions) {
