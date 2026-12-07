@@ -1148,6 +1148,19 @@ class ExecutionLoopIT {
             assertThat(once).singleElement().asString().contains("0 of 1300 sold (NOT_SENT LIVE guard: the order book "
                     + "could not be read").contains("1300 stay open");
 
+            // review 7 Dec 2026: an exit whose worker lost the account's lease meanwhile does not try again (another
+            // worker owns the account's orders and stops now)
+            notSent.set(1);
+            List<Long> none0 = new java.util.concurrent.CopyOnWriteArrayList<>();
+            List<String> lost = new FollowerSimulator(dataSource, k.costs(), risk, flaky, none)
+                    .asExit(java.time.Duration.ofSeconds(5), java.time.Duration.ofSeconds(10)).exitPause(none0::add)
+                    .whileLeased(() -> false)
+                    .flatten(account, today, p -> new FollowerSimulator.ExitPrice(100, "given", null), "TRADER_EXIT",
+                            position, null, Map.of());
+            assertThat(lost).singleElement().asString().contains("0 of 1300 sold (NOT_SENT").doesNotContain("tries");
+            assertThat(none0).as("no pause, no second try").isEmpty();
+            assertThat(positionState(k.follower())).startsWith("OPEN");
+
             // a person's exit: tried again, sold
             notSent.set(1);
             List<Long> pauses = new java.util.concurrent.CopyOnWriteArrayList<>();

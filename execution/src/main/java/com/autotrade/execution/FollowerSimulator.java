@@ -288,6 +288,14 @@ public final class FollowerSimulator {
         return this;
     }
 
+    /** Whether this worker still holds the account's lease an exit started under (checked before every try again). */
+    private java.util.function.BooleanSupplier stillLeased = () -> true;
+
+    public FollowerSimulator whileLeased(java.util.function.BooleanSupplier leased) {
+        this.stillLeased = leased;
+        return this;
+    }
+
     FollowerSimulator exitPause(java.util.function.LongConsumer pause) {
         this.exitPause = pause;
         return this;
@@ -394,8 +402,10 @@ public final class FollowerSimulator {
                 exitGate.endTurn();
             }
         }
-        // v11's own-limit stop, or (review 19 Nov 2026) a member workspace's limit on a LIVE broker account
-        if ((risk.dailyLossCountsOpen() || venue.live()) && venue.broker() && !sessionLost && turnStep(reasons)) {
+        // v11's own-limit stop, or (review 19 Nov 2026) a member workspace's limit on a LIVE broker account. Review 7 Dec
+        // 2026: never waits for an exit (it could be minutes late): its marks are reads, its latch only stops entries, and
+        // its flatten takes each position's lock (one an exit is selling is said busy and sold again after its back-off)
+        if ((risk.dailyLossCountsOpen() || venue.live()) && venue.broker() && !sessionLost) {
             try {
                 String stop = dailyLossStop(day);
                 if (stop != null) {
@@ -1560,6 +1570,14 @@ public final class FollowerSimulator {
             return "PENDING_POSITION_EXITING";
         }
         try {
+            // review 7 Dec 2026: the step reads the strategy's open position again on its own; read it again inside the
+            // lock, so the step can only act on the position held here. Between the read above and the lock, an exit may
+            // have closed this one and be selling the next (a Flatten goes position by position): that one is the exit's,
+            // and the intent waits for the next turn
+            Map<String, Object> locked = openPosition(day.account.id(), p.strategyId(), p.underlying(), legSide);
+            if (locked != null && ((Number) locked.get("id")).longValue() != positionId) {
+                return "PENDING_POSITION_EXITING";
+            }
             return step.get();
         } finally {
             PositionLocks.unlock(positionId);
@@ -2384,11 +2402,11 @@ public final class FollowerSimulator {
     /** Whether an exit tries again before {@code deadline} (System.nanoTime), after its back-off pause. */
     private boolean tryAgain(long deadline, int tries) {
         long pause = exitBackOffMs(tries);
-        if (System.nanoTime() + pause * 1_000_000L >= deadline) {
+        if (System.nanoTime() + pause * 1_000_000L >= deadline || !stillLeased.getAsBoolean()) {
             return false;
         }
         exitPause.accept(pause);
-        return !Thread.currentThread().isInterrupted();
+        return !Thread.currentThread().isInterrupted() && stillLeased.getAsBoolean();
     }
 
     /** A child order whose end is not known (a cancel not confirmed): what filled is booked, the account reconciled. */

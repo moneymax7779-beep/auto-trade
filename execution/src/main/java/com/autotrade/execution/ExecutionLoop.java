@@ -1114,7 +1114,10 @@ public final class ExecutionLoop implements AutoCloseable {
                         return lines;
                     }));
                 } catch (IllegalStateException e) {
-                    soldNow.add(String.valueOf(e.getMessage()));          // not started: the lane below tries them
+                    // review 7 Dec 2026: not started (nothing sent); the lane below sells them and its lines say so, so
+                    // no "not exited, exit again" beside a sale that follows (a second click would sell twice)
+                    log.warn("account {} ({}): manual exit not started on an exit thread ({}): sold on the lane",
+                            account.id(), account.displayName(), e.getMessage());
                     triedNow.clear();
                 } catch (java.util.concurrent.TimeoutException e) {
                     soldNow.add("the exit is still selling after " + EXIT_RESULT_WAIT.toMinutes() + " min (it goes on); "
@@ -1129,8 +1132,18 @@ public final class ExecutionLoop implements AutoCloseable {
                 lines.addAll(soldNow);
                 // what the exit thread tried is its own (it kept trying for EXIT_RETRY_FOR); a buy that filled meanwhile
                 // in the turn this waited for is sold here
-                List<Long> open = manual().openPositions(account.id(), u, entryIntent).stream()
-                        .filter(id -> !triedNow.contains(id) && !PositionLocks.busy(id)).toList();
+                List<Long> left = manual().openPositions(account.id(), u, entryIntent).stream()
+                        .filter(id -> !triedNow.contains(id)).toList();
+                List<Long> open = new ArrayList<>();
+                for (long id : left) {
+                    if (PositionLocks.busy(id)) {
+                        // review 7 Dec 2026: said, not dropped in silence (another click's exit, or a stop being placed)
+                        lines.add("position " + id + ": another exit is selling it right now; watch the orders here "
+                                + "before doing anything in the broker's app");
+                    } else {
+                        open.add(id);
+                    }
+                }
                 if (open.isEmpty()) {
                     // code review 9 Nov 2026: no broker route is opened for nothing to sell (an idle workspace account
                     // has none by design, and a route that cannot open was a 500 instead of this answer)
@@ -1239,6 +1252,12 @@ public final class ExecutionLoop implements AutoCloseable {
                 : simulators.computeIfAbsent(account.id(), id -> follower(account, risk, route, epoch));
         if (person) {
             simulator.asExit(EXIT_POSITION_WAIT, exitRetryFor);
+            // review 7 Dec 2026: an exit tries again only while this worker still holds the account's lease it started
+            // under (a lost lease drops the route; another worker then owns the account's orders and its stops)
+            AccountLease held = leases.get(account.id());
+            if (held != null) {
+                simulator.whileLeased(() -> leases.get(account.id()) == held);
+            }
         }
         try {
             return simulator.flatten(account, day, position -> flattenPrice(position, person), reason, positionId, quantity,
@@ -1370,17 +1389,22 @@ public final class ExecutionLoop implements AutoCloseable {
      */
     private void sweepLater(BrokerAccount account, FollowerRisk risk, BrokerConnections.Route route, LocalDate day,
                             String reason, Map<String, ?> audit) {
-        Integer open = jdbc.queryForObject("select count(*) from exec.position where broker_account_id = ? and status = "
-                + "'OPEN' and quantity_open > 0", Integer.class, account.id());
-        if (open == null || open == 0) {
-            return;
-        }
+        // review 7 Dec 2026: counted on the lane, after the turn that ran beside the exit (it may book a buy that filled
+        // meanwhile); counted here, before that turn ended, such a position was missed and stayed open
         exitRunners.execute(() -> {
             try {
                 Map<String, Object> swept = new LinkedHashMap<>(audit);
                 swept.put("sweep", true);
-                List<String> lines = onLane(account, true, (epoch, borrowed) -> flattenHere(account, risk, route, epoch,
-                        borrowed, day, reason, null, null, swept));
+                // not urgent: it waits for the running turn to end (and book what it bought), never makes it yield
+                List<String> lines = onLane(account, false, (epoch, borrowed) -> {
+                    Integer open = jdbc.queryForObject("select count(*) from exec.position where broker_account_id = ? "
+                            + "and status = 'OPEN' and quantity_open > 0", Integer.class, account.id());
+                    return open == null || open == 0 ? List.<String>of() : flattenHere(account, risk, route, epoch,
+                            borrowed, day, reason, null, null, swept);
+                });
+                if (lines.isEmpty()) {
+                    return;
+                }
                 log.info("account {} ({}): {} after the flatten, swept on its lane: {}", account.id(),
                         account.displayName(), reason, lines);
             } catch (Exception e) {

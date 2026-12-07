@@ -74,3 +74,43 @@ proven; a lane watchdog now logs the lane thread's stack when a turn runs over 2
 - `ExitGateTest` (2): a turn step does not barge past a waiting exit.
 
 All simulators are PAPER/DRY_RUN; nothing reaches a broker.
+
+## Review (7 Dec 2026, after d13a641d)
+
+Fixed:
+
+- **A strategy intent could act on a position that an exit held.**
+  - What went wrong: `onPosition` locked the position it read first, but the step then read the strategy's open
+    position again. If a Flatten had just closed that one and was selling the next, the step would release the next
+    position's stop and send a second sell. Only the LIVE guard's never-short check stood in the way, and on PAPER
+    nothing did.
+  - Fix: `onPosition` reads again inside the lock and leaves the intent pending if the open position changed.
+- **After a Flatten, a position that filled meanwhile could stay open.**
+  - What went wrong: the sweep counted open positions before the turn that ran beside the exit had booked its buy.
+  - Fix: the sweep is always queued on the lane, as a normal task that does not make the turn yield, and counts there.
+- **An exit could keep retrying after its worker lost the account's lease.**
+  - Fix: before each retry it checks that the lease it started under is still held, and stops if not.
+- **The daily-loss stop sat out every running exit, and could be minutes late.**
+  - Fix: it no longer waits for the gate. Its flatten goes through the position locks: a position an exit is selling
+    is reported busy and sold again on the stop's own back-off.
+- **A manual exit's messages could contradict each other.**
+  - What went wrong: when the exit thread could not start, the result said "not exited, exit again" next to the lane's
+    sale, inviting a second click.
+  - Fix: that message is dropped.
+- **A manual exit skipped busy positions without saying so.**
+  - Fix: it now writes a line for each position another exit is selling.
+
+Not changed:
+
+- **The other account-wide steps still wait while an exit runs.** These are stop-fill booking, late fills, the stop
+  re-check and the reconciliation, and an exit can run for tens of seconds. A stop's fill is booked when the exit
+  releases that stop.
+- **An exception inside the retry loop (a lost session, a database error) skips re-arming the stop and the audit row.**
+  The re-arm is still covered: `recheckProtection` runs in a finally block, so the next turn checks and re-arms the
+  stop.
+- **The LIVE guard's sells lock belongs to one connection.** A route reopened during an exit gets a new lock. That only
+  happens after the lease is lost, and the exit now stops retrying then.
+- **Kotak's tag echo is still marked UNCONFIRMED in the code.** In practice Kotak echoes our tags: all 37 of Ravali's
+  orders in the last 7 days that reached Kotak resolved by tag.
+- **No test covers the `onPosition` race, because the window is a few milliseconds.** The fix is the re-read inside
+  the lock.
