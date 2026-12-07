@@ -26,7 +26,7 @@ public record ExitOutcome(String outcome, Long before, Long after, List<String> 
 
     /** Codes of a sell line that ended with nothing placed or a plain refusal (anything else with nothing sold: unknown). */
     static final List<String> CLEAN_REFUSALS = List.of("BROKER_REJECTED", "NO_QUOTE", "BROKER_HOLDS_LESS", "NOT_FILLED",
-            "EXIT_NOT_FILLED");
+            "EXIT_NOT_FILLED", "NOT_SENT");
 
     public static ExitOutcome refused(List<String> lines, String detail) {
         return new ExitOutcome(REFUSED, null, null, lines, detail);

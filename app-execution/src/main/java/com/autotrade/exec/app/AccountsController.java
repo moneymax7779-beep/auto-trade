@@ -451,8 +451,9 @@ class AccountsController {
      * Runs one exit and answers at the first of (user 6 Dec 2026: "the exit button should immediately trigger the broker
      * exit ... still very slow on the exit"): the exit's end (a paper fill, a refusal, nothing to sell: answered as before,
      * state DONE); the broker's acceptance of the sell order (state SENT: the button shows it at once, the fill follows in
-     * {@code GET /api/execution/exits/{exitId}} and the positions); {@link #EXIT_ACK_WAIT} (state QUEUED: still waiting
-     * for the account's lane; it sells when it gets it, never sent twice). The exit itself runs to its end either way.
+     * {@code GET /api/execution/exits/{exitId}} and the positions); {@link #EXIT_ACK_WAIT} (state QUEUED: the sell is not at
+     * the broker yet; since 7 Dec 2026 an exit no longer waits for the account's lane, only for its own position's current
+     * step and the broker's retries; never sent twice). The exit itself runs to its end either way.
      */
     private Map<String, Object> exitNow(BrokerAccount a, long positionId, Access.User user, Long quantity, String reason)
             throws Exception {
@@ -501,8 +502,9 @@ class AccountsController {
         }
         String exitId = java.util.UUID.randomUUID().toString();
         boolean acked = sent.isDone();
-        List<String> first = acked ? List.of(sent.join()) : List.of("queued: waiting for " + a.displayName() + "'s lane; "
-                + "it sells when it gets it (nothing is sent twice): check the position before doing anything else");
+        List<String> first = acked ? List.of(sent.join()) : List.of("queued: " + a.displayName() + "'s sell is not at the "
+                + "broker yet (the position's current step, or the broker not answering: it is tried again); nothing is sent "
+                + "twice: check the position before doing anything else");
         java.time.Instant now = java.time.Instant.now();
         exits.values().removeIf(x -> x.at().isBefore(now.minus(EXIT_KEY_TTL)));
         exits.put(exitId, new ExitState(now, a.tenantId(), a.displayName(), acked ? "SENT" : "QUEUED", first));

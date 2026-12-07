@@ -48,7 +48,15 @@ public final class BrokerReconciler {
 
     private static final ZoneId IST = ZoneId.of("Asia/Kolkata");
 
-    public record Check(boolean matched, List<String> differences) {
+    /** {@code skipped}: why nothing was judged (an exit ran on the account during the check), else null. */
+    public record Check(boolean matched, List<String> differences, String skipped) {
+        public Check(boolean matched, List<String> differences) {
+            this(matched, differences, null);
+        }
+
+        static Check skipped(String why) {
+            return new Check(true, List.of(), why);
+        }
     }
 
     /**
@@ -100,15 +108,47 @@ public final class BrokerReconciler {
     }
 
     public Check check(BrokerAccount account, BrokerConnection broker) {
+        return check(account, broker, ExitGate.OPEN);
+    }
+
+    /**
+     * As above, beside the account's exits (user 7 Dec 2026: a person's exit runs on its own thread now, not after the
+     * turn). An exit between our read and the broker's would show as a difference (sold at the broker, not booked yet),
+     * and the cut of our working sells or a hand-sale booking would act on the very order the exit is working. So the
+     * check judges only when no exit started or ended since before its reads, and holds {@code gate} while it judges (an
+     * exit waits for that, never for the reads: the broker's books are read first). Otherwise it is skipped, nothing
+     * judged or remembered, and runs again next turn.
+     */
+    public Check check(BrokerAccount account, BrokerConnection broker, ExitGate gate) {
+        long since = gate.epoch();
+        if (gate.exitsRunning()) {
+            return Check.skipped("an exit runs on the account");
+        }
         Instant now = Instant.now();
-        Instant previous = lastCheck.put(account.id(), now);
         Map<String, Long> ours = new TreeMap<>();
         jdbc.query("select instrument_key, sum(quantity_open) from exec.position where broker_account_id = ? "
                 + "and status <> 'CLOSED' and quantity_open > 0 group by 1", rs -> {
                     ours.put(String.valueOf(rs.getString(1)), rs.getLong(2));
                 }, account.id());
-        Map<String, Long> theirs = new TreeMap<>();
         List<BrokerPosition> positions = broker.positions();
+        BrokerBooks books = new BrokerBooks(broker);
+        if (!ours.isEmpty()) {
+            books.prefetch();                                // read before the gate: an exit never waits for a read
+        }
+        if (!gate.tryTurnSince(since)) {
+            return Check.skipped("an exit ran during the check");
+        }
+        try {
+            return judge(account, broker, books, now, ours, positions);
+        } finally {
+            gate.endTurn();
+        }
+    }
+
+    private Check judge(BrokerAccount account, BrokerConnection broker, BrokerBooks books, Instant now,
+                        Map<String, Long> ours, List<BrokerPosition> positions) {
+        Instant previous = lastCheck.put(account.id(), now);
+        Map<String, Long> theirs = new TreeMap<>();
         brokerDays.put(account.id(), new BrokerDay(now, List.copyOf(positions)));
         for (BrokerPosition p : positions) {
             if (p.netQuantity() != 0) {
@@ -122,7 +162,6 @@ public final class BrokerReconciler {
         // review 16 Nov 2026: only "the broker holds more than ours" can be accepted by a release (a hand buy, the 16 Nov
         // case); the broker holding less means our stop or exit could oversell into a short, and engages every time
         java.util.Set<String> acceptable = new java.util.HashSet<>();
-        BrokerBooks books = new BrokerBooks(broker);
         for (String key : union(ours, theirs)) {
             long o = ours.getOrDefault(key, 0L), t = theirs.getOrDefault(key, 0L);
             if (o == t) {
@@ -432,6 +471,18 @@ public final class BrokerReconciler {
 
         BrokerBooks(BrokerConnection broker) {
             this.broker = broker;
+        }
+
+        /** Reads the order book and the carry now; one that fails is read again when it is needed. */
+        void prefetch() {
+            try {
+                orders();
+            } catch (com.autotrade.broker.BrokerException e) {
+                if (e.kind() == com.autotrade.broker.BrokerException.Kind.SESSION) {
+                    throw e;
+                }
+            }
+            carriedOrNone();
         }
 
         List<BrokerOrder> orders() {

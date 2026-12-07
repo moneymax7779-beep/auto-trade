@@ -28,6 +28,9 @@ class ExitOutcomeTest {
         assertThat(ExitOutcome.classify(130, 130L, false, List.of("X: 0 of 130 sold (EXIT_NOT_FILLED exit chase ran out: 0 "
                 + "of 130 filled); 130 stay open"), List.of("CANCELLED"), null).outcome())
                 .as("chased and cancelled, the cancel confirmed").isEqualTo("REFUSED");
+        assertThat(ExitOutcome.classify(130, 130L, false, List.of("X: 0 of 130 sold (NOT_SENT LIVE guard: the order book "
+                + "could not be read, X1 not sent: timed out); 130 stay open"), List.of("REJECTED"), null).outcome())
+                .as("the guard never sent it (7 Dec, Ravali): nothing at the broker, known").isEqualTo("REFUSED");
         ExitOutcome thrown = ExitOutcome.classify(130, 130L, false, List.of("the exit failed: boom"), List.of(),
                 new IllegalStateException("boom"));
         assertThat(thrown.outcome()).isEqualTo("REFUSED");

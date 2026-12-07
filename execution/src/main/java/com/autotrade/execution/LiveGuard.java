@@ -49,8 +49,30 @@ public final class LiveGuard implements BrokerConnection {
         this.lotSize = lotSize;
     }
 
+    /**
+     * Sells and modifies are checked and sent one at a time (user 7 Dec 2026: a person's exit now runs beside the account's
+     * turn, not after it). Two sells of one contract that each read the book before the other was placed would both pass
+     * the never-short check; under this lock the second reads a book that already holds the first. Held for one book read
+     * and one place, never for a fill.
+     */
+    // code review 7 Dec 2026: fair, so a person's exit waiting here is next, never overtaken by the turn's next stop
+    private final java.util.concurrent.locks.ReentrantLock sells = new java.util.concurrent.locks.ReentrantLock(true);
+
     @Override
     public void place(OrderRequest r) {
+        if (r.side() != OrderSide.SELL) {
+            checkedPlace(r);
+            return;
+        }
+        sells.lock();
+        try {
+            checkedPlace(r);
+        } finally {
+            sells.unlock();
+        }
+    }
+
+    private void checkedPlace(OrderRequest r) {
         List<BrokerOrder> book = book(r.clientOrderId());
         String product = broker.product();
         if (book.stream().anyMatch(o -> r.clientOrderId().equals(o.clientTag()))) {
@@ -93,6 +115,15 @@ public final class LiveGuard implements BrokerConnection {
 
     @Override
     public void modify(String clientOrderId, long quantity, double limitPrice, double triggerPrice) {
+        sells.lock();
+        try {
+            checkedModify(clientOrderId, quantity, limitPrice, triggerPrice);
+        } finally {
+            sells.unlock();
+        }
+    }
+
+    private void checkedModify(String clientOrderId, long quantity, double limitPrice, double triggerPrice) {
         List<BrokerOrder> book = book(clientOrderId);
         String product = broker.product();
         BrokerOrder o = book.stream().filter(b -> clientOrderId.equals(b.clientTag())).findFirst().orElse(null);
@@ -122,8 +153,8 @@ public final class LiveGuard implements BrokerConnection {
             if (e.kind() == BrokerException.Kind.SESSION) {
                 throw e;
             }
-            throw new BrokerException(BrokerException.Kind.RETRYABLE, "LIVE guard: the order book could not be read, "
-                    + clientOrderId + " not sent: " + e.getMessage(), e);
+            throw BrokerException.notSent("LIVE guard: the order book could not be read, " + clientOrderId
+                    + " not sent: " + e.getMessage(), e);
         }
     }
 

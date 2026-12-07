@@ -151,7 +151,7 @@ public final class FollowerSimulator {
     private String workerId;                     // set by an execution worker: claim intents before running them
     private Long leaseEpoch;                     // the worker's lease epoch, recorded on every order (fencing)
     private final Map<String, Day> days = new java.util.HashMap<>();   // per account and date, across worker ticks
-    private final Set<String> protectionChecked = new HashSet<>();       // account:date whose stops were verified
+    private final Set<String> protectionChecked = java.util.concurrent.ConcurrentHashMap.newKeySet();   // account:date, stops verified
     private final Map<Long, Integer> unarmedTries = new java.util.HashMap<>();   // position -> stop not confirmed, in a row
     private final Map<Long, Instant> protectRetryAt = new java.util.HashMap<>(); // position -> its stop's next try
 
@@ -256,6 +256,76 @@ public final class FollowerSimulator {
         return this;
     }
 
+    /**
+     * The account's exits against this turn's account-wide steps ({@link ExitGate}, user 7 Dec 2026: exits run on their own
+     * thread now, beside the turn): stop fills, late fills, stops re-armed and the daily-loss check wait for the next turn
+     * while an exit runs. {@link ExitGate#OPEN} (replays, tests): never.
+     */
+    private ExitGate exitGate = ExitGate.OPEN;
+
+    public FollowerSimulator exitGate(ExitGate gate) {
+        this.exitGate = gate == null ? ExitGate.OPEN : gate;
+        return this;
+    }
+
+    /**
+     * How long {@link #flatten} waits for a position another step is selling or re-stopping ({@link PositionLocks}); zero
+     * (the turn's own flatten): it only tries, and leaves a busy position to the exit that holds it.
+     */
+    private java.time.Duration positionWait = java.time.Duration.ZERO;
+    /**
+     * How long {@link #flatten} keeps trying a sale that did not reach the broker or did not fill (user 7 Dec 2026, "no
+     * exception to this"); zero: one try, as before.
+     */
+    private java.time.Duration exitRetryFor = java.time.Duration.ZERO;
+    /** Sleeps between an exit's tries (tests: none). */
+    private java.util.function.LongConsumer exitPause = FollowerSimulator::pause;
+
+    /** Makes this simulator a person's exit: it waits for its positions and keeps trying a sale for {@code retryFor}. */
+    public FollowerSimulator asExit(java.time.Duration positionWait, java.time.Duration retryFor) {
+        this.positionWait = positionWait;
+        this.exitRetryFor = retryFor;
+        return this;
+    }
+
+    /** Whether this worker still holds the account's lease an exit started under (checked before every try again). */
+    private java.util.function.BooleanSupplier stillLeased = () -> true;
+
+    public FollowerSimulator whileLeased(java.util.function.BooleanSupplier leased) {
+        this.stillLeased = leased;
+        return this;
+    }
+
+    FollowerSimulator exitPause(java.util.function.LongConsumer pause) {
+        this.exitPause = pause;
+        return this;
+    }
+
+    private static void pause(long ms) {
+        try {
+            Thread.sleep(ms);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    /**
+     * The gate for one account-wide step of the turn: true when no exit runs on the account (the caller ends it with
+     * {@link ExitGate#endTurn}); false: the step is left for the next turn.
+     */
+    private boolean turnStep(Map<String, Integer> reasons) {
+        if (exitGate.tryTurn()) {
+            return true;
+        }
+        reasons.merge("WAITS_FOR_EXIT", 1, Integer::sum);
+        return false;
+    }
+
+    /** Every stop of the account is checked again on the next turn (an exit beside the turn may have left a rest). */
+    public void recheckProtection(long accountId) {
+        protectionChecked.removeIf(k -> k.startsWith(accountId + ":"));
+    }
+
     private boolean yielding(Map<String, Integer> reasons) {
         if (!yieldTo.getAsBoolean()) {
             return false;
@@ -282,7 +352,9 @@ public final class FollowerSimulator {
             // nothing read or sent this turn: the waiting exit has the lane; every step below runs next turn
             return new DayResult(account.displayName(), 0, 0, 0, 0, day.todayNet(), reasons);
         }
-        if (venue.broker() && !sessionLost) {
+        // user 7 Dec 2026: a person's exit runs beside this turn now; each account-wide step below books or re-arms what an
+        // exit may be selling right now, so it runs only while no exit runs (ExitGate) and is otherwise left for next turn
+        if (venue.broker() && !sessionLost && turnStep(reasons)) {
             try {
                 for (FollowerVenue.StopFill stop : venue.stopFills(account)) {   // stops that sold while held
                     book(day, stop.positionId(), stop.quantity(), stop.price(), stop.at(), "BROKER_STOP");
@@ -296,9 +368,11 @@ public final class FollowerSimulator {
                 } else {
                     reasons.merge("STOP_READ_" + e.kind(), 1, Integer::sum);     // read again next turn
                 }
+            } finally {
+                exitGate.endTurn();
             }
         }
-        if (venue.broker() && !sessionLost) {
+        if (venue.broker() && !sessionLost && turnStep(reasons)) {
             try {
                 adoptLateFills(day);
             } catch (BrokerException e) {
@@ -309,20 +383,28 @@ public final class FollowerSimulator {
                 } else {
                     reasons.merge("LATE_FILL_READ_" + e.kind(), 1, Integer::sum);
                 }
+            } finally {
+                exitGate.endTurn();
             }
         }
         // review 8 Nov 2026: marked checked only once every open position's stop is confirmed armed (it was marked
         // before the check, so a position whose stop failed after a redeploy stayed without one all day); tried each turn
         String checked = account.id() + ":" + date;
-        if (venue.broker() && !sessionLost && !protectionChecked.contains(checked)) {
-            int unarmed = ensureProtected(day);             // recovery: every open position has its broker stop
-            if (unarmed < 0) {
-                sessionLost = true;
-            } else if (unarmed == 0) {
-                protectionChecked.add(checked);
+        if (venue.broker() && !sessionLost && !protectionChecked.contains(checked) && turnStep(reasons)) {
+            try {
+                int unarmed = ensureProtected(day);         // recovery: every open position has its broker stop
+                if (unarmed < 0) {
+                    sessionLost = true;
+                } else if (unarmed == 0) {
+                    protectionChecked.add(checked);
+                }
+            } finally {
+                exitGate.endTurn();
             }
         }
-        // v11's own-limit stop, or (review 19 Nov 2026) a member workspace's limit on a LIVE broker account
+        // v11's own-limit stop, or (review 19 Nov 2026) a member workspace's limit on a LIVE broker account. Review 7 Dec
+        // 2026: never waits for an exit (it could be minutes late): its marks are reads, its latch only stops entries, and
+        // its flatten takes each position's lock (one an exit is selling is said busy and sold again after its back-off)
         if ((risk.dailyLossCountsOpen() || venue.live()) && venue.broker() && !sessionLost) {
             try {
                 String stop = dailyLossStop(day);
@@ -336,6 +418,8 @@ public final class FollowerSimulator {
                 sessionLost = true;
                 lostBy = e;
                 loseSession(account, e);
+            } finally {
+                exitGate.endTurn();
             }
         }
         List<Pending> pending = pending(account.id(), copyGroupId, date);
@@ -376,9 +460,9 @@ public final class FollowerSimulator {
                     } else {
                         outcomes.add(switch (p.action()) {
                             case "ENTER" -> enter(day, p);
-                            case "ADD" -> add(day, p);
-                            case "RESTOP" -> restop(day, p);
-                            case "EXIT" -> exit(day, p);
+                            case "ADD" -> onPosition(day, p, () -> add(day, p));
+                            case "RESTOP" -> onPosition(day, p, () -> restop(day, p));
+                            case "EXIT" -> onPosition(day, p, () -> exit(day, p));
                             default -> reject(p, "UNKNOWN_ACTION", "no such action: " + p.action());
                         });
                     }
@@ -1469,6 +1553,37 @@ public final class FollowerSimulator {
 
     // ---------------------------------------------------------------- exits
 
+    /**
+     * An intent on the account's open position of its strategy (ADD, RESTOP, EXIT) runs holding that position's lock
+     * (user 7 Dec 2026): while a person's exit is selling it, the intent waits for the next turn (PENDING), never for the
+     * exit. Nothing held: the step itself says so.
+     */
+    private String onPosition(Day day, Pending p, java.util.function.Supplier<String> step) {
+        String legSide = "EXIT".equals(p.action()) && p.legGroup() != null && p.legGroup().startsWith("STRADDLE:")
+                ? p.legGroup().substring(9) : null;
+        Map<String, Object> position = openPosition(day.account.id(), p.strategyId(), p.underlying(), legSide);
+        if (position == null) {
+            return step.get();
+        }
+        long positionId = ((Number) position.get("id")).longValue();
+        if (!PositionLocks.tryLock(positionId)) {
+            return "PENDING_POSITION_EXITING";
+        }
+        try {
+            // review 7 Dec 2026: the step reads the strategy's open position again on its own; read it again inside the
+            // lock, so the step can only act on the position held here. Between the read above and the lock, an exit may
+            // have closed this one and be selling the next (a Flatten goes position by position): that one is the exit's,
+            // and the intent waits for the next turn
+            Map<String, Object> locked = openPosition(day.account.id(), p.strategyId(), p.underlying(), legSide);
+            if (locked != null && ((Number) locked.get("id")).longValue() != positionId) {
+                return "PENDING_POSITION_EXITING";
+            }
+            return step.get();
+        } finally {
+            PositionLocks.unlock(positionId);
+        }
+    }
+
     private String exit(Day day, Pending p) {
         String legSide = p.legGroup() != null && p.legGroup().startsWith("STRADDLE:") ? p.legGroup().substring(9) : null;
         Map<String, Object> position = openPosition(day.account.id(), p.strategyId(), p.underlying(), legSide);
@@ -1575,51 +1690,62 @@ public final class FollowerSimulator {
      */
     private void retry(Day day, Instant at) {
         for (Retry r : List.copyOf(day.retries)) {
-            Pending p = r.add();
-            Map<String, Object> position = jdbc.queryForList("select id, quantity_open, average_entry, sizing_scale, status "
-                    + "from exec.position where id = ?", r.positionId()).getFirst();
-            if (!"OPEN".equals(position.get("status"))) {
-                day.retries.remove(r);
-                continue;
+            if (!PositionLocks.tryLock(r.positionId())) {
+                continue;                                  // an exit is selling it: tried again when another exit frees capital
             }
-            double ask = quotes.askAt(day.date, p.underlying(), p.token(), at);
-            if (!(ask > 0)) {
-                day.retries.remove(r);
-                day.retried.merge("RETRY_NO_QUOTE", 1, Integer::sum);
-                continue;
+            try {
+                retryOne(day, at, r);
+            } finally {
+                PositionLocks.unlock(r.positionId());
             }
-            double scale = ((Number) position.get("sizing_scale")).doubleValue();
-            long held = ((Number) position.get("quantity_open")).longValue();
-            long lots = Math.max(1, (long) Math.floor(p.strategyLots() * scale));
-            if (p.bookQuantity() >= 0) {
-                lots = Math.min(lots, (long) (p.bookQuantity() - held) / p.lotSize());
-            }
-            if (lots < 1) {
-                day.retries.remove(r);
-                continue;
-            }
-            long quantity = lots * p.lotSize();
-            double price = buyPrice(ask);
-            String refused = check(day, p, true, 0, lots, quantity * price);
-            if (refused != null) {
-                if (!refused.equals("REJECTED_CAPITAL")) {
-                    day.retries.remove(r);
-                }
-                continue;
-            }
-            FollowerVenue.Fill fill = order(day.account, p, "ENTRY", "BUY", quantity, price, 2);
-            if (fill.quantity() == 0) {
-                day.retries.remove(r);
-                continue;
-            }
-            addToPosition(day, p, r.positionId(), held, ((Number) position.get("average_entry")).doubleValue(), fill);
-            protect(day, p, r.positionId());
-            jdbc.update("update exec.trade_intent set state = 'EXECUTED', quantity = ?, attempts = attempts + 1, "
-                    + "reject_code = 'CAPITAL_RETRIED', reject_reason = ?, updated_at = now() where id = ?", fill.quantity(),
-                    "filled on retry at " + at + " for " + fill.price(), p.intentId());
-            day.retries.remove(r);
-            day.retried.merge("EXECUTED_RETRY", 1, Integer::sum);
         }
+    }
+
+    private void retryOne(Day day, Instant at, Retry r) {
+        Pending p = r.add();
+        Map<String, Object> position = jdbc.queryForList("select id, quantity_open, average_entry, sizing_scale, status "
+                + "from exec.position where id = ?", r.positionId()).getFirst();
+        if (!"OPEN".equals(position.get("status"))) {
+            day.retries.remove(r);
+            return;
+        }
+        double ask = quotes.askAt(day.date, p.underlying(), p.token(), at);
+        if (!(ask > 0)) {
+            day.retries.remove(r);
+            day.retried.merge("RETRY_NO_QUOTE", 1, Integer::sum);
+            return;
+        }
+        double scale = ((Number) position.get("sizing_scale")).doubleValue();
+        long held = ((Number) position.get("quantity_open")).longValue();
+        long lots = Math.max(1, (long) Math.floor(p.strategyLots() * scale));
+        if (p.bookQuantity() >= 0) {
+            lots = Math.min(lots, (long) (p.bookQuantity() - held) / p.lotSize());
+        }
+        if (lots < 1) {
+            day.retries.remove(r);
+            return;
+        }
+        long quantity = lots * p.lotSize();
+        double price = buyPrice(ask);
+        String refused = check(day, p, true, 0, lots, quantity * price);
+        if (refused != null) {
+            if (!refused.equals("REJECTED_CAPITAL")) {
+                day.retries.remove(r);
+            }
+            return;
+        }
+        FollowerVenue.Fill fill = order(day.account, p, "ENTRY", "BUY", quantity, price, 2);
+        if (fill.quantity() == 0) {
+            day.retries.remove(r);
+            return;
+        }
+        addToPosition(day, p, r.positionId(), held, ((Number) position.get("average_entry")).doubleValue(), fill);
+        protect(day, p, r.positionId());
+        jdbc.update("update exec.trade_intent set state = 'EXECUTED', quantity = ?, attempts = attempts + 1, "
+                + "reject_code = 'CAPITAL_RETRIED', reject_reason = ?, updated_at = now() where id = ?", fill.quantity(),
+                "filled on retry at " + at + " for " + fill.price(), p.intentId());
+        day.retries.remove(r);
+        day.retried.merge("EXECUTED_RETRY", 1, Integer::sum);
     }
 
     // ---------------------------------------------------------------- records
@@ -2058,111 +2184,27 @@ public final class FollowerSimulator {
         Day day = new Day(account, date);
         List<String> lines = new ArrayList<>();
         List<String> sources = new ArrayList<>();
-        for (Map<String, Object> pos : jdbc.queryForList("select p.id, p.entry_trade_intent_id, p.strategy_id, p.underlying, "
-                + "p.option_side, p.instrument_token, p.instrument_key, p.symbol, p.quantity_open, p.average_entry, p.opened_at, "
-                + "d.lot_size, i.execution_mode from exec.position p join exec.trade_intent i on i.id = p.entry_trade_intent_id "
-                + "join exec.trade_batch b on b.id = i.trade_batch_id join exec.signal_decision d on d.id = b.signal_decision_id "
-                + "where p.broker_account_id = ? and p.status = 'OPEN' and (?::bigint is null or p.id = ?) order by p.id", account.id(),
-                onlyPosition, onlyPosition)) {
-            long positionId = ((Number) pos.get("id")).longValue();
-            String symbol = (String) pos.get("symbol");
-            String why = routeMismatch((String) pos.get("execution_mode"));
-            if (why != null) {
-                // nothing sent, its stop untouched: the exit would not reach the book the position is in
-                lines.add(symbol + ": NOT exited, " + why);
-                sources.add(symbol + ": refused (route)");
-                log.error("account {} ({}): position {} not exited: {}", account.id(), account.displayName(), positionId, why);
+        Map<String, Object> tries = new LinkedHashMap<>();
+        for (Map<String, Object> listed : jdbc.queryForList(FLATTEN_POSITIONS + "and (?::bigint is null or p.id = ?) "
+                + "order by p.id", account.id(), onlyPosition, onlyPosition)) {
+            long positionId = ((Number) listed.get("id")).longValue();
+            // user 7 Dec 2026: an exit runs beside the account's turn; it holds the position while it sells it, and waits
+            // (positionWait) for a step that is selling or re-stopping it now, then reads it again
+            if (!PositionLocks.lock(positionId, positionWait)) {
+                String symbol = (String) listed.get("symbol");
+                lines.add(symbol + ": NOT flattened, another step is selling or re-stopping it right now; exit again "
+                        + "once that ends");
+                sources.add(symbol + ": busy");
                 continue;
             }
-            ExitPrice priced;
-            if (venue.broker()) {
-                // second review 20 Nov 2026: a broker prices the sale from its own quote; the estimate only stands in for a
-                // DRY_RUN replay's missing quote, so an estimate that fails or has no price never stops a real exit (the
-                // entry price stands in, as before this change)
-                // user 6 Dec 2026 (exits still slow on 4 Dec): a LIVE broker never uses the estimate, and reading it is a
-                // stored-bid query on md.option_tick by token (no token index) before every sale; it is skipped there
-                try {
-                    priced = venue.live() ? null : price.apply(pos);
-                } catch (RuntimeException e) {
-                    log.warn("account {}: exit estimate of {} not read ({}): the broker prices it", account.id(), symbol,
-                            e.getMessage());
-                    priced = null;
+            try {
+                List<Map<String, Object>> now = jdbc.queryForList(FLATTEN_POSITIONS + "and p.id = ?", account.id(),
+                        positionId);
+                if (!now.isEmpty()) {          // else closed while it waited (another exit, its strategy, its stop)
+                    flattenOne(day, account, now.getFirst(), price, reason, quantity, lines, sources, tries);
                 }
-                if (priced == null || priced.refusal() != null || !(priced.price() > 0)) {
-                    priced = new ExitPrice(((Number) pos.get("average_entry")).doubleValue(), "entry", null);
-                }
-            } else {
-                priced = price.apply(pos);
-            }
-            if (!venue.broker() && priced.refusal() != null) {
-                // admin exit desk, user 20 Nov 2026: a person's paper exit without a fresh quote is refused (it used to be
-                // booked at the entry price, a fake zero P&L); nothing is sold, the position stays open
-                lines.add(symbol + ": NOT exited, " + priced.refusal());
-                sources.add(symbol + ": refused (" + priced.source() + ")");
-                continue;
-            }
-            sources.add(symbol + ": " + (venue.broker() ? "broker" : priced.source()
-                    + (priced.note() == null ? "" : " (" + priced.note() + ")")));
-            // a simulated sale not at a fresh bid says what it was priced at (review 20 Nov 2026: "last bid 14 min old")
-            String priceNote = venue.broker() || priced.note() == null ? "" : " (" + priced.note() + ")";
-            String unresolved = venue.unresolvedSell(account, positionId, null);
-            if (unresolved != null) {
-                // review 8 Nov 2026: an earlier sell of the contract may have sold it already: its stop stays, nothing sold
-                lines.add(symbol + ": NOT flattened, sell " + unresolved + " has an unknown outcome (looked at each turn)");
-                continue;
-            }
-            Long brokerHolds = venue.brokerHolds(account, InstrumentKeys.normalize((String) pos.get("instrument_key"),
-                    ((Number) pos.get("instrument_token")).longValue()));
-            long held = ((Number) pos.get("quantity_open")).longValue();
-            int lotSize = ((Number) pos.get("lot_size")).intValue();
-            if (quantity != null && (lotSize <= 0 || quantity % lotSize != 0)) {
-                throw new IllegalArgumentException(quantity + " is not a whole number of lots of " + lotSize);
-            }
-            if (brokerHolds != null && brokerHolds < held) {
-                // review 8 Nov 2026: sold by hand in Kite: the guard would refuse the sell; the stop stays as it is
-                lines.add(symbol + ": NOT flattened, the broker holds " + brokerHolds + " of our " + held
-                        + " (sold by hand? reconciliation books it)");
-                continue;
-            }
-            FollowerVenue.Release release = venue.release(account, positionId);
-            if (release.retryLater()) {
-                lines.add(symbol + ": NOT flattened, " + release.reason());
-                continue;
-            }
-            if (release.soldQuantity() > 0) {
-                book(day, positionId, release.sold(), release.at(), "BROKER_STOP");
-            }
-            long open = jdbc.queryForObject("select quantity_open from exec.position where id = ?", Long.class, positionId);
-            if (open <= 0) {
-                lines.add(symbol + ": the broker stop had sold it");
-                continue;
-            }
-            long sell = quantity == null ? open : Math.min(open, quantity);
-            long intent = ((Number) pos.get("entry_trade_intent_id")).longValue();
-            int attempt = jdbc.queryForObject("select coalesce(max(attempt_no), 0) + 1 from exec.order_execution "
-                    + "where trade_intent_id = ? and role = 'EMERGENCY_EXIT'", Integer.class, intent);
-            long token = ((Number) pos.get("instrument_token")).longValue();
-            FollowerVenue.Fill fill = venue.execute(new FollowerVenue.OrderSpec(account, intent,
-                    (String) pos.get("execution_mode"), "EMERGENCY_EXIT", "SELL", (String) pos.get("underlying"), token,
-                    InstrumentKeys.normalize((String) pos.get("instrument_key"), token), symbol,
-                    lotSize, sell, priced.price(), java.time.Instant.now(),
-                    attempt, leaseEpoch));
-            if (fill.quantity() > 0) {
-                book(day, positionId, fill.parts(), fill.at(), reason);
-            }
-            if (fill.quantity() < open) {
-                // review 17 Nov 2026: say whether the rest really has its stop again (protect may fail: the account is
-                // then stopped with "flatten left ... without a broker stop" and the stop is retried); user 25 Nov 2026:
-                // a stop placed but not yet in the broker's book on the read right after is said as placed
-                String rest = restStopNote(venue.broker(), protectRest(day, positionId, symbol));
-                lines.add(fill.quantity() == sell && sell < open
-                        ? symbol + ": " + sell + " of " + open + " sold at " + String.format(java.util.Locale.ROOT, "%.2f",
-                                fill.price()) + priceNote + "; " + (open - sell) + " stay open" + rest
-                        : symbol + ": " + fill.quantity() + " of " + sell + " sold (" + fill.code() + " " + fill.reason()
-                                + "); " + (open - fill.quantity()) + " stay open" + rest);
-            } else {
-                lines.add(symbol + ": " + open + " sold at " + String.format(java.util.Locale.ROOT, "%.2f", fill.price())
-                        + priceNote);
+            } finally {
+                PositionLocks.unlock(positionId);
             }
         }
         Map<String, Object> detail = new LinkedHashMap<>();
@@ -2174,9 +2216,197 @@ public final class FollowerSimulator {
         if (!sources.isEmpty()) {
             detail.put("price_source", sources);
         }
+        if (!tries.isEmpty()) {
+            detail.put("tries", tries);
+        }
         audit.forEach((k, v) -> detail.putIfAbsent(k, v));
         kills.audit(account, "flatten", onlyPosition == null ? "FLATTEN" : "POSITION_EXIT", detail);
         return lines;
+    }
+
+    /** The open positions {@link #flatten} sells, with what it needs of each (the caller adds its filter and order). */
+    private static final String FLATTEN_POSITIONS = "select p.id, p.entry_trade_intent_id, p.strategy_id, p.underlying, "
+            + "p.option_side, p.instrument_token, p.instrument_key, p.symbol, p.quantity_open, p.average_entry, p.opened_at, "
+            + "d.lot_size, i.execution_mode from exec.position p join exec.trade_intent i on i.id = p.entry_trade_intent_id "
+            + "join exec.trade_batch b on b.id = i.trade_batch_id join exec.signal_decision d on d.id = b.signal_decision_id "
+            + "where p.broker_account_id = ? and p.status = 'OPEN' ";
+
+    /**
+     * A sale an exit tries again within {@link #exitRetryFor} (user 7 Dec 2026, "no exception to this"): nothing reached
+     * the broker (NOT_SENT: the LIVE guard's book read timed out; NO_QUOTE), or what was sent did not fill all of it (the
+     * chase ran out). An order of unknown outcome is never tried again (a second sell could be a short), nor a refusal by
+     * the broker or the guard's own rule.
+     */
+    static final Set<String> EXIT_RETRY_CODES = Set.of("NOT_SENT", "NO_QUOTE", "NOT_FILLED", "EXIT_NOT_FILLED", "PARTIAL");
+
+    /** The waits between an exit's tries: 0.25 s, 0.5 s, 1 s, then 2 s. */
+    static long exitBackOffMs(int tries) {
+        return Math.min(2_000L, 250L << Math.min(Math.max(0, tries - 1), 3));
+    }
+
+    /**
+     * One position of {@link #flatten}, its lock held: the stop off first, then sold now; a sale that did not reach the
+     * broker, or did not fill, is tried again within {@link #exitRetryFor} (the stop stays off meanwhile, as the position is
+     * being sold); what is still open at the end gets its broker stop back.
+     */
+    private void flattenOne(Day day, BrokerAccount account, Map<String, Object> pos,
+                            java.util.function.Function<Map<String, Object>, ExitPrice> price, String reason, Long quantity,
+                            List<String> lines, List<String> sources, Map<String, Object> triesBySymbol) {
+        long positionId = ((Number) pos.get("id")).longValue();
+        String symbol = (String) pos.get("symbol");
+        String why = routeMismatch((String) pos.get("execution_mode"));
+        if (why != null) {
+            // nothing sent, its stop untouched: the exit would not reach the book the position is in
+            lines.add(symbol + ": NOT exited, " + why);
+            sources.add(symbol + ": refused (route)");
+            log.error("account {} ({}): position {} not exited: {}", account.id(), account.displayName(), positionId, why);
+            return;
+        }
+        ExitPrice priced;
+        if (venue.broker()) {
+            // second review 20 Nov 2026: a broker prices the sale from its own quote; the estimate only stands in for a
+            // DRY_RUN replay's missing quote, so an estimate that fails or has no price never stops a real exit (the
+            // entry price stands in, as before this change)
+            // user 6 Dec 2026 (exits still slow on 4 Dec): a LIVE broker never uses the estimate, and reading it is a
+            // stored-bid query on md.option_tick by token (no token index) before every sale; it is skipped there
+            try {
+                priced = venue.live() ? null : price.apply(pos);
+            } catch (RuntimeException e) {
+                log.warn("account {}: exit estimate of {} not read ({}): the broker prices it", account.id(), symbol,
+                        e.getMessage());
+                priced = null;
+            }
+            if (priced == null || priced.refusal() != null || !(priced.price() > 0)) {
+                priced = new ExitPrice(((Number) pos.get("average_entry")).doubleValue(), "entry", null);
+            }
+        } else {
+            priced = price.apply(pos);
+        }
+        if (!venue.broker() && priced.refusal() != null) {
+            // admin exit desk, user 20 Nov 2026: a person's paper exit without a fresh quote is refused (it used to be
+            // booked at the entry price, a fake zero P&L); nothing is sold, the position stays open
+            lines.add(symbol + ": NOT exited, " + priced.refusal());
+            sources.add(symbol + ": refused (" + priced.source() + ")");
+            return;
+        }
+        sources.add(symbol + ": " + (venue.broker() ? "broker" : priced.source()
+                + (priced.note() == null ? "" : " (" + priced.note() + ")")));
+        // a simulated sale not at a fresh bid says what it was priced at (review 20 Nov 2026: "last bid 14 min old")
+        String priceNote = venue.broker() || priced.note() == null ? "" : " (" + priced.note() + ")";
+        int lotSize = ((Number) pos.get("lot_size")).intValue();
+        if (quantity != null && (lotSize <= 0 || quantity % lotSize != 0)) {
+            throw new IllegalArgumentException(quantity + " is not a whole number of lots of " + lotSize);
+        }
+        long token = ((Number) pos.get("instrument_token")).longValue();
+        String key = InstrumentKeys.normalize((String) pos.get("instrument_key"), token);
+        long intent = ((Number) pos.get("entry_trade_intent_id")).longValue();
+        long deadline = System.nanoTime() + exitRetryFor.toNanos();
+        int tries = 0;
+        boolean released = false;                    // the stop is off (or there was none): what stays open needs it back
+        long firstOpen = -1, asked = -1, sold = 0;
+        double soldValue = 0;
+        FollowerVenue.Fill last = null;
+        String stopped = null;                       // why the tries ended before a sale was tried (or tried again)
+        while (true) {
+            tries++;
+            String unresolved = venue.unresolvedSell(account, positionId, null);
+            if (unresolved != null) {
+                // review 8 Nov 2026: an earlier sell of the contract may have sold it already: its stop stays, nothing sold
+                stopped = "NOT flattened, sell " + unresolved + " has an unknown outcome (looked at each turn)";
+                break;
+            }
+            long open = jdbc.queryForObject("select quantity_open from exec.position where id = ?", Long.class, positionId);
+            if (open <= 0) {
+                break;
+            }
+            Long brokerHolds = venue.brokerHolds(account, key);
+            if (brokerHolds != null && brokerHolds < open) {
+                // review 8 Nov 2026: sold by hand in Kite: the guard would refuse the sell; the stop stays as it is
+                stopped = "NOT flattened, the broker holds " + brokerHolds + " of our " + open
+                        + " (sold by hand? reconciliation books it)";
+                break;
+            }
+            FollowerVenue.Release release = venue.release(account, positionId);
+            if (release.retryLater()) {
+                if (tryAgain(deadline, tries)) {
+                    continue;
+                }
+                stopped = "NOT flattened, " + release.reason();
+                break;
+            }
+            released = true;
+            if (release.soldQuantity() > 0) {
+                book(day, positionId, release.sold(), release.at(), "BROKER_STOP");
+            }
+            open = jdbc.queryForObject("select quantity_open from exec.position where id = ?", Long.class, positionId);
+            if (open <= 0) {
+                if (sold == 0) {
+                    stopped = "the broker stop had sold it";
+                }
+                break;
+            }
+            if (firstOpen < 0) {
+                firstOpen = open;
+                asked = quantity == null ? open : Math.min(open, quantity);
+            }
+            long sell = Math.min(open, asked - sold);
+            if (sell <= 0) {
+                break;
+            }
+            int attempt = jdbc.queryForObject("select coalesce(max(attempt_no), 0) + 1 from exec.order_execution "
+                    + "where trade_intent_id = ? and role = 'EMERGENCY_EXIT'", Integer.class, intent);
+            FollowerVenue.Fill fill = venue.execute(new FollowerVenue.OrderSpec(account, intent,
+                    (String) pos.get("execution_mode"), "EMERGENCY_EXIT", "SELL", (String) pos.get("underlying"), token,
+                    key, symbol, lotSize, sell, priced.price(), java.time.Instant.now(), attempt, leaseEpoch));
+            last = fill;
+            if (fill.quantity() > 0) {
+                book(day, positionId, fill.parts(), fill.at(), reason);
+                sold += fill.quantity();
+                soldValue += fill.price() * fill.quantity();
+            }
+            if (sold >= asked || fill.unknown() || !EXIT_RETRY_CODES.contains(fill.code()) || !tryAgain(deadline, tries)) {
+                break;
+            }
+        }
+        if (tries > 1) {
+            triesBySymbol.put(symbol, tries);
+        }
+        String tried = tries > 1 ? " (" + tries + " tries)" : "";
+        long left = jdbc.queryForObject("select case when status = 'OPEN' then quantity_open else 0 end from exec.position "
+                + "where id = ?", Long.class, positionId);
+        if (last == null) {
+            // nothing was sent: the stop untouched, or taken off and (below) put back on
+            String rest = left > 0 && released ? restStopNote(venue.broker(), protectRest(day, positionId, symbol)) : "";
+            if (stopped != null) {
+                lines.add(symbol + ": " + stopped + (left > 0 && released ? rest : "") + tried);
+            }
+            return;
+        }
+        double average = sold > 0 ? soldValue / sold : 0;
+        if (left > 0) {
+            // review 17 Nov 2026: say whether the rest really has its stop again (protect may fail: the account is then
+            // stopped with "flatten left ... without a broker stop" and the stop is retried); user 25 Nov 2026: a stop
+            // placed but not yet in the broker's book on the read right after is said as placed
+            String rest = restStopNote(venue.broker(), protectRest(day, positionId, symbol));
+            lines.add(sold == asked && asked < firstOpen
+                    ? symbol + ": " + sold + " of " + firstOpen + " sold at " + String.format(java.util.Locale.ROOT, "%.2f",
+                            average) + priceNote + "; " + left + " stay open" + rest + tried
+                    : symbol + ": " + sold + " of " + asked + " sold (" + last.code() + " " + last.reason() + "); " + left
+                            + " stay open" + rest + (stopped == null ? "" : "; then " + stopped) + tried);
+        } else {
+            lines.add(symbol + ": " + sold + " sold at " + String.format(java.util.Locale.ROOT, "%.2f", average) + priceNote
+                    + tried);
+        }
+    }
+
+    /** Whether an exit tries again before {@code deadline} (System.nanoTime), after its back-off pause. */
+    private boolean tryAgain(long deadline, int tries) {
+        long pause = exitBackOffMs(tries);
+        if (System.nanoTime() + pause * 1_000_000L >= deadline || !stillLeased.getAsBoolean()) {
+            return false;
+        }
+        exitPause.accept(pause);
+        return !Thread.currentThread().isInterrupted() && stillLeased.getAsBoolean();
     }
 
     /** A child order whose end is not known (a cancel not confirmed): what filled is booked, the account reconciled. */
