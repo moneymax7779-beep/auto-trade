@@ -25,7 +25,8 @@ import com.autotrade.broker.Quote;
  * refused as {@link BrokerException.Kind#TERMINAL} (refused, never shrunk):
  * <ul>
  *   <li>a buy is a limit order of at most {@code maxLotsPerOrder} lots of its contract;</li>
- *   <li>a buy in a new contract while {@code maxOpenPositions} contracts are already held or being bought is refused;</li>
+ *   <li>a buy in a new contract while {@code maxOpenPositions} contracts of ours (our OMS's orders, never a hand trade:
+ *       7 Dec 2026) are already held or being bought is refused;</li>
  *   <li>a sell never sells more than is held: the day's filled buys less filled sells in that contract, less what other
  *       working sells there could still sell (no short option is ever created, by a stop and an exit both working or
  *       anything else); a modify that would raise a quantity past these is refused the same way.</li>
@@ -90,18 +91,9 @@ public final class LiveGuard implements BrokerConnection {
                 throw refused("buy of " + r.symbol() + ": the account is short " + (-all) + " of it across products: "
                         + "what this buys could not be sold again");
             }
-            Set<String> held = new HashSet<>();
-            for (BrokerOrder o : book) {                       // derivatives only: a share bought by hand is no contract
-                if (!o.ofProduct(product)) {
-                    continue;                                  // 16 Nov 2026: a hand NRML trade takes no MIS slot
-                }
-                if (derivative(o.instrumentKey()) && (held(book, o.instrumentKey(), product) > 0
-                        || (o.side() == OrderSide.BUY && !o.status().isTerminal()))) {
-                    held.add(o.instrumentKey());
-                }
-            }
+            Set<String> held = ourContracts(book, product);
             if (!held.contains(r.instrumentKey()) && held.size() >= limits.maxOpenPositions()) {
-                throw refused("max " + limits.maxOpenPositions() + " contracts held or being bought: " + held);
+                throw refused("max " + limits.maxOpenPositions() + " contracts of ours held or being bought: " + held);
             }
         } else {
             long free = free(book, r.instrumentKey(), r.clientOrderId(), product, carried());
@@ -186,6 +178,45 @@ public final class LiveGuard implements BrokerConnection {
             }
             return java.util.Map.of();
         }
+    }
+
+    /** Our OMS's order tags ({@code F<intent><role><attempt>...}); a hand-placed order has none, another app's differs. */
+    static final java.util.regex.Pattern OUR_TAG = java.util.regex.Pattern.compile("F\\d+[A-Z].*");
+
+    static boolean ours(BrokerOrder o) {
+        return o.clientTag() != null && OUR_TAG.matcher(o.clientTag()).matches();
+    }
+
+    /**
+     * The contracts that take a {@code maxOpenPositions} slot: derivatives of {@code product} that our own orders hold
+     * (our filled buys less our filled sells, at most what the account holds there) or are buying now. User 7 Dec 2026
+     * (option 1 of the ZERODHA-1 review): four contracts bought by hand in Kite filled all three slots and the guard
+     * refused 5 ma-cross entries, the day's TARGET winner among them; a hand trade no longer takes a slot (it was already
+     * so for a hand NRML trade, 16 Nov 2026). The never-short and the short-across-products checks still read every order.
+     */
+    static Set<String> ourContracts(List<BrokerOrder> book, String product) {
+        Set<String> held = new HashSet<>();
+        for (BrokerOrder o : book) {                       // derivatives only: a share is no contract
+            if (!ours(o) || !o.ofProduct(product) || !derivative(o.instrumentKey())) {
+                continue;
+            }
+            if ((o.side() == OrderSide.BUY && !o.status().isTerminal())
+                    || Math.min(heldOurs(book, o.instrumentKey(), product), held(book, o.instrumentKey(), product)) > 0) {
+                held.add(o.instrumentKey());
+            }
+        }
+        return held;
+    }
+
+    /** As {@link #held}, our own orders only. */
+    static long heldOurs(List<BrokerOrder> book, String instrumentKey, String product) {
+        long held = 0;
+        for (BrokerOrder o : book) {
+            if (ours(o) && instrumentKey.equals(o.instrumentKey()) && o.ofProduct(product)) {
+                held += o.side() == OrderSide.BUY ? o.filledQuantity() : -o.filledQuantity();
+            }
+        }
+        return held;
     }
 
     /**

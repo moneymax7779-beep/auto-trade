@@ -791,18 +791,19 @@ class LiveIT {
         try (BrokerConnections registry = registry()) {
             var c = registry.route(a, FollowerRisk.load(Path.of(V7))).connection();
             assertThat(c).isInstanceOf(LiveGuard.class);
-            assertThatThrownBy(() -> c.place(buy("A1", 0, 2L * LOT))).isInstanceOf(BrokerException.class)
+            assertThatThrownBy(() -> c.place(buy("F9E1", 0, 2L * LOT))).isInstanceOf(BrokerException.class)
                     .hasMessageContaining("over 1 lot");
-            assertThatThrownBy(() -> c.place(sell("S1", 0, LOT))).isInstanceOf(BrokerException.class)
+            assertThatThrownBy(() -> c.place(sell("F9X1", 0, LOT))).isInstanceOf(BrokerException.class)
                     .hasMessageContaining("never short");
             assertThat(kite.requests("place")).isZero();
-            c.place(buy("B1", 0, LOT));
-            c.place(buy("B2", 1, LOT));
+            // 7 Dec 2026: only our OMS's tags (F<intent><role><attempt>) take a contract slot, never a hand trade
+            c.place(buy("F1E1", 0, LOT));
+            c.place(buy("F2E1", 1, LOT));
             assertThat(limits.maxOpenPositions()).isEqualTo(2);
-            assertThatThrownBy(() -> c.place(buy("B3", 2, LOT))).isInstanceOf(BrokerException.class)
+            assertThatThrownBy(() -> c.place(buy("F3E1", 2, LOT))).isInstanceOf(BrokerException.class)
                     .hasMessageContaining("max 2 contracts");
-            c.place(sell("X1", 0, LOT));                                // what is held may be sold
-            assertThatThrownBy(() -> c.place(sell("X2", 0, LOT))).as("held, but already being sold")
+            c.place(sell("F1X1", 0, LOT));                                // what is held may be sold
+            assertThatThrownBy(() -> c.place(sell("F1X2", 0, LOT))).as("held, but already being sold")
                     .isInstanceOf(BrokerException.class).hasMessageContaining("never short");
             assertThat(kite.requests("place")).isEqualTo(3);
         }
