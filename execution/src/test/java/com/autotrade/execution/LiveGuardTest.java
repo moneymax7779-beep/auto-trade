@@ -57,8 +57,8 @@ class LiveGuardTest {
 
     @Test
     void aThirdContractIsRefused() {
-        book.add(order("F1", CE, OrderSide.BUY, OrderStatus.FILLED, LOT, LOT));
-        book.add(order("F2", PE, OrderSide.BUY, OrderStatus.OPEN, LOT, 0));
+        book.add(order("F1E1", CE, OrderSide.BUY, OrderStatus.FILLED, LOT, LOT));
+        book.add(order("F2E1", PE, OrderSide.BUY, OrderStatus.OPEN, LOT, 0));
         assertThatThrownBy(() -> guard.place(buy("F3", "NSE_FO|47170", LOT))).hasMessageContaining("max 2 contracts");
         assertThatThrownBy(() -> guard.place(buy("F4", CE, 2 * LOT))).hasMessageContaining("over 1 lot");
         assertThat(sent).isEmpty();
@@ -148,6 +148,32 @@ class LiveGuardTest {
         two.shutdown();
         assertThat(refused).isEqualTo(1);
         assertThat(live.stream().filter(o -> o.side() == OrderSide.SELL)).hasSize(1);
+    }
+
+    /**
+     * User 7 Dec 2026 (ZERODHA-1): four MIS contracts bought by hand in Kite filled all the slots and the guard refused 5
+     * ma-cross entries. Only our own orders take a slot: what we hold (not sold, by us or by hand) or are buying now.
+     */
+    @Test
+    void handMisTradesTakeNoSlotOursStill() {
+        book.add(order(null, CE, OrderSide.BUY, OrderStatus.FILLED, LOT, LOT));                 // hand, Kite web
+        book.add(order(null, PE, OrderSide.BUY, OrderStatus.OPEN, LOT, 0));                     // hand, still buying
+        book.add(order("sensibull", "NSE_FO|47170", OrderSide.BUY, OrderStatus.FILLED, LOT, LOT));   // another app's tag
+        guard.place(buy("F11E1", "NSE_FO|47171", LOT));
+        assertThat(sent).as("3 hand contracts held, a slot free").hasSize(1);
+
+        book.add(order("F11E1", "NSE_FO|47171", OrderSide.BUY, OrderStatus.FILLED, LOT, LOT));  // ours: held
+        book.add(order("F12E1", "NSE_FO|47172", OrderSide.BUY, OrderStatus.OPEN, LOT, 0));      // ours: being bought
+        assertThatThrownBy(() -> guard.place(buy("F13E1", "NSE_FO|47173", LOT)))
+                .hasMessageContaining("max 2 contracts of ours").hasMessageContaining("47171").hasMessageContaining("47172")
+                .hasMessageNotContaining("47168").hasMessageNotContaining("47170");
+        guard.place(buy("F11E2", "NSE_FO|47171", LOT));                    // a contract already ours takes no new slot
+        assertThat(sent).hasSize(2);
+
+        book.add(order(null, "NSE_FO|47171", OrderSide.SELL, OrderStatus.FILLED, LOT, LOT));   // ours sold by hand
+        guard.place(buy("F13E2", "NSE_FO|47173", LOT));
+        assertThat(sent).as("our contract sold by hand frees its slot").hasSize(3);
+        assertThat(LiveGuard.ourContracts(book, "MIS")).containsExactly("NSE_FO|47172");
     }
 
     @Test
