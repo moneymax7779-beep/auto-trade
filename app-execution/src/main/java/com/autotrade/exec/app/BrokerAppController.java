@@ -146,6 +146,7 @@ class BrokerAppController {
         Access.User user = access.user(subject);
         seen(user, tenant);
         manage(user, tenant);
+        require(!WorkspaceRemoval.deleted(jdbc, tenant), "this workspace is deleted");          // V73 (7 Dec 2026)
         BrokerType broker;
         try {
             broker = BrokerType.valueOf(String.valueOf(body.broker()).trim().toUpperCase(Locale.ROOT));
@@ -256,6 +257,7 @@ class BrokerAppController {
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "no such account"));
         manage(user, a.tenantId());
         require(BROKERS.contains(a.brokerType()), a.displayName() + " is a paper account: it has no broker app");
+        require(!AccountRemoval.removed(jdbc, id), a.displayName() + " was removed: add the broker again");   // V73
         notDenied(a.brokerType(), checked(a.brokerType(), body).key());  // nothing is created for keys that would fail
         Long linked = jdbc.queryForObject("select credential_profile_id from acct.broker_account where id = ?", Long.class, id);
         long app;
@@ -379,6 +381,7 @@ class BrokerAppController {
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "no such account"));
         manage(user, a.tenantId());
         require(a.brokerType() != BrokerType.PAPER, a.displayName() + " is a paper account: it has no broker app");
+        require(!AccountRemoval.removed(jdbc, id), a.displayName() + " was removed: add the broker again");   // V73
         require(body.profileId() != null, "profileId is required");
         Map<String, Object> p = profile(user, body.profileId());
         require(((Number) p.get("tenant_id")).longValue() == a.tenantId(), "that app belongs to another workspace");

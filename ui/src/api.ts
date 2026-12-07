@@ -412,6 +412,8 @@ export interface ExecMe {
     /** trader workspaces (V29): DAILY_SWITCH = a member's workspace with today's broker and PAPER/LIVE switch */
     control?: "ACCOUNT_MODE" | "DAILY_SWITCH"; canStop?: boolean; support?: boolean; helping?: boolean;
     grantUntil?: string | null;
+    /** deleted (closed) workspace: nothing added or traded there, its trades readable (V73, 7 Dec 2026) */
+    deleted?: boolean;
   }[];
   telegramLinked?: boolean;
   keycloakAdmin?: boolean;
@@ -441,6 +443,10 @@ export interface WorkspaceBroker {
   strategies: string[];
   liveStrategies: string[];
   chosen: boolean;
+  /** Whether this user may remove it (its own trader, the workspace's OWNER, the platform admin; 7 Dec 2026). */
+  canRemove?: boolean;
+  /** Why it cannot be removed now (open positions, pending orders, LIVE today); null when it can. */
+  removeBlock?: string | null;
   paper: DayResult;
   live: DayResult;
 }
@@ -528,6 +534,17 @@ export interface MemberTenant {
     last_seen?: string | null; telegram?: boolean; invite?: string | null }[];
   accounts: number;
   follows: { id: number; name: string; owner: string }[];
+  /** deleted (closed) workspace (V73, 7 Dec 2026) */
+  deleted?: boolean;
+}
+
+/** GET /api/execution/workspaces/{tenant}/delete-check (7 Dec 2026). */
+export interface WorkspaceDeleteCheck {
+  tenantId: number;
+  removable: boolean;
+  /** DELETE: nothing ever happened there, it goes entirely; CLOSE: its brokers go, its trades stay readable */
+  how: "DELETE" | "CLOSE";
+  reason: string | null;
 }
 
 export interface ExecutionAccount {

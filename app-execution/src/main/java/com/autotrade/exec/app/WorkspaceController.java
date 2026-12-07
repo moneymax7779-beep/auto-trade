@@ -123,6 +123,7 @@ class WorkspaceController {
         Access.require(user.mayAct(tenant), user.support(tenant) ? "SUPPORT needs the member's grant to choose the broker"
                 : "read-only role in this workspace");
         dailySwitch(tenant);
+        require(!WorkspaceRemoval.deleted(jdbc, tenant), "this workspace is deleted");          // V73 (7 Dec 2026)
         BrokerAccount chosen = body.accountId() == null ? null : choosable(tenant, body.accountId());
         TradingDay.State before = tx.execute(t -> {
             tradingDay.lock(tenant);
@@ -416,8 +417,8 @@ class WorkspaceController {
         Access.require(user.admin(), "the household view is the platform admin's");
         List<Map<String, Object>> out = new ArrayList<>();
         for (long tenant : user.tenants()) {
-            if (!user.support(tenant)) {
-                continue;
+            if (!user.support(tenant) || WorkspaceRemoval.deleted(jdbc, tenant)) {
+                continue;                                  // a deleted (closed) workspace has no day to watch (V73)
             }
             Map<String, Object> view = view(user, tenant);
             Map<String, Object> card = new LinkedHashMap<>();
@@ -496,6 +497,11 @@ class WorkspaceController {
                     + "order by strategy_id", String.class, a.id()));
             b.put("liveStrategies", liveStrategies(a));
             b.put("chosen", Long.valueOf(a.id()).equals(state.brokerAccountId()));
+            // removing it (7 Dec 2026): who may, and why not now (open positions, pending orders, LIVE today)
+            boolean canRemove = AccountRemoval.mayRemove(user, a);
+            b.put("canRemove", canRemove);
+            // only for who may remove it: four counts a broker on a page that refreshes every few seconds (review 7 Dec)
+            b.put("removeBlock", canRemove ? AccountRemoval.refusal(jdbc, tradingDay, a) : null);
             Map<String, Object> paper = result(a.brokerType() == BrokerType.PAPER ? Long.valueOf(a.id()) : twin, today);
             Map<String, Object> live = a.brokerType() == BrokerType.PAPER ? result(null, today) : result(a.id(), today);
             b.put("paper", paper);

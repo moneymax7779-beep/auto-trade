@@ -87,7 +87,8 @@ class MembersController {
         Access.User user = access.user(subject);
         List<Map<String, Object>> tenants = new ArrayList<>();
         for (long id : user.tenants()) {
-            Map<String, Object> t = jdbc.queryForMap("select name, trading_control from acct.tenant where id = ?", id);
+            Map<String, Object> t = jdbc.queryForMap("select name, trading_control, deleted_at is not null deleted from "
+                    + "acct.tenant where id = ?", id);
             List<String> follows = jdbc.queryForList("select g.name from acct.copy_group g where g.id = any(?) order by g.id",
                     String.class, (Object) accounts.followableCopyGroups(id).toArray(new Long[0]));
             Map<String, Object> m = new LinkedHashMap<>();
@@ -95,6 +96,7 @@ class MembersController {
             m.put("name", t.get("name"));
             m.put("role", user.roles().get(id));
             m.put("control", t.get("trading_control"));
+            m.put("deleted", t.get("deleted"));                      // V73: closed, its trades readable (7 Dec 2026)
             m.put("mayAct", user.mayAct(id));
             m.put("manages", user.manages(id));
             m.put("canStop", user.emergency(id));
@@ -126,6 +128,8 @@ class MembersController {
             Map<String, Object> t = new LinkedHashMap<>();
             t.put("tenantId", tenant);
             t.put("tenant", jdbc.queryForObject("select name from acct.tenant where id = ?", String.class, tenant));
+            t.put("deleted", jdbc.queryForObject("select deleted_at is not null from acct.tenant where id = ?", Boolean.class,
+                    tenant));
             t.put("members", jdbc.queryForList("select u.external_subject username, u.display_name, u.status, m.role, "
                     + "u.relationship, " + Iso.of("u.last_seen_at") + " last_seen, "
                     + "u.telegram_chat_id is not null telegram, "

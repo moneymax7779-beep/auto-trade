@@ -31,7 +31,9 @@ function stored(): number | null {
 export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const me = useQuery({ queryKey: ["exec-me"], queryFn: () => get<ExecMe>("/api/execution/me"), staleTime: 30_000,
     retry: false });
-  const workspaces = (me.data?.tenants ?? []).filter((t) => t.control === "DAILY_SWITCH");
+  // a deleted (closed) workspace stays for its history, listed last so it is never the default (7 Dec 2026)
+  const workspaces = (me.data?.tenants ?? []).filter((t) => t.control === "DAILY_SWITCH")
+    .sort((a, b) => Number(!!a.deleted) - Number(!!b.deleted));
   const [chosen, setChosen] = useState<number | null>(stored);
   useEffect(() => {
     if (workspaces.length > 0 && !workspaces.some((w) => w.id === chosen)) setChosen(workspaces[0].id);

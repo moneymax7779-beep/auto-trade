@@ -88,6 +88,7 @@ function BrokerRow({ b, apps, register, t, open, onManage, onDone, onError }: {
   const [totp, setTotp] = useState("");
   const [mpin, setMpin] = useState("");
   const [eligibleName, setEligibleName] = useState("");
+  const [removing, setRemoving] = useState(false);
   const [setupKey, setSetupKey] = useState("");
   const [setupSecret, setSetupSecret] = useState("");
   const [setupMobile, setSetupMobile] = useState("");
@@ -124,7 +125,7 @@ function BrokerRow({ b, apps, register, t, open, onManage, onDone, onError }: {
   });
   const reg = register[b.broker];
   return (
-    <div className="rounded border border-line p-3 text-sm">
+    <div className="rounded border border-line p-3 text-sm" data-broker={b.id}>
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
         <span className="font-semibold">{b.name}</span>
         <span className="text-muted">{BROKER_NAMES[b.broker]}</span>
@@ -134,16 +135,24 @@ function BrokerRow({ b, apps, register, t, open, onManage, onDone, onError }: {
         {real && !b.liveCapable && <span className="text-xs text-muted">PAPER only (no LIVE adapter for {BROKER_NAMES[b.broker]} yet)</span>}
         {b.liveEligible && <span className="text-xs text-up">LIVE-eligible</span>}
         <button className={`${button} ml-auto`} onClick={onManage}>{open ? "Close" : "Capital & strategies"}</button>
-        {t.canManage && <button className={button} disabled={call.isPending || isLogged}
-          title={isLogged ? "log out first" : "only an account that never logged in or traded can be removed"}
-          onClick={() => {
-            const typed = window.prompt(`Remove ${b.name}${real ? " and its paper twin" : ""}? This cannot be undone, and is `
-              + "refused if it ever logged in or traded. Type the account's name to confirm:");
-            if (typed === null) return;
-            call.mutate({ path: `/api/execution/accounts/${b.id}/remove`, body: { confirm: typed.trim() },
-              ok: `${b.name} removed` });
-          }}>Remove</button>}
+        {(b.canRemove ?? t.canManage) && <button className={button} disabled={call.isPending}
+          aria-expanded={removing} onClick={() => setRemoving(!removing)}>{removing ? "Keep it" : "Remove"}</button>}
       </div>
+      {removing && (
+        // one click to confirm, nothing typed (user, 7 Dec 2026); refused with the reason while it cannot go
+        <div role="alert" className="mt-2 flex flex-wrap items-center gap-2 rounded border border-down/40 p-2 text-xs">
+          {b.removeBlock ? <span className="text-down">{b.removeBlock}</span> : <>
+            <span>Remove {b.name}{real ? ` (${BROKER_NAMES[b.broker]}${b.clientId ? ` ${b.clientId}` : ""})` : ""} from this
+              workspace? {real ? "Its login, broker app and client id are cleared, so that client can be added again, here "
+              + "or by another trader. " : ""}Anything it traded stays on the Accounts page.</span>
+            <button className="rounded bg-down px-3 py-1 text-sm font-semibold text-white disabled:opacity-40"
+              disabled={call.isPending} onClick={() => { setRemoving(false);
+                call.mutate({ path: `/api/execution/accounts/${b.id}/remove`, body: {}, ok: `${b.name} removed` }); }}>
+              Yes, remove</button>
+          </>}
+          <button className={button} onClick={() => setRemoving(false)}>Cancel</button>
+        </div>
+      )}
       {real && (
         <div className="mt-2 flex flex-wrap items-center gap-2">
           <label className="flex items-center gap-1 text-xs text-muted">Client id

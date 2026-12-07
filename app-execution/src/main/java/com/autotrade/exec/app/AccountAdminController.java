@@ -46,8 +46,7 @@ import com.autotrade.execution.KillSwitches;
  *   <li>{@code POST /api/execution/accounts}: a new follower account (OWNER / ADMIN);</li>
  *   <li>{@code POST /api/execution/accounts/{id}/settings}: allocation, equity mode, daily loss limit, mode, enabled,
  *       client id, strategies (OWNER / ADMIN);</li>
- *   <li>{@code POST /api/execution/accounts/{id}/remove} {@code {"confirm": name}}: removes an account added by mistake,
- *       with its paper twin, only while neither ever logged in, traded or was a day's broker (OWNER / ADMIN).</li>
+ *   <li>removing an account: {@link AccountRemoval} (7 Dec 2026).</li>
  * </ul>
  * Nothing here makes an account LIVE: the mode is PAPER or DRY_RUN only, and {@code live_trading_enabled} is never
  * touched (LIVE stays a separate, explicit step, and is refused by the broker registry in this build).
@@ -358,6 +357,7 @@ class AccountAdminController {
         Access.require(tenant > 0 && user.manages(tenant), tenant > 0 && user.support(tenant)
                 ? "SUPPORT needs the member's grant (their Settings page) to add accounts"
                 : "only an OWNER or ADMIN of the tenant may create accounts");
+        require(!WorkspaceRemoval.deleted(jdbc, tenant), "this workspace is deleted: add the account in another one");
         String name = trimmed(body.name());
         require(name != null && NAME.matcher(name).matches(), "name: 2-40 letters, digits, space, _ or -");
         BrokerType broker = parse(BrokerType.class, body.broker(), "broker");
@@ -671,95 +671,6 @@ class AccountAdminController {
         new com.autotrade.execution.TradingDay(jdbc.getDataSource()).sessionLost(a, "eligibility");
         audit.audit(a, "execution", "LIVE_ELIGIBLE_OFF", Map.of("reason", why));
         return true;
-    }
-
-    record Remove(String confirm) {
-    }
-
-    /**
-     * Removes an account added by mistake (user, 8 Nov 2026), with its paper twin. Only while neither has any history
-     * (a broker session, an order, a position, a ledger day, a kill switch, a day's choice): an account that traded keeps
-     * its record and is turned off instead. Its configuration (subscriptions, capital entries, lease) goes with it; its
-     * audit rows stay, marked with the removed account's id and name.
-     */
-    @PostMapping("/api/execution/accounts/{id}/remove")
-    Map<String, Object> remove(@RequestHeader(value = Access.HEADER, required = false) String subject, @PathVariable long id,
-                               @RequestBody Remove body) {
-        Access.User user = access.user(subject);
-        BrokerAccount a = visible(user, id);
-        Access.require(user.manages(a.tenantId()), user.support(a.tenantId())
-                ? "SUPPORT needs the member's grant (their Settings page) to remove accounts"
-                : "only an OWNER or ADMIN may remove an account");
-        require(a.paperOf() == null, a.displayName() + " is a paper twin: remove its broker account, the twin goes with it");
-        require(body != null && a.displayName().equals(body.confirm()), "confirm: type the account's name (" + a.displayName()
-                + ")");
-        String legacy = jdbc.queryForObject("select legacy_account_label from acct.broker_account where id = ?", String.class, id);
-        require(legacy == null, a.displayName() + " is set up on the server (" + legacy + "): it is not removed here");
-        // 18 Nov 2026: a static IP is real GCP infrastructure (and may be registered at the broker): retire it first
-        require(jdbc.queryForObject("select count(*) from acct.broker_egress where broker_account_id = ? and state <> "
-                + "'RETIRED'", Integer.class, id) == 0, a.displayName() + " has a static IP: it has to be retired first "
-                + "(bin/egress retire, docs/runbooks/static-ip.md)");
-        Long twin = jdbc.queryForList("select id from acct.broker_account where paper_of_account_id = ?", Long.class, id)
-                .stream().findFirst().orElse(null);
-        List<Long> ids = twin == null ? List.of(id) : List.of(id, twin);
-        String in = String.join(", ", java.util.Collections.nCopies(ids.size(), "?"));
-        Object[] args = ids.toArray();
-        tx.executeWithoutResult(t -> {
-            // locked first: a login, a fill or a day's choice racing this waits on the rows (their foreign key checks)
-            jdbc.queryForList("select id from acct.broker_account where id in (" + in + ") order by id for update", Long.class,
-                    args);
-            List<String> history = new ArrayList<>();
-            for (String[] check : new String[][] {
-                    {"acct.broker_session", "logged in"}, {"exec.trade_intent", "took a signal"},
-                    {"exec.order_execution", "sent an order"}, {"exec.position", "held a position"},
-                    {"acct.ledger_day", "has a ledger day"}, {"exec.kill_switch", "has a kill switch"},
-                    {"acct.trading_day_event", "was a day's broker"}}) {
-                Integer n = jdbc.queryForObject("select count(*) from " + check[0] + " where broker_account_id in (" + in + ")",
-                        Integer.class, args);
-                if (n != null && n > 0) {
-                    history.add(check[1]);
-                }
-            }
-            Integer source = jdbc.queryForObject("select count(*) from acct.copy_group where signal_source_account_id in ("
-                    + in + ")", Integer.class, args);
-            if (source != null && source > 0) {
-                history.add("is a copy group's signal source");
-            }
-            if (!history.isEmpty()) {
-                throw new ResponseStatusException(HttpStatus.CONFLICT, a.displayName() + " " + String.join(", ", history)
-                        + ": it keeps its record; turn it off in Capital & strategies instead");
-            }
-            // the workspace's default broker moves to another of its broker accounts (none: unset)
-            jdbc.update("update acct.tenant t set default_broker_account_id = (select min(x.id) from acct.broker_account x "
-                    + "where x.tenant_id = t.id and x.broker_type <> 'PAPER' and x.paper_of_account_id is null and x.id <> ?) "
-                    + "where t.id = ? and t.default_broker_account_id in (" + in + ")", concat(id, a.tenantId(), args));
-            for (String table : List.of("acct.strategy_subscription", "acct.capital_movement", "exec.account_lease",
-                    "acct.broker_egress")) {                      // only a RETIRED row can be left (checked above)
-                jdbc.update("delete from " + table + " where broker_account_id in (" + in + ")", args);
-            }
-            jdbc.update("update exec.audit_log set detail = detail || jsonb_build_object('removedAccountId', broker_account_id, "
-                    + "'removedAccountName', ?::text), tenant_id = coalesce(tenant_id, ?), broker_account_id = null "
-                    + "where broker_account_id in (" + in + ")", concat(a.displayName(), a.tenantId(), args));
-            if (twin != null) {
-                jdbc.update("delete from acct.broker_account where id = ?", twin);
-            }
-            jdbc.update("delete from acct.broker_account where id = ?", id);
-        });
-        Map<String, Object> detail = new LinkedHashMap<>();
-        detail.put("account", id);
-        detail.put("name", a.displayName());
-        detail.put("broker", a.brokerType().name());
-        detail.put("paperTwin", twin);
-        audit.audit(a.tenantId(), null, user.subject(), "ACCOUNT_REMOVED", detail);
-        return Map.of("id", id, "removed", true);
-    }
-
-    private static Object[] concat(Object first, Object second, Object[] rest) {
-        Object[] all = new Object[rest.length + 2];
-        all[0] = first;
-        all[1] = second;
-        System.arraycopy(rest, 0, all, 2, rest.length);
-        return all;
     }
 
     /**
