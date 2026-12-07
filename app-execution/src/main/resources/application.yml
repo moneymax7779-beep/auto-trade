@@ -42,7 +42,7 @@ autotrade:
   # briefs to the owner's chat and subscribed people. Nothing in trading reads it. Off until trading-core applied V68.
   news:
     enabled: ${AUTOTRADE_NEWS:false}   # on in docker-compose.gcp.yml only: one worker sends, never the Mac and GCP both
-    sources-file: config/news/news-sources.v1.yaml
+    sources-file: config/news/news-sources.v2.yaml
     hourly-cap: 10                    # alerts an hour at most (briefs and source warnings not counted)
   execution:
     tenant: owner
