@@ -908,14 +908,7 @@ public final class ExecutionLoop implements AutoCloseable {
                                          LocalDate day) {
         BrokerAccount account = accounts.byId(accountId).orElseThrow(() -> new IllegalArgumentException("no account "
                 + accountId));
-        if (account.tradeMode() == TradeMode.LIVE) {
-            // review 9 Nov 2026: refused here, not as a REJECTED intent after the fact (the file as it is now)
-            FollowerRisk risk = FollowerRisk.load(Path.of(account.riskFile()));
-            if (risk.live() == null || !risk.live().strategies().contains(ManualOrders.STRATEGY)) {
-                throw new IllegalArgumentException(account.displayName() + "'s risk file " + account.riskFile()
-                        + " does not allow manual LIVE orders (follower-risk v13 does: v11 plus manual): nothing sent");
-            }
-        }
+        liveManualGate(account, day);
         return manual().buy(account, manualGroup(account), underlying, side, expectedSymbol, actor, day);
     }
 
@@ -924,14 +917,22 @@ public final class ExecutionLoop implements AutoCloseable {
                                              String actor, LocalDate day) {
         BrokerAccount account = accounts.byId(accountId).orElseThrow(() -> new IllegalArgumentException("no account "
                 + accountId));
+        liveManualGate(account, day);
+        return manual().buyAuto(account, manualGroup(account), underlying, side, expectedSymbol, lots, actor, day);
+    }
+
+    /**
+     * A LIVE account's manual buy is refused here, not as a REJECTED intent after the fact (review 9 Nov 2026): the risk
+     * file's LIVE list, and from 7 Dec 2026 ("even the manual trade should be eligible for LIVE trade") the account's
+     * effective LIVE list and the file's manual day loss too ({@link ManualOrders#liveRefusal}).
+     */
+    private void liveManualGate(BrokerAccount account, LocalDate day) {
         if (account.tradeMode() == TradeMode.LIVE) {
-            FollowerRisk risk = FollowerRisk.load(Path.of(account.riskFile()));
-            if (risk.live() == null || !risk.live().strategies().contains(ManualOrders.STRATEGY)) {
-                throw new IllegalArgumentException(account.displayName() + "'s risk file " + account.riskFile()
-                        + " does not allow manual LIVE orders: nothing sent");
+            String why = ManualOrders.liveRefusal(dataSource, account, FollowerRisk.load(Path.of(account.riskFile())), day);
+            if (why != null) {
+                throw new IllegalArgumentException(account.displayName() + ": " + why + ": nothing sent");
             }
         }
-        return manual().buyAuto(account, manualGroup(account), underlying, side, expectedSymbol, lots, actor, day);
     }
 
     /** {@link #manualGroup(BrokerAccount)} by account id (a chart order is armed in it). */

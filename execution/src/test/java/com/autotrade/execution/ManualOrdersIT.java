@@ -59,6 +59,7 @@ class ManualOrdersIT {
     private static final String V7 = "../config/risk/follower-risk.v7.yaml";
     private static final String V8 = "../config/risk/follower-risk.v8.yaml";
     private static final String V13 = "../config/risk/follower-risk.v13.yaml";
+    private static final String V29 = "../config/risk/follower-risk.v29.yaml";
     private static final BrokerRules RULES = BrokerRules.load(Path.of("..", "config", "brokers", "broker-rules.v1.yaml"));
     private static final int LOT = 65;
     private static final double[] STRIKES = {23050, 23100, 23150, 23200, 23250};
@@ -558,7 +559,7 @@ class ManualOrdersIT {
         try (ExecutionLoop loop = new ExecutionLoop(dataSource, "ignored", "*", "worker-v7", costs, none, 1e9)
                 .manualClock(MORNING)) {
             assertThatThrownBy(() -> loop.manualBuy(s.account().id(), "NIFTY", "PE", best("PE"), "kc-trader", DAY))
-                    .hasMessageContaining("does not allow manual LIVE orders");
+                    .hasMessageContaining("does not list manual as a LIVE strategy").hasMessageContaining("nothing sent");
         }
         assertThat(jdbc.queryForObject("select count(*) from exec.trade_intent where broker_account_id = ?", Long.class,
                 s.account().id())).as("refused before anything is written").isZero();
@@ -569,6 +570,49 @@ class ManualOrdersIT {
         }
         assertThat(intentState(placed.intentId())).isEqualTo("REJECTED_LIVE_STRATEGY");
         assertThat(kite.requests("place")).as("nothing sent").isZero();
+    }
+
+    /**
+     * User 7 Dec 2026: "even the manual trade should be eligible for LIVE trade". On follower-risk v29 a LIVE manual buy
+     * passes when manual is in the account's effective LIVE list (here its own choice; on GCP the owner's global list,
+     * V74), is sent to the broker (Kite simulator), and once the account's manual loss today reaches the file's Rs 10,000
+     * the next buy is refused before anything is written, and by the follower if one is written anyway.
+     */
+    @Test
+    void aLiveManualBuyOnV29PassesItsGatesUntilTheManualDayLoss() {
+        Setup s = setup(BrokerType.ZERODHA, TradeMode.LIVE, V29);
+        QuoteSource none = (d, u, t, at) -> Double.NaN;
+        try (ExecutionLoop loop = new ExecutionLoop(dataSource, "ignored", "*", "worker-v29", costs, none, 1e9)
+                .manualClock(MORNING)) {
+            // no LIVE choice and no global list here: the file's defaults, which do not hold manual
+            assertThatThrownBy(() -> loop.manualBuy(s.account().id(), "NIFTY", "CE", best("CE"), "kc-trader", DAY))
+                    .hasMessageContaining("manual is not one of this account's LIVE strategies");
+            jdbc.update("update acct.broker_account set live_strategies = array['ma-cross', 'manual'] where id = ?",
+                    s.account().id());
+            assertThat(ManualOrders.liveRefusal(dataSource, s.account(), FollowerRisk.load(Path.of(V29)), DAY)).isNull();
+            ManualOrders.Placed placed = loop.manualBuy(s.account().id(), "NIFTY", "CE", best("CE"), "kc-trader", DAY);
+            assertThat(placed.mode()).isEqualTo("LIVE");
+            try (BrokerConnections registry = registry()) {
+                follower(registry, s.account()).run(s.account(), s.group(), DAY);
+            }
+            assertThat(intentState(placed.intentId())).isEqualTo("EXECUTED");
+            assertThat(kite.requests("place")).as("the entry and its resting stop reached the Kite simulator").isEqualTo(2);
+
+            // the position closed at a Rs 10,400 loss today: no new manual buy today
+            jdbc.update("update exec.position set status = 'CLOSED', quantity_open = 0, realised_gross = -10400, charges = 0, "
+                    + "closed_at = ? where broker_account_id = ? and strategy_id = 'manual'",
+                    Timestamp.from(MORNING.instant()), s.account().id());
+            assertThatThrownBy(() -> loop.manualBuy(s.account().id(), "NIFTY", "PE", best("PE"), "kc-trader", DAY))
+                    .hasMessageContaining("manual lost Rs 10,400 today").hasMessageContaining("nothing sent");
+        }
+        // one written anyway (an older worker): the follower refuses it on the same limit, nothing sent
+        int sent = kite.requests("place");
+        ManualOrders.Placed second = manual().buy(s.account(), s.group(), "NIFTY", "PE", best("PE"), "kc-trader", DAY);
+        try (BrokerConnections registry = registry()) {
+            follower(registry, s.account()).run(s.account(), s.group(), DAY);
+        }
+        assertThat(intentState(second.intentId())).isEqualTo("REJECTED_STRATEGY_DAILY_LOSS");
+        assertThat(kite.requests("place")).isEqualTo(sent);
     }
 
     @Test

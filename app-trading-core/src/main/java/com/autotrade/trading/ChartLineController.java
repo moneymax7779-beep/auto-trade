@@ -94,7 +94,8 @@ class ChartLineController {
     }
 
     /**
-     * {@code mode}: PAPER (default) or LIVE (D2); a LIVE line needs {@code confirm} = "LIVE" (typed, as EXIT) and carries the
+     * {@code mode}: PAPER (default) or LIVE (D2); a LIVE line needs {@code confirm} = "LIVE" (sent by the ticket's one-click
+     * Arm LIVE from 7 Dec 2026: no typed word) and carries the
      * rupee risk the ticket showed ({@code confirmedRisk}).
      */
     record Arm(String underlying, String side, Double entry, Double stop, Double target, Integer lots, String validUntil,
@@ -143,7 +144,7 @@ class ChartLineController {
                 throw new IllegalArgumentException("mode: PAPER or LIVE");
             }
             if ("LIVE".equals(mode) && !"LIVE".equals(a.confirm())) {
-                throw new IllegalArgumentException("a LIVE line needs confirm: LIVE (typed)");
+                throw new IllegalArgumentException("a LIVE line needs confirm: LIVE (the ticket's Arm LIVE)");
             }
             if ("LIVE".equals(mode) && (a.confirmedRisk() == null || !(a.confirmedRisk() > 0))) {
                 throw new IllegalArgumentException("a LIVE line needs the rupee risk the ticket showed (confirmedRisk): "
