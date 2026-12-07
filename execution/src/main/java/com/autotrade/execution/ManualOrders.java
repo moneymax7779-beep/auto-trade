@@ -66,6 +66,44 @@ public final class ManualOrders {
     /** The advisory lock class of an account's manual buy (one buy written at a time per account). */
     private static final int BUY_LOCK_CLASS = 7103;
 
+    /**
+     * Why a LIVE manual buy on {@code account} would be refused now, or null (user 7 Dec 2026: "even the manual trade
+     * should be eligible for LIVE trade"). The LIVE gates of {@link FollowerSimulator}'s check, so the panel's
+     * reason and the buy's refusal say what the follower would: manual in the risk file's LIVE list, not turned OFF, in
+     * the account's effective LIVE list (the owner's global list and the account's own choice), and the file's manual day
+     * loss (follower-risk v29/v30: Rs 10,000) not reached. The day loss counted here is the closed manual positions' net
+     * today; the follower's check also marks an open one at the bid (one per index, so a second buy on the other index
+     * can still be refused there).
+     */
+    public static String liveRefusal(DataSource dataSource, BrokerAccount account, FollowerRisk risk, LocalDate day) {
+        String file = risk.version();
+        if (risk.live() == null || !risk.live().strategies().contains(STRATEGY)) {
+            return "its risk file " + file + " does not list manual as a LIVE strategy (follower-risk v29/v30 do)";
+        }
+        LiveStrategies live = new LiveStrategies(dataSource);
+        if (live.off().contains(STRATEGY)) {
+            return "manual is turned OFF by the owner (Strategies)";
+        }
+        List<String> effective = live.effective(account.id(), risk);
+        if (!effective.contains(STRATEGY)) {
+            return "manual is not one of this account's LIVE strategies " + effective
+                    + " (the owner's global LIVE list and the account's own choice, Accounts page)";
+        }
+        double limit = risk.strategyLimits().dailyLossFor(STRATEGY);
+        if (Double.isFinite(limit)) {
+            Double net = new JdbcTemplate(dataSource).queryForObject("select coalesce(sum(realised_gross - charges), 0) "
+                    + "from exec.position where broker_account_id = ? and strategy_id = ? and status = 'CLOSED' "
+                    + "and (closed_at at time zone 'Asia/Kolkata')::date = ?", Double.class, account.id(), STRATEGY,
+                    Date.valueOf(day));
+            double lost = net == null ? 0 : -net;
+            if (lost >= limit) {
+                return String.format("manual lost Rs %,.0f today on this account, at or past its own limit of Rs %,.0f "
+                        + "(%s): no new manual buy today; exits still work", lost, limit, file);
+            }
+        }
+        return null;
+    }
+
     /** One strike looked at; {@code refusal} says why it cannot be bought (null: it can). */
     public record Candidate(long token, String symbol, double strike, LocalDate expiry, int lotSize, double bid, double ask,
                             long askQuantity, double spreadPct, Instant quoteAt, String refusal) {

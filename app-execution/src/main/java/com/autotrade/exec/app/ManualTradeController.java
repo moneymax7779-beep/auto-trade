@@ -181,11 +181,10 @@ class ManualTradeController {
         String why = null;
         if (a.tradeMode() == TradeMode.LIVE) {
             try {
-                FollowerRisk risk = FollowerRisk.load(Path.of(a.riskFile()));
-                if (risk.live() == null || !risk.live().strategies().contains(ManualOrders.STRATEGY)) {
-                    why = "its risk file " + Path.of(a.riskFile()).getFileName() + " does not list manual as a LIVE "
-                            + "strategy (follower-risk v13 does: v11 plus manual)";
-                }
+                // the follower's own LIVE gates (7 Dec 2026), so an enabled button is never a buy refused with
+                // LIVE_STRATEGY: the file's list, OFF, the account's effective list, the manual day loss
+                why = ManualOrders.liveRefusal(jdbc.getDataSource(), a, FollowerRisk.load(Path.of(a.riskFile())),
+                        service.day());
             } catch (RuntimeException e) {
                 why = "its risk file cannot be read: " + e.getMessage();
             }

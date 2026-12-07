@@ -53,8 +53,8 @@ interface Quote { symbol: string; lotSize: number; ask: number; bid: number; spo
 interface PreviewTarget { accountId: number; account: string; broker: string; mode: string; outcome: "PAPER" | "DRY_RUN" | "LIVE" | "NONE"; maxLots: number | null; why: string }
 
 interface Draft { side: "CE" | "PE"; entry: number; stop: number; target: number; lots: number; validUntil: string;
-  /** live set only (plan 2026-11-28, D2): PAPER by default; LIVE needs "LIVE" typed */
-  mode?: "PAPER" | "LIVE"; confirm?: string }
+  /** live set only (plan 2026-11-28, D2): PAPER by default; LIVE is one click on the red Arm LIVE (7 Dec 2026) */
+  mode?: "PAPER" | "LIVE" }
 
 // FIRED: a live-set line between its firing and the model's leg (review 28 Nov 2026: it drew as finished meanwhile)
 const WORKING = ["ARMED", "FIRED", "TRIGGERED", "OPEN", "EXITING"];
@@ -143,8 +143,6 @@ const readPick = (): number | null => {
   try { const v = window.localStorage.getItem(PICK_KEY); return v == null ? null : Number(v); } catch { return null; }
 };
 const savePick = (id: number) => { try { window.localStorage.setItem(PICK_KEY, String(id)); } catch { /* not kept */ } };
-/** "LIVE" typed in any letter case (a phone capitalises the first letter). */
-export const typedLive = (v: string | null | undefined) => (v ?? "").trim().toUpperCase() === "LIVE";
 
 /**
  * The chart-order desk of one index on its live day: the account, the draw tool, the unarmed draft, the account's
@@ -185,15 +183,16 @@ export function useChartDesk(underlying: string, enabled: boolean, replay = fals
   });
   /**
    * D2: a LIVE line whose entry and stop move further apart (either line, the server's own rule) risks more than was
-   * confirmed: asked again, in points, before anything is sent; a cancel puts the line back without a request.
+   * confirmed: asked again, in points, before anything is sent (one click, never a typed word: user 7 Dec 2026); a
+   * cancel puts the line back without a request.
    */
   const moveLine = (order: ChartOrder, field: "entry" | "stop" | "target", price: number, key: string) => {
     const entry = field === "entry" ? price : order.entry, stop = field === "stop" ? price : order.stop;
     const widens = order.mode === "LIVE" && field !== "target" && Math.abs(entry - stop) > Math.abs(order.entry - order.stop);
     if (widens) {
-      const answer = window.prompt(`LIVE line #${order.id} (real orders): the stop is now ${nf(Math.abs(entry - stop))} pts from the entry, `
-        + `was ${nf(Math.abs(order.entry - order.stop))} pts: more risk than you confirmed. Type LIVE to confirm.`);
-      if (!typedLive(answer)) {
+      const ok = window.confirm(`LIVE line #${order.id} (real orders): the stop is now ${nf(Math.abs(entry - stop))} pts from the entry, `
+        + `was ${nf(Math.abs(order.entry - order.stop))} pts: more risk than you confirmed. Move it?`);
+      if (!ok) {
         setMoving(null);
         return;
       }
@@ -249,7 +248,7 @@ export function useChartDesk(underlying: string, enabled: boolean, replay = fals
     onDrag: (key, price) => {
       const [kind, id, field] = key.split(":");
       if (kind === "draft") {
-        setDraft((x) => (x ? { ...x, [id]: price, confirm: "" } : x));      // a moved line is confirmed again
+        setDraft((x) => (x ? { ...x, [id]: price } : x));
         return;
       }
       const order = working.find((o) => String(o.id) === id);
@@ -259,7 +258,7 @@ export function useChartDesk(underlying: string, enabled: boolean, replay = fals
     },
   };
   // review 28 Nov 2026: another account starts a fresh ticket (a typed LIVE never carries over to it)
-  const setAccountId = (id: number) => { setPicked(id); setDraft((d) => (d ? { ...d, mode: "PAPER", confirm: "" } : d)); };
+  const setAccountId = (id: number) => { setPicked(id); setDraft((d) => (d ? { ...d, mode: "PAPER" } : d)); };
   return { underlying, accounts, paper, accountId, setAccountId, tool, setTool, draft, setDraft, orders, mine, colorOf, draftColor,
     move, refresh, drawing, canArm, canExit, base, replay, liveSet, unavailable: orders.data?.unavailable ?? null,
     engineDown: orders.data?.engine != null && !orders.data.engine.running ? orders.data.engine : null };
@@ -342,10 +341,8 @@ function Ticket({ desk, draft }: { desk: ChartDesk; draft: Draft }) {
   const quote = useQuery({ queryKey: ["chart-quote", base, underlying, draft.side], retry: false,
     queryFn: () => get<Quote>(`${base}/manual/quote?underlying=${underlying}&side=${draft.side}`),
     refetchInterval: desk.replay ? 3000 : 10_000 });
-  // review 28 Nov 2026: a changed line or size clears a typed LIVE (the risk confirmed is no longer this one)
   const set = (k: keyof Draft) => (e: { target: { value: string } }) =>
-    desk.setDraft({ ...draft, [k]: k === "validUntil" ? e.target.value : Number(e.target.value),
-      ...(k === "validUntil" ? {} : { confirm: "" }) });
+    desk.setDraft({ ...draft, [k]: k === "validUntil" ? e.target.value : Number(e.target.value) });
   const d = draft.side === "CE" ? 1 : -1;
   const toStop = d * (draft.entry - draft.stop), toTarget = d * (draft.target - draft.entry);
   const buf = buffer(underlying);
@@ -363,17 +360,18 @@ function Ticket({ desk, draft }: { desk: ChartDesk; draft: Draft }) {
   // the real-money risk: each LIVE account at its lot ceiling (else at the model's lots), summed (review 28 Nov 2026)
   const liveRiskRs = riskRs == null || liveTargets.length === 0 ? null
     : liveTargets.reduce((sum, t) => sum + riskRs / draft.lots * (t.maxLots ?? draft.lots), 0);
-  const liveConfirmed = !live || (typedLive(draft.confirm) && liveTargets.length > 0 && liveRiskRs != null);
+  // one click arms a LIVE line (user 7 Dec 2026: no typed word), once the accounts taking it and the rupee risk are on
+  // the ticket: the click is the confirmation of exactly what is shown
+  const liveConfirmed = !live || (liveTargets.length > 0 && liveRiskRs != null);
   const armBlocked = !live ? null : liveTargets.length === 0 ? (targets.isLoading ? "reading which accounts would take it…"
-    : "no account would take it LIVE") : liveRiskRs == null ? "no quote yet: the risk is not known"
-    : !typedLive(draft.confirm) ? "type LIVE to arm" : null;
+    : "no account would take it LIVE") : liveRiskRs == null ? "no quote yet: the risk is not known" : null;
   // review 16 Nov 2026 (D7): the kind the ticket shows goes with the order; the server refuses it when the index has
   // moved through the entry since this quote (a breakout would arm as a pullback), and the quote is read again
   const arm = useMutation({
     mutationFn: (expectKind: string | undefined) => {
-      const { mode, confirm, ...lines } = draft;         // mode and confirm are the live set's only
+      const { mode, ...lines } = draft;                  // mode is the live set's only
       return postJson<ChartOrder>(`${base}/chart-orders`, { underlying, ...lines, expectKind,
-        ...(desk.liveSet ? { mode: mode ?? "PAPER", confirm: typedLive(confirm) ? "LIVE" : confirm,
+        ...(desk.liveSet ? { mode: mode ?? "PAPER", confirm: mode === "LIVE" ? "LIVE" : undefined,
           confirmedRisk: (mode === "LIVE" ? liveRiskRs : riskRs) ?? undefined } : {}) });
     },
     onSuccess: () => { desk.setDraft(null); desk.refresh(); },
@@ -420,16 +418,11 @@ function Ticket({ desk, draft }: { desk: ChartDesk; draft: Draft }) {
           {(["PAPER", "LIVE"] as const).map((m) => (
             <label key={m} className="flex items-center gap-1">
               <input type="radio" name="line-mode" checked={(draft.mode ?? "PAPER") === m}
-                onChange={() => desk.setDraft({ ...draft, mode: m, confirm: "" })} />
+                onChange={() => desk.setDraft({ ...draft, mode: m })} />
               <span className={m === "LIVE" ? "font-semibold text-down" : ""}>{m}</span>
             </label>
           ))}
-          {live && (
-            <label className="flex items-center gap-1 text-down">type LIVE to arm
-              <input className="w-20 rounded border border-down bg-bg px-2 py-1" value={draft.confirm ?? ""}
-                autoCapitalize="characters" autoCorrect="off" spellCheck={false} aria-label="type LIVE to arm a LIVE line"
-                onChange={(e) => desk.setDraft({ ...draft, confirm: e.target.value })} /></label>
-          )}
+          {live && <span className="font-semibold text-down">real orders on every account marked LIVE below</span>}
         </div>
       )}
       {desk.liveSet && targets.data && (
@@ -450,7 +443,8 @@ function Ticket({ desk, draft }: { desk: ChartDesk; draft: Draft }) {
       <div className="mt-2 flex gap-2">
         <button type="button" disabled={arm.isPending || !!check.problem || !check.kind || !!desk.engineDown || !liveConfirmed}
           title={!check.kind && !check.problem ? "no quote yet: the entry's kind is not known" : undefined} onClick={() => arm.mutate(check.kind)}
-          className="rounded bg-accent px-4 py-1.5 text-sm font-semibold text-white disabled:opacity-50">Arm</button>
+          className={`rounded px-4 py-1.5 text-sm font-semibold text-white disabled:opacity-50 ${live ? "bg-rose-700" : "bg-accent"}`}>
+          {live ? `Arm LIVE${liveRiskRs != null ? ` · risk up to ${rupees(liveRiskRs)}` : ""}` : "Arm"}</button>
         <button type="button" onClick={() => desk.setDraft(null)} className="rounded border border-line px-3 py-1.5 text-sm">Discard</button>
       </div>
       {armBlocked && !arm.isPending && <p className="mt-1 text-xs text-muted">Arm waits: {armBlocked}.</p>}
