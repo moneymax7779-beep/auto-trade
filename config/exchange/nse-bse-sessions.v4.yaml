@@ -1,0 +1,89 @@
+# Exchange session timings used by auto-trade. Exchange rules, not strategy choices; update from
+# NSE/BSE circulars by adding a new version.
+#
+# v4 (8 Dec 2026; listed after v3 in app-trading-core's and app-execution's exchange-file; app-execution reads only
+# the holidays, identical to v3's). Effective from 7 Dec 2026 under SEBI
+# circular HO/47/11/11(3)2025-MRD-POD2/I/23843/2026 of 15 Oct 2026 ("Review of certain aspects of the Closing Auction
+# Session, market timings and settlement methodology for derivatives contracts"), paras 4.2-4.9 and 6.1; NSE FAQ on
+# CAS 2.0 v1 (updated 6 Nov 2026; circulars NSE/CMTR/77355 and NSE/FAOP/77356 of 6 Nov 2026) Q12-Q13, Q18, Q72;
+# BSE notices 20261016-14 (16 Oct 2026, adopts the SEBI circular) and 20261117-35 (17 Nov 2026, CAS operating
+# guidelines) section 2. Seen in our own capture: on 7 Dec the NIFTY and SENSEX index moved until 15:30, held
+# 15:30-15:38 and jumped to the auction close at ~15:38 (on 4 Dec it held from 15:15). See docs/EXCHANGE-TIMINGS-DEC-2026.md.
+#
+# v3 stays the file for sessions before 7 Dec 2026: the engine picks the file in force on each session's date
+# (ExchangeFiles, by effective_from), so replays of August-December keep v3's timings (CAS 15:15-15:35, index frozen
+# 15:15-15:28).
+version: nse-bse-sessions-v4
+name: nse-bse-sessions
+status: UNCALIBRATED
+effective_from: "2026-12-07"
+
+normal:
+  pre_open_start: "09:00"
+  open: "09:15"
+  continuous_close: "15:30"          # v4 (v3 15:15): cash continuous trading (CTS) ends 15:30 for all securities
+  derivatives_close: "15:45"         # v4 (v3 15:40): index and stock derivatives, every trading day (SEBI 4.2.4, 4.2.5)
+  # v4, NEW KEY, read only by the chart's closing-auction lines (CloseAuctionController), not by the engine: on an
+  # expiry day the EXPIRING index contracts stop at 15:30 (SEBI 4.2.4; NSE FAQ
+  # Q13 "except on expiry days where trading in expiring index derivatives contracts shall cease at 15:30 hrs").
+  # Non-expiring index contracts and all stock derivatives still trade until 15:45 on that day.
+  expiring_index_derivatives_close: "15:30"
+  post_close_start: "15:50"          # v4, new key, informational: cash post-close session 15:50-16:00
+  post_close_end: "16:00"
+
+cas:
+  start: "15:30"                     # v4 (v3 15:15): CAS is 10 minutes, 15:30-15:40, on all trading days
+  reference_calc_end: "15:31"        # v4 (v3 15:20): reference price = VWAP of the LAST 15 MINUTES OF CTS, 15:15-15:30
+  market_and_limit_end: "15:36"      # v4 (v3 15:25): market and limit orders 15:31-15:36
+  limit_only_end: "15:40"            # v4 (v3 15:30): limit orders only; random close anywhere 15:38-15:40
+  random_close_window_min: 2
+  end: "15:45"                       # v4 (v3 15:35): order matching and trade confirmation until 15:45 (NSE FAQ Q12,
+                                     # BSE 20261117-35 table); buffer/transition 15:45-15:50. With derivatives_close also
+                                     # 15:45, SessionClock's DERIVATIVES_ONLY phase is empty under v4.
+  price_band_pct: 3.0
+  reference_price_window: "15:15-15:30"   # v4, new key, informational (v3 comment: 15:00-15:15)
+  # v4: expiring index derivatives no longer settle on the CAS close. Settlement = the index value computed from the
+  # constituents' VWAP over the last 30 minutes of CTS, 15:00-15:30 (SEBI 4.9.1 replacing Master Circular para 1.1.9;
+  # NSE FAQ Q72). Exchanges disseminate an indicative CTS-VWAP index from 15:00 to 15:30 (NSE FAQ Q10). The value is a
+  # free string to the code (carried into CasFeatures only); nothing branches on it today.
+  settlement_method: INDEX_VWAP_LAST_30_MIN_CTS
+  settlement_vwap_window: "15:00-15:30"   # v4, new key, informational
+  # Whether the index feed carries a live indicative index during CAS. 7 Dec 2026 capture (md.index_tick): NIFTY held
+  # 25848.10 from 15:30 to ~15:38 and then printed the close 25921.20; SENSEX held 84264.89 then 84478.13. So false.
+  index_iep_available: false
+
+# Trading holidays 2026 (NSE equity and F&O; BSE follows the same list). Source: NSE holiday list
+# as published on upstox.com/stocks-market/nse-holidays (checked 2026-09-25). Cross-checked with
+# the data: 14 Sep has no capture, and the Upstox contract file moves the 20 Oct NIFTY weekly
+# expiry to Monday 19 Oct. Special sessions (1 Feb budget day, 8 Nov Muhurat) are not holidays.
+holidays:
+  - "2026-01-26"   # Republic Day
+  - "2026-03-03"   # Holi
+  - "2026-03-26"   # Shri Ram Navami
+  - "2026-03-31"   # Shri Mahavir Jayanti
+  - "2026-04-03"   # Good Friday
+  - "2026-04-14"   # Dr. Baba Saheb Ambedkar Jayanti
+  - "2026-05-01"   # Maharashtra Day
+  - "2026-05-28"   # Bakri Id
+  - "2026-06-26"   # Muharram
+  - "2026-09-14"   # Ganesh Chaturthi
+  - "2026-10-02"   # Mahatma Gandhi Jayanti
+  - "2026-10-20"   # Dussehra
+  - "2026-11-10"   # Diwali Balipratipada
+  - "2026-11-24"   # Prakash Gurpurb Sri Guru Nanak Dev
+  - "2026-12-25"   # Christmas
+
+# v3: scheduled high-volatility events, dated by the Indian session they affect (a US release after
+# the Indian close affects the next session). Sources: RBI press release on the 2026-27 MPC calendar
+# (decision on the third day, 10:00 IST); Federal Reserve FOMC calendar (decision 14:00 ET =
+# 23:30 / 00:30 IST); BLS CPI release schedule (08:30 ET = 18:00 / 19:00 IST). Checked 2026-09-26.
+events:
+  - { date: "2026-10-07", name: "RBI MPC decision", kind: CENTRAL_BANK }
+  - { date: "2026-10-15", name: "US CPI (released 14 Oct evening IST)", kind: MACRO_DATA }
+  - { date: "2026-10-29", name: "FOMC decision (28 Oct, 23:30 IST)", kind: CENTRAL_BANK }
+  - { date: "2026-11-11", name: "US CPI (released 10 Nov evening IST)", kind: MACRO_DATA }
+  - { date: "2026-12-04", name: "RBI MPC decision", kind: CENTRAL_BANK }
+  - { date: "2026-12-10", name: "FOMC decision (9 Dec, 00:30 IST 10 Dec)", kind: CENTRAL_BANK }
+  - { date: "2026-12-11", name: "US CPI (released 10 Dec evening IST)", kind: MACRO_DATA }
+  - { date: "2027-02-01", name: "Union Budget (by convention; confirm when announced)", kind: FISCAL }
+  - { date: "2027-02-05", name: "RBI MPC decision", kind: CENTRAL_BANK }

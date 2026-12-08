@@ -44,6 +44,10 @@ class SurgeController {
     private static final int HISTORY_SESSIONS = 10;
     private static final int HISTORY_MIN = 5;
     private static final LocalTime FIRST = LocalTime.of(9, 15);
+    /**
+     * The last minute a surge is looked for (the continuous session; the surge alerts read these). The index and volume
+     * series run to the day's chart end ({@link ChartDay#end}: 15:30, 15:41 from 7 Dec 2026).
+     */
     private static final LocalTime LAST = LocalTime.of(15, 29);
     private static final String IST = "Asia/Kolkata";
 
@@ -130,12 +134,14 @@ class SurgeController {
         boolean today = day.equals(LocalDate.now(MarketTime.IST));
         Cached hit = cache.get(key);
         long now = System.currentTimeMillis();
-        if (hit != null && ((!today && ranked(hit.value())) || now - hit.at() < 20_000)) {
+        // a past day held in memory from before its chart end (computed while it was still today) is read again
+        if (hit != null && ((!today && ranked(hit.value()) && ChartDay.whole(day, hit.value().get("until")))
+                || now - hit.at() < 20_000)) {
             return hit.value();
         }
         boolean finished = ChartDb.finished(day);
         Map<String, Object> value = finished ? db.loadJson(KIND, day, underlying) : null;
-        if (value == null || !ranked(value)) {
+        if (value == null || !ranked(value) || !reaches(value, day)) {
             value = compute(day, underlying, today);
             if (finished && ranked(value)) {
                 db.saveJson(KIND, day, underlying, value);
@@ -153,11 +159,22 @@ class SurgeController {
         return !Boolean.FALSE.equals(value.get("historyAvailable"));
     }
 
+    /**
+     * Whether a kept day runs to its chart end: one kept to 15:30 before the end moved (7 and 8 Dec 2026) does not. Days
+     * kept before "until" was recorded, with a 15:30 end, are as they were.
+     */
+    static boolean reaches(Map<String, Object> value, LocalDate day) {
+        return ChartDay.whole(day, value.get("until"))
+                || !ChartDay.end(day).isAfter(ChartDay.DEFAULT_END) && !value.containsKey("until");
+    }
+
     private Map<String, Object> compute(LocalDate day, String underlying, boolean today) {
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("underlying", underlying);
+        LocalTime end = ChartDay.end(day);
+        out.put("until", ChartDay.readTo(day, Instant.now()).toString());    // as far as it could be read now
         Instant from = day.atTime(9, 14).atZone(MarketTime.IST).toInstant();
-        Instant to = day.atTime(15, 31).atZone(MarketTime.IST).toInstant();
+        Instant to = day.atTime(end.plusMinutes(1)).atZone(MarketTime.IST).toInstant();
         double step = underlying.equals("NIFTY") ? 50 : 100;
 
         Map<LocalTime, Double> index = new TreeMap<>();
@@ -168,7 +185,7 @@ class SurgeController {
                 underlying, java.sql.Timestamp.from(from), java.sql.Timestamp.from(to));
         List<Object> series = new ArrayList<>();
         index.forEach((t, p) -> {
-            if (!t.isBefore(FIRST) && !t.isAfter(LocalTime.of(15, 30))) {
+            if (!t.isBefore(FIRST) && !t.isAfter(end)) {
                 series.add(List.of(t.toString(), p));
             }
         });
@@ -199,7 +216,7 @@ class SurgeController {
         // futures volume per minute with the same minute's normal (median of the previous sessions), for the volume pane
         List<Object> volumes = new ArrayList<>();
         volume.forEach((t, v) -> {
-            if (!t.isBefore(FIRST) && !t.isAfter(LAST)) {
+            if (!t.isBefore(FIRST) && t.isBefore(end)) {
                 Double normal = median.get(t);
                 List<Object> row = new ArrayList<>(3);
                 row.add(t.toString());

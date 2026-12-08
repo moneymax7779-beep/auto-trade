@@ -24,23 +24,37 @@ class MarketHours {
     static final LocalTime FROM = LocalTime.of(9, 0), UNTIL = LocalTime.of(15, 50);
 
     private final SessionClock calendar;
+    private final com.autotrade.features.config.ExchangeFiles exchange;
 
     @org.springframework.beans.factory.annotation.Autowired
     MarketHours(TradingProperties properties) {
         SessionClock clock = null;
+        com.autotrade.features.config.ExchangeFiles files = null;
         try {
             TradingProperties.Trading t = properties.trading();
-            clock = new SessionClock(FeatureConfig.from(ThresholdConfig.load(Path.of(t.featuresFile())),
-                    ThresholdConfig.load(Path.of(t.exchangeFile()))));
+            files = com.autotrade.features.config.ExchangeFiles.load(t.exchangeFile());
+            clock = new SessionClock(FeatureConfig.from(ThresholdConfig.load(Path.of(t.featuresFile())), files.latest()));
         } catch (RuntimeException e) {
             log.warn("market hours: no exchange calendar ({}); weekdays count as trading days", e.getMessage());
         }
         this.calendar = clock;
+        this.exchange = files;
     }
 
     /** For tests: a known calendar, or null for the weekday fallback. */
     MarketHours(SessionClock calendar) {
+        this(calendar, null);
+    }
+
+    /** For tests: a known calendar and exchange files (either may be null). */
+    MarketHours(SessionClock calendar, com.autotrade.features.config.ExchangeFiles exchange) {
         this.calendar = calendar;
+        this.exchange = exchange;
+    }
+
+    /** The exchange file in force on {@code day} (its session timings), or null when the files did not load. */
+    ThresholdConfig exchangeFor(LocalDate day) {
+        return exchange == null ? null : exchange.forSession(day);
     }
 
     boolean tradingDay(LocalDate day) {

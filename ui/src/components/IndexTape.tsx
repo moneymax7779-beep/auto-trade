@@ -1,8 +1,9 @@
 import { type ReactNode } from "react";
 import { useDayContext } from "./DayContextPanels";
-import { useLevels } from "./levels";
+import { useCloseAuction, useLevels } from "./levels";
 import { usePcr } from "./PcrPanel";
 import { Pnl } from "./ui";
+import { chartDayEnd } from "./chartView";
 
 /*
  * The index tape (2 Dec 2026, user: "Give me the best UI for this page"): one line at the top of an index page with what
@@ -40,14 +41,22 @@ export function IndexTape({ underlying, date, live = false, until, spot: given, 
   const levels = useLevels(date, underlying, live).data;
   // the PCR panel reads today's without a date; an earlier day (or a replay) with it
   const pcr = usePcr(underlying, live && !until ? undefined : date, live).data;
-  const replaying = until != null && until < "15:30:00";
+  // a replay's clock before its day's chart end (15:30; 15:41 from 7 Dec 2026, when PCR and the day's range run on through
+  // the closing auction): what comes after it stays hidden
+  const replaying = until != null && Number(until.slice(0, 2)) * 60 + Number(until.slice(3, 5)) < chartDayEnd(date);
   const known = (t: string) => !replaying || `${t.slice(0, 5)}:59` < until!;
   const pcrRows = (pcr?.series ?? []).filter((r) => known(r[0]));
   const pcrNow = pcrRows.at(-1)?.[1], pcrOpen = pcrRows[0]?.[1];
 
-  // no session snapshot (a day with only the capture): the day's last index price; never in a replay (its future)
-  const spot = given ?? (until ? null : ctx?.index?.last ?? null);
-  const time = givenTime ?? (until ? undefined : ctx?.index?.lastAt?.slice(0, 5));
+  // the official close once it has printed (/api/close-auction, the query the chart's auction lines share): from 7 Dec
+  // 2026 (CAS 2.0) it comes from the auction at ~15:38-15:40, after the index's last continuous print at 15:30, and can
+  // be far from it (NIFTY 7 Dec: 25,845.45 at 15:30, close 25,921.20). Never in a replay (its future).
+  const auction = useCloseAuction(date, underlying, live, !until, until);
+  const official = !until && auction.data?.close != null && auction.data.closeAt
+    ? { v: auction.data.close, at: auction.data.closeAt.slice(0, 5) } : null;
+  // else the session's snapshot, else (a day with only the capture) the day's last index price; never in a replay
+  const spot = official?.v ?? given ?? (until ? null : ctx?.index?.last ?? null);
+  const time = official?.at ?? givenTime ?? (until ? undefined : ctx?.index?.lastAt?.slice(0, 5));
   const prev = ctx?.index?.prevClose ?? null;
   const chg = spot != null && prev != null ? spot - prev : null;
   const chgPct = chg != null && prev ? (chg / prev) * 100 : null;
@@ -64,7 +73,7 @@ export function IndexTape({ underlying, date, live = false, until, spot: given, 
   const iv = num(volatility?.atmIvPct), vix = num(volatility?.vix) ?? (replaying ? vixKnown : ctx?.vixDay.last ?? vixKnown),
     vixPct = num(volatility?.vixPercentile252d);
   const rvol = num(volatility?.futuresRvol);
-  const phase = until ? `replay · ${until.slice(0, 5)}` : !live ? "at the close"
+  const phase = until ? `replay · ${until.slice(0, 5)}` : official ? `close · ${official.at}` : !live ? "at the close"
     : status && status !== "RUNNING" ? `${status.toLowerCase()}${time ? ` · ${time}` : ""}`
     : time && time >= "15:30" ? `closed · ${time}` : time ? `live · ${time}` : "live";
 
@@ -97,7 +106,7 @@ export function IndexTape({ underlying, date, live = false, until, spot: given, 
               {at(orl) != null && <div className="absolute -top-0.5 h-3.5 w-0.5 bg-teal-600" style={{ left: `${at(orl)}%` }} title={`ORL ${nf(orl, 0)}`} />}
               {at(orh) != null && <div className="absolute -top-0.5 h-3.5 w-0.5 bg-teal-600" style={{ left: `${at(orh)}%` }} title={`ORH ${nf(orh, 0)}`} />}
               {at(open) != null && <div className="absolute -top-0.5 h-3.5 w-0.5 bg-muted" style={{ left: `${at(open)}%` }} title={`open ${nf(open, 0)}`} />}
-              {at(spot) != null && <div className="absolute -top-1 h-[1.125rem] w-2.5 -translate-x-1/2 rounded-sm border-2 border-panel bg-accent shadow" style={{ left: `${at(spot)}%` }} title={`now ${nf(spot)}`} />}
+              {at(spot) != null && <div className="absolute -top-1 h-[1.125rem] w-2.5 -translate-x-1/2 rounded-sm border-2 border-panel bg-accent shadow" style={{ left: `${at(spot)}%` }} title={`${official ? "close" : "now"} ${nf(spot)}`} />}
             </div>
             <div className="flex gap-x-3 overflow-hidden whitespace-nowrap text-[11px] text-muted"
               title={prev != null ? `prev close ${nf(prev, 0)}${ctx?.index?.gapPct != null ? `, gap ${nf(ctx.index.gapPct)} %` : ""}` : undefined}>

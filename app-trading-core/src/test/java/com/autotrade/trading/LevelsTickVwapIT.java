@@ -118,17 +118,22 @@ class LevelsTickVwapIT {
     @Test
     void completeness() {
         LocalDate recent = LocalDate.now(MarketTime.IST).minusDays(1);
+        // the index's last minute where the day's chart ends (15:29; 15:40 from 7 Dec 2026, CAS 2.0)
+        String last = ChartDay.end(recent).minusMinutes(1).toString();
         // a VWAP line that stops well before the index's last minute: its futures were still loading
-        Map<String, Object> early = Map.of("indexMinutes", 375, "indexLast", "15:29",
+        String until = ChartDay.end(recent).toString();                      // read after the day's end
+        Map<String, Object> early = Map.of("indexMinutes", 375, "indexLast", last, "until", until,
                 "lines", Map.of("vwap", List.of(List.of("09:15", 1.0), List.of("12:00", 1.0))));
         assertThat(LevelsService.complete(early, recent)).isFalse();
-        Map<String, Object> whole = Map.of("indexMinutes", 375, "indexLast", "15:29",
-                "lines", Map.of("vwap", List.of(List.of("09:15", 1.0), List.of("15:20", 1.0))));
+        Map<String, Object> whole = Map.of("indexMinutes", 375, "indexLast", last, "until", until,
+                "lines", Map.of("vwap", List.of(List.of("09:15", 1.0), List.of(ChartDay.end(recent).minusMinutes(10).toString(), 1.0))));
         assertThat(LevelsService.complete(whole, recent)).isTrue();
-        Map<String, Object> noVwap = Map.of("indexMinutes", 375, "lines", Map.of("vwap", List.of(), "ema20", List.of()));
+        Map<String, Object> noVwap = Map.of("indexMinutes", 375, "until", until, "lines", Map.of("vwap", List.of(), "ema20", List.of()));
         // a recent day without its VWAP may still be waiting for its futures ticks; an old one is as it will stay
         assertThat(LevelsService.complete(noVwap, LocalDate.now(MarketTime.IST).minusDays(1))).isFalse();
-        assertThat(LevelsService.complete(noVwap, LocalDate.now(MarketTime.IST).minusDays(30))).isTrue();
+        LocalDate old = LocalDate.now(MarketTime.IST).minusDays(30);
+        assertThat(LevelsService.complete(Map.of("indexMinutes", 375, "until", ChartDay.end(old).toString(),
+                "lines", Map.of("vwap", List.of(), "ema20", List.of())), old)).isTrue();
         assertThat(LevelsService.complete(Map.of("indexMinutes", 0), DAY)).isFalse();
         // kept before v5: no count of index minutes, read again
         assertThat(LevelsService.complete(Map.of("source", "ticks"), DAY)).isFalse();

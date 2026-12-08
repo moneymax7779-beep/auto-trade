@@ -1,7 +1,7 @@
 import { useId, useMemo, useState, type PointerEvent, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { get } from "../api";
-import { useChartView, useMoment, type View } from "./chartView";
+import { CHART_DAY_START, chartDayEnd, useChartView, useMoment, type View } from "./chartView";
 import { CALL, PUT, big, px, useWidth } from "./oiShared";
 import { Strikes } from "./StrikeLadder";
 import { layout as surgeLayout } from "./SurgePanel";
@@ -20,8 +20,9 @@ export interface TapeTrade { label: string; opened: string; closed: string | nul
 /** The tape's plot margins for a width, so its time axis lines up with the price chart above it. */
 export type TapeInsets = (width: number) => { L: number; R: number };
 
-const DAY0 = 9 * 60 + 15, DAY1 = 15 * 60 + 30;
-const FULL: View = { a: DAY0, b: DAY1 };
+// the day runs from 09:15 to its chart end (15:30 to 4 Dec 2026, 15:41 from 7 Dec), as the price chart above
+const DAY0 = CHART_DAY_START;
+const wholeDay = (date: string): View => ({ a: DAY0, b: chartDayEnd(date) });
 const SURGE = "rgba(245,158,11,0.9)", VOL = "rgba(148,163,184,0.55)";
 /** The surge chart's margins in pixels at a width (its drawing is W units wide, scaled to the panel). */
 export const surgeInsets: TapeInsets = (w) => {
@@ -67,7 +68,8 @@ export function OiTapePanel({ underlying, date, live, trades = [], title, insets
     queryFn: () => get<SurgeVolume>(`/api/surges?date=${date}`),
     refetchInterval: live ? 30_000 : false,
   });
-  const [view, setView] = useChartView(date, underlying, FULL);
+  const full = useMemo(() => wholeDay(date), [date]);              // one object: the view store hands it back as is
+  const [view, setView] = useChartView(date, underlying, full);
   // the moment clicked here or on the price chart above (shared): the strike ladder shows it
   const [bucket, setBucket] = useState<"auto" | 30 | 60 | 300>("auto");
   const [pinM, setPinM] = useMoment("pin", date, underlying);
@@ -113,6 +115,7 @@ function Tape({ d, date, underlying, volume, view, setView, trades, pinned, setP
   /** a floating window: the how-to-read note under the panels is left out (it is on the page's own tape) */
   compact?: boolean;
 }) {
+  const DAY1 = chartDayEnd(date), FULL = wholeDay(date);
   const [ref, W] = useWidth<HTMLDivElement>();
   const clipId = `oi-clip-${useId().replace(/:/g, "")}`;
   // the moment under the mouse, here or on the price chart above (shared)

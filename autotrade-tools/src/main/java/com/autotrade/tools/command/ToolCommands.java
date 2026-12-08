@@ -77,7 +77,8 @@ public class ToolCommands implements ApplicationRunner, ExitCodeGenerator {
     private static final JsonMapper JSON = JsonMapper.builder().build();
     private static final String DEFAULT_UNDERLYINGS = "NIFTY,SENSEX";
     static final String FEATURES_FILE = "config/features/features.v5.yaml";
-    static final String EXCHANGE_FILE = "config/exchange/nse-bse-sessions.v3.yaml";
+    /** The exchange files by date (v3 to 4 Dec 2026, v4 = CAS 2.0 from 7 Dec), as trading-core's exchange-file. */
+    static final String EXCHANGE_FILE = "config/exchange/nse-bse-sessions.v3.yaml,config/exchange/nse-bse-sessions.v4.yaml";
 
     private final DataSource target;
     private final SourceDatabase source;
@@ -401,7 +402,7 @@ public class ToolCommands implements ApplicationRunner, ExitCodeGenerator {
                 new ZtSessionHistory(source.dataSource()), new OwnSessionHistory(target), new ReferenceStore(target));
         return FeaturesCommand.run(eventSource, history, sessions.getFirst(),
                 args.upperList("underlying", DEFAULT_UNDERLYINGS),
-                Path.of(args.get("features-file", FEATURES_FILE)), Path.of(args.get("exchange-file", EXCHANGE_FILE)),
+                Path.of(args.get("features-file", FEATURES_FILE)), args.get("exchange-file", EXCHANGE_FILE),
                 Path.of(args.get("out", ".local/features")), printAt,
                 args.flag("save") ? new FeaturesCommand.Persistence(target, CodeVersion.current()) : null, target);
     }
@@ -703,7 +704,7 @@ public class ToolCommands implements ApplicationRunner, ExitCodeGenerator {
                 new ReferenceStore(target)), new LifecycleCommand.Request(sessions,
                         args.upperList("underlying", DEFAULT_UNDERLYINGS),
                         Path.of(args.get("strategy", "config/strategy/early-confirm-runner.v6.yaml")),
-                        Path.of(args.get("features-file", FEATURES_FILE)), Path.of(args.get("exchange-file", EXCHANGE_FILE)),
+                        Path.of(args.get("features-file", FEATURES_FILE)), args.get("exchange-file", EXCHANGE_FILE),
                         Path.of(args.get("costs-file", "config/costs/india-index-options-costs.v1.yaml")),
                         args.flag("save"), args.flag("held-out"), args.flag("descriptive"), CodeVersion.current()));
     }

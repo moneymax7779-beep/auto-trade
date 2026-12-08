@@ -54,10 +54,11 @@ final class FeaturesCommand {
     }
 
     static int run(SessionEventSource source, SessionHistory history, LocalDate session, List<String> underlyings,
-                   Path featuresFile, Path exchangeFile, Path outputDirectory, List<LocalTime> printAt,
+                   Path featuresFile, String exchangeFiles, Path outputDirectory, List<LocalTime> printAt,
                    Persistence persistence, DataSource target) throws Exception {
         ThresholdConfig featuresConfig = ThresholdConfig.load(featuresFile);
-        ThresholdConfig exchangeConfig = ThresholdConfig.load(exchangeFile);
+        // the exchange file in force on the session (one path, or a list by effective_from)
+        ThresholdConfig exchangeConfig = com.autotrade.features.config.ExchangeFiles.load(exchangeFiles).forSession(session);
         FeatureConfig config = FeatureConfig.from(featuresConfig, exchangeConfig);
         history = com.autotrade.md.store.SessionHistories.forFeatures(history, config.barBackfill(), target);   // v12
         Files.createDirectories(outputDirectory);
@@ -67,7 +68,7 @@ final class FeaturesCommand {
         if (runs != null) {
             Map<String, String> hashes = new LinkedHashMap<>();
             hashes.put(featuresFile.getFileName().toString(), featuresConfig.contentHash());
-            hashes.put(exchangeFile.getFileName().toString(), exchangeConfig.contentHash());
+            hashes.put(exchangeConfig.sourceName(), exchangeConfig.contentHash());
             runId = runs.start("FEATURES", persistence.codeVersion(), source.name(), List.of(session), underlyings,
                     JSON.writeValueAsString(hashes));
             writer = new SnapshotWriter(persistence.dataSource(), runId);

@@ -39,7 +39,12 @@ class PcrController implements org.springframework.beans.factory.DisposableBean 
 
     private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(PcrController.class);
 
-    static final LocalTime OPEN = LocalTime.of(9, 15), CLOSE = LocalTime.of(15, 31);
+    static final LocalTime OPEN = LocalTime.of(9, 15);
+
+    /** Read up to (not including) this time: the day's chart end's minute included (15:31; 15:42 from 7 Dec 2026). */
+    static LocalTime close(LocalDate day) {
+        return ChartDay.end(day).plusMinutes(1);
+    }
 
     /** One day and index: each contract's latest [isPut, OI], the per-minute series and how far the ticks were read. */
     static final class Day {
@@ -92,7 +97,7 @@ class PcrController implements org.springframework.beans.factory.DisposableBean 
         warmer.scheduleAtFixedRate(() -> {
             ZonedDateTime now = ZonedDateTime.now(MarketTime.IST);
             if (!market.tradingDay(now.toLocalDate()) || now.toLocalTime().isBefore(LocalTime.of(9, 16))
-                    || now.toLocalTime().isAfter(LocalTime.of(15, 32))) {
+                    || now.toLocalTime().isAfter(close(now.toLocalDate()).plusMinutes(1))) {
                 return;
             }
             for (String u : underlyings) {
@@ -140,7 +145,7 @@ class PcrController implements org.springframework.beans.factory.DisposableBean 
         if (d == null) {
             List<LocalDate> expiries = jdbc.query("select min(expiry) from md.option_tick where session_date = ? and "
                     + "underlying = ? and expiry >= ? and recv_ts >= ? and recv_ts < ?",
-                    (rs, i) -> rs.getObject(1, LocalDate.class), day, u, day, ts(day, OPEN), ts(day, CLOSE));
+                    (rs, i) -> rs.getObject(1, LocalDate.class), day, u, day, ts(day, OPEN), ts(day, close(day)));
             if (expiries.isEmpty() || expiries.getFirst() == null) {
                 out.put("series", List.of());
                 return out;
@@ -151,7 +156,7 @@ class PcrController implements org.springframework.beans.factory.DisposableBean 
         }
         synchronized (d) {
             if (!d.complete) {
-                Instant end = day.atTime(CLOSE).atZone(MarketTime.IST).toInstant();
+                Instant end = day.atTime(close(day)).atZone(MarketTime.IST).toInstant();
                 // today only up to whole minutes the live capture has written (it writes every second; see OiTapeController)
                 Instant written = Instant.now().minus(OiTapeController.WRITE_LAG);
                 Instant until = day.equals(today) && written.isBefore(end)
@@ -208,19 +213,43 @@ class PcrController implements org.springframework.beans.factory.DisposableBean 
     }
 
     static final String KIND = "pcr";
-    private static final int FORMAT = 1;
+    /**
+     * 2 (8 Dec 2026): with how far the day was read, so a day kept before its close moved is read again. A day that
+     * closes at 15:31 is still written as format 1, which the code before it reads too (a rollback keeps those days).
+     */
+    private static final int FORMAT = 2;
 
-    /** The kept complete day, now in memory; null when none is kept. */
+    /**
+     * The kept complete day, now in memory; null when none is kept, or when it was kept before its chart end moved (7
+     * and 8 Dec 2026, kept to 15:30): its contracts' OI is not kept, so it is read again whole.
+     */
     private Day kept(String key, LocalDate day, String u) {
         byte[] payload = db.load(KIND, day, u);
         Day d = payload == null ? null : decode(payload);
+        if (d != null && !reaches(d, day)) {
+            return null;
+        }
         return d == null ? null : days.computeIfAbsent(key, k -> d);
     }
+
+    /** Whether a kept day was read to its close (a format-1 day, with no read time, was read to 15:31). */
+    static boolean reaches(Day d, LocalDate day) {
+        return d.readUntil == null ? !close(day).isAfter(OLD_CLOSE)
+                : !d.readUntil.isBefore(day.atTime(close(day)).atZone(MarketTime.IST).toInstant());
+    }
+
+    /** The close of a day whose chart ends at 15:30. */
+    private static final LocalTime OLD_CLOSE = ChartDay.DEFAULT_END.plusMinutes(1);
 
     /** A complete day: its expiry, contract count and series (time, PCR, put OI, call OI). */
     static byte[] encode(Day d) {
         return ChartDb.encode(out -> {
-            out.writeInt(FORMAT);
+            boolean old = d.readUntil == null
+                    || !close(LocalDate.ofInstant(d.readUntil, MarketTime.IST)).isAfter(OLD_CLOSE);
+            out.writeInt(old ? 1 : FORMAT);
+            if (!old) {
+                out.writeLong(d.readUntil.getEpochSecond());
+            }
             out.writeLong(d.expiry.toEpochDay());
             out.writeInt(d.contracts);
             out.writeInt(d.series.size());
@@ -236,10 +265,12 @@ class PcrController implements org.springframework.beans.factory.DisposableBean 
 
     static Day decode(byte[] payload) {
         return ChartDb.decode(payload, in -> {
-            if (in.readInt() != FORMAT) {
+            int format = in.readInt();
+            if (format != 1 && format != FORMAT) {
                 return null;
             }
-            Day d = new Day(LocalDate.ofEpochDay(in.readLong()), Instant.EPOCH);
+            Instant read = format == 1 ? null : Instant.ofEpochSecond(in.readLong());
+            Day d = new Day(LocalDate.ofEpochDay(in.readLong()), read);
             d.contracts = in.readInt();
             int n = in.readInt();
             for (int i = 0; i < n; i++) {

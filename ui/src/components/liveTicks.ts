@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from "react";
+import { chartDayEnd } from "./chartView";
 
 /**
  * The index price pushed by the server as it moves (/api/live/ticks, server-sent events, every 250 ms from the running
@@ -136,13 +137,16 @@ export function useLiveBars(underlying: string, date: string | undefined, on: bo
  * forming when it was read) and every later one take the pushed close; a replay's ({@code until}, "HH:mm:ss") never
  * beyond its clock.
  */
-export function withLiveCloses(index: [string, number][], live: Map<string, LiveBar> | undefined, until?: string): [string, number][] {
+export function withLiveCloses(index: [string, number][], live: Map<string, LiveBar> | undefined, until?: string,
+  date?: string): [string, number][] {
   if (!live || !live.size) return index;
   const lastStored = index.length ? index[index.length - 1][0] : "00:00";
-  const end = until ? until.slice(0, 5) : "15:30";
+  // the day's chart end (15:30; 15:41 from 7 Dec 2026, the closing auction), as the stored index runs
+  const e = chartDayEnd(date), dayEnd = `${String(Math.floor(e / 60)).padStart(2, "0")}:${String(e % 60).padStart(2, "0")}`;
+  const end = until ? until.slice(0, 5) : dayEnd;
   const merged = new Map(index);
   live.forEach((bar, minute) => {
-    if (minute >= lastStored && minute >= "09:15" && minute <= "15:30" && minute <= end) merged.set(minute, bar.c);
+    if (minute >= lastStored && minute >= "09:15" && minute <= dayEnd && minute <= end) merged.set(minute, bar.c);
   });
   return [...merged.entries()].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
 }

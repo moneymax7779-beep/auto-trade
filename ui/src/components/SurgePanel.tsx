@@ -3,10 +3,10 @@ import { useQuery } from "@tanstack/react-query";
 import { get, type SessionStructure } from "../api";
 import { ErrorNote, Loading, Panel } from "./ui";
 import {
-  LEVEL_COLORS, LevelTogglesBar, levelColor, mergeLevels, tagName, useCloseAuction, useLevels, useLevelToggles, useMaxPain, visibleLevels,
+  LEVEL_COLORS, LevelTogglesBar, auctionWindow, levelColor, mergeLevels, shiftTime, tagName, useCloseAuction, useLevels, useLevelToggles, useMaxPain, visibleLevels,
   visibleZones, NO_LEVELS, type LevelToggles, type LevelsData,
 } from "./levels";
-import { presetView, useChartView, useLinkedTime, type View, useMoment } from "./chartView";
+import { CHART_DAY_START, chartDayEnd, presetView, useChartView, useLinkedTime, type View, useMoment } from "./chartView";
 import { tradeResult, type ChartTrade } from "./TimelineChart";
 import { TradeDetail, useTradeContext, type TradeContext } from "./TradeInspector";
 import { useLiveBars, withLiveCloses } from "./liveTicks";
@@ -220,8 +220,8 @@ function UnderlyingSurgesPanel({ date, data: polled, live, until, sessionId, fil
     nav?: DayNav; trades: ChartTrade[]; plain: boolean; percent: boolean; drawing?: ChartDrawing; desk?: ReactNode; waiting?: string; floating?: Floating }) {
   // the pushed price (live and paced replays): the last minute moves as the index does, between the 30-second refreshes
   const pushed = useLiveBars(polled.underlying, date, !!live);
-  const data = useMemo(() => (pushed.bars ? { ...polled, index: withLiveCloses(polled.index, pushed.bars, until) } : polled),
-    [polled, pushed.bars, pushed.version]);
+  const data = useMemo(() => (pushed.bars ? { ...polled, index: withLiveCloses(polled.index, pushed.bars, until, date) } : polled),
+    [polled, pushed.bars, pushed.version, until, date]);
   const [picked, setPicked] = useState<ChartTrade | null>(null);
   // the trades and finished chart orders can be hidden to read the chart (user 23 Nov 2026: "I should be able to hide the
   // trades taken"); a draft or working chart order's lines stay, they are what is being placed
@@ -502,8 +502,8 @@ export function layout(boxWidth: number | null, oneToOne = false) {
   const L = narrow ? 48 : 60, R = narrow ? 84 : 104;   // the right gutter holds the price tags
   return { W, L, R, PW: W - L - R, narrow };
 }
-const X0 = minutes("09:15"), X1 = minutes("15:30");
-const FULL: View = { a: X0, b: X1 };
+// the day's minutes: from 09:15 to the day's chart end (15:30 to 4 Dec 2026, 15:41 from 7 Dec: chartDayEnd)
+const X0 = CHART_DAY_START;
 const X_CAP = 30;                                     // the volume pane tops out at 30 × normal
 const MIN_SPAN = 15;                                  // zoomed in no further than 15 minutes
 const SIZES = { S: { price: 200, prem: 70, vol: 70 }, M: { price: 320, prem: 100, vol: 90 }, L: { price: 480, prem: 140, vol: 110 } } as const;
@@ -581,7 +581,7 @@ const TABLE_KEY = "surge-table";                     // the surge-minute table: 
 const PREMIUM_COLORS = { CE: "#22c55e", PE: "#ef4444" } as const;
 const strikeStep = (u: string) => (u === "SENSEX" ? 100 : u === "BANKNIFTY" ? 100 : 50);
 
-function clampView(a: number, b: number): View {
+function clampView(a: number, b: number, X1: number): View {
   const span = Math.min(X1 - X0, Math.max(MIN_SPAN, b - a));
   if (a < X0) return { a: X0, b: X0 + span };
   if (a + span > X1) return { a: X1 - span, b: X1 };
@@ -592,24 +592,24 @@ function clampView(a: number, b: number): View {
  * The window zoomed by {@code f} (below 1 zooms in) about minute {@code m}, which stays where it was on screen; the span
  * held between 15 minutes and the whole session (at a limit the window does not creep sideways).
  */
-export function zoomView(v: View, f: number, m: number): View {
+export function zoomView(v: View, f: number, m: number, X1: number): View {
   const span = v.b - v.a, next = Math.min(X1 - X0, Math.max(MIN_SPAN, span * f));
   if (Math.abs(next - span) < 1e-9) return v;
   const a = m - (m - v.a) * (next / span);
-  return clampView(a, a + next);
+  return clampView(a, a + next, X1);
 }
 
 /** The window moved by {@code minutes} (negative: earlier), its span kept, inside the session. */
-export function panView(v: View, minutes: number): View {
-  return clampView(v.a + minutes, v.b + minutes);
+export function panView(v: View, minutes: number, X1: number): View {
+  return clampView(v.a + minutes, v.b + minutes, X1);
 }
 
 /** The window holding the latest minute {@code last}, its span kept, the minute a little in from the right edge. */
-export function latestView(v: View, last: number): View {
+export function latestView(v: View, last: number, X1: number): View {
   const span = v.b - v.a;
   if (span >= X1 - X0 - 0.5) return { a: X0, b: X1 };
   const pad = Math.min(5, span / 4);
-  return clampView(last + pad - span, last + pad);
+  return clampView(last + pad - span, last + pad, X1);
 }
 
 /*
@@ -623,13 +623,13 @@ export function latestView(v: View, last: number): View {
  * minutes from the right edge (as the 2h / 1h / 30m buttons place it). A window panned back into the day (the latest
  * minute out of it) or the whole session stays as it is.
  */
-export function followLive(v: View, prevLast: number, last: number): View {
+export function followLive(v: View, prevLast: number, last: number, X1: number): View {
   const span = v.b - v.a;
   if (last <= prevLast || span >= X1 - X0 - 0.5) return v;
   if (prevLast < v.a || prevLast > v.b + 0.5) return v;
   const pad = Math.min(5, span / 4);
   if (last <= v.b - pad) return v;
-  return clampView(last + pad - span, last + pad);
+  return clampView(last + pad - span, last + pad, X1);
 }
 
 /** A hand-set price range moved (its height kept) just enough that the latest price sits inside it, 5 % from an edge. */
@@ -676,6 +676,9 @@ function SurgeChart({ date, live, until, nav, waiting, data, shown, groups, sele
   const [lineDrag, setLineDrag] = useState<{ key: string; price: number } | null>(null);
   const clipId = `plot-${useId().replace(/:/g, "")}`;
   const [hover, setHover] = useState<{ m: number; y: number } | null>(null);
+  // the day's chart end, and its whole-day window
+  const X1 = chartDayEnd(date);
+  const FULL = useMemo<View>(() => ({ a: X0, b: X1 }), [X1]);
   const [view, setView] = useChartView(date, data.underlying, FULL);
   // the moment under the mouse, shared with the OI panels below: hover there and a line marks it here
   const [cursor, setCursor] = useMoment("cursor", date, data.underlying);
@@ -718,12 +721,14 @@ function SurgeChart({ date, live, until, nav, waiting, data, shown, groups, sele
   // a max-pain step is known at its end (30 s after its label)
   const mpRows = toggles.maxPain ? (maxPain.data?.series ?? []).filter(([t]) => !until || secsOf(t) + 30 <= secsOf(until)) : [];
   const mpAt = (m: number) => { let v: number | undefined; for (const r of mpRows) { if (minutes(r[0]) <= m) v = r[1]; else break; } return v; };
-  // the closing auction (15:10-15:30): the options' synthetic index, and from 15:27 the auction's indicative close; a
-  // 15-second step is known at its end
+  // the closing auction (the day's window: 15:10-15:30 to 4 Dec 2026, 15:25-15:40 from 7 Dec): the options' synthetic
+  // index, and from a minute before the random close the auction's indicative close; a 15-second step is known at its end
   const auction = useCloseAuction(date, data.underlying, live, toggles.auction, until);
+  const auWin = auctionWindow(auction.data);
+  const iepFrom = shiftTime(auWin.closeFrom, -60);
   const auRows = toggles.auction ? (auction.data?.series ?? []).filter(([t]) => !until || secsOf(t) + 15 <= secsOf(until)) : [];
   const synthRows = auRows.filter((r) => r[1] != null) as [string, number, number | null, number | null][];
-  const iepRows = auRows.filter((r) => r[2] != null && r[0] >= "15:27:00") as [string, number | null, number, number | null][];
+  const iepRows = auRows.filter((r) => r[2] != null && r[0] >= iepFrom) as [string, number | null, number, number | null][];
   const closePrint = auction.data?.close != null && auction.data.closeAt && (!until || secsOf(auction.data.closeAt) <= secsOf(until))
     ? { m: secsOf(auction.data.closeAt) / 60, v: auction.data.close } : null;
   const auAt = (m: number) => { let r: (typeof auRows)[number] | undefined; for (const x of auRows) { if (secsOf(x[0]) / 60 <= m) r = x; else break; } return r; };
@@ -771,7 +776,7 @@ function SurgeChart({ date, live, until, nav, waiting, data, shown, groups, sele
       const dt = Math.max(0, Math.min(48, now - last)), g = geo.current;
       last = Math.max(last, now);
       let stuck = false;
-      if (dt > 0) setView((cur) => { const next = panView(cur, (-v * dt / g.PW) * (cur.b - cur.a)); stuck = next.a === cur.a; return next; });
+      if (dt > 0) setView((cur) => { const next = panView(cur, (-v * dt / g.PW) * (cur.b - cur.a), X1); stuck = next.a === cur.a; return next; });
       v *= Math.exp(-dt / GLIDE_DECAY_MS);
       glide.current = Math.abs(v) < GLIDE_STOP || stuck ? null : requestAnimationFrame(step);
     };
@@ -781,7 +786,7 @@ function SurgeChart({ date, live, until, nav, waiting, data, shown, groups, sele
   const preset = (span: number | null) => {
     stopGlide();
     setManualY(null);
-    setView(span == null ? { a: X0, b: X1 } : clampView(Math.min(lastMinute, X1) - span + 5, Math.min(lastMinute, X1) + 5));
+    setView(span == null ? { a: X0, b: X1 } : clampView(Math.min(lastMinute, X1) - span + 5, Math.min(lastMinute, X1) + 5, X1));
   };
   /**
    * Zoom by {@code f} about minute {@code at}; without one (the − / + buttons and keys) about the latest minute while it
@@ -789,11 +794,11 @@ function SurgeChart({ date, live, until, nav, waiting, data, shown, groups, sele
    */
   const zoomX = (f: number, at?: number) => {
     stopGlide();
-    setView((v) => zoomView(v, f, at ?? (lastMinute >= v.a && lastMinute <= v.b ? lastMinute : (v.a + v.b) / 2)));
+    setView((v) => zoomView(v, f, at ?? (lastMinute >= v.a && lastMinute <= v.b ? lastMinute : (v.a + v.b) / 2), X1));
   };
   const goLatest = () => {
     stopGlide();
-    setView((v) => latestView(v, lastMinute));
+    setView((v) => latestView(v, lastMinute, X1));
     if (lastSpot != null) setManualY((r) => (r ? keepInRange(r, lastSpot) : r));
   };
 
@@ -802,7 +807,7 @@ function SurgeChart({ date, live, until, nav, waiting, data, shown, groups, sele
     if (!selected) return;
     stopGlide();
     const m = minutes(selected);
-    setView((v) => (m >= v.a && m <= v.b ? v : clampView(m - (v.b - v.a) / 2, m + (v.b - v.a) / 2)));
+    setView((v) => (m >= v.a && m <= v.b ? v : clampView(m - (v.b - v.a) / 2, m + (v.b - v.a) / 2, X1)));
   }, [selected]);
 
   // the latest minute stays in a zoomed window as it moves on (followLive); not while the chart is being dragged or
@@ -811,7 +816,7 @@ function SurgeChart({ date, live, until, nav, waiting, data, shown, groups, sele
   useEffect(() => {
     if (!live && !until) { followedLast.current = lastMinute; return; }
     if (drag.current || pinch.current || glide.current != null) return;
-    const next = followLive(view, followedLast.current, lastMinute);
+    const next = followLive(view, followedLast.current, lastMinute, X1);
     followedLast.current = lastMinute;
     if (next.a !== view.a || next.b !== view.b) setView(next);
   }, [lastMinute]);   // eslint-disable-line react-hooks/exhaustive-deps
@@ -861,18 +866,19 @@ function SurgeChart({ date, live, until, nav, waiting, data, shown, groups, sele
    * line is held: its price is read from the axis as it stands.
    */
   const wheelRef = useRef({ zoom: 0, at: 0, pan: 0, yZoom: 0, yAt: 0, frame: 0 });
-  const apply = useRef({ setView, setManualY });
-  apply.current = { setView, setManualY };
+  // the latest setters and day end for the wheel handler, which is attached once (it must not keep a stale end)
+  const apply = useRef({ setView, setManualY, X1 });
+  apply.current = { setView, setManualY, X1 };
   useEffect(() => {
     const svg = svgRef.current;
     if (!svg) return;
     const flush = () => {
-      const w = wheelRef.current, { setView: sv, setManualY: sy } = apply.current;
+      const w = wheelRef.current, { setView: sv, setManualY: sy, X1: end } = apply.current;
       w.frame = 0;
       // a line grabbed after these steps arrived: they are dropped (its price is read on the axis the trader sees)
       if (drag.current?.kind === "line") { w.zoom = 0; w.pan = 0; w.yZoom = 0; return; }
-      if (w.zoom) { const f = Math.exp(w.zoom), at = w.at; sv((v) => zoomView(v, f, at)); }
-      if (w.pan) { const by = w.pan; sv((v) => panView(v, by)); }
+      if (w.zoom) { const f = Math.exp(w.zoom), at = w.at; sv((v) => zoomView(v, f, at, end)); }
+      if (w.pan) { const by = w.pan; sv((v) => panView(v, by, end)); }
       if (w.yZoom) {
         const f = Math.exp(w.yZoom), v = w.yAt, g = geo.current;
         sy({ lo: v - (v - g.y0) * f, hi: v + (g.y1 - v) * f });
@@ -886,7 +892,7 @@ function SurgeChart({ date, live, until, nav, waiting, data, shown, groups, sele
       const k0 = g0.W / b0.width;
       const overPriceAxis = (e.clientX - b0.left) * k0 < g0.L && (e.clientY - b0.top) * k0 <= T + g0.priceH;
       if (!e.ctrlKey && !e.metaKey && !e.shiftKey && e.deltaY > 0 && Math.abs(e.deltaY) >= Math.abs(e.deltaX) && !fullRef.current
-        && !overPriceAxis && g0.view.b - g0.view.a >= X1 - X0 - 0.5 && drag.current?.kind !== "line") return;
+        && !overPriceAxis && g0.view.b - g0.view.a >= apply.current.X1 - X0 - 0.5 && drag.current?.kind !== "line") return;
       e.preventDefault();
       if (drag.current?.kind === "line") return;
       stopGlide();
@@ -910,7 +916,7 @@ function SurgeChart({ date, live, until, nav, waiting, data, shown, groups, sele
           w.yAt = g.y1 - ((y - T) / g.priceH) * (g.y1 - g.y0);
         } else {
           w.zoom += step;
-          w.at = Math.max(X0, Math.min(X1, g.view.a + ((x - g.L) / g.PW) * span));
+          w.at = Math.max(X0, Math.min(apply.current.X1, g.view.a + ((x - g.L) / g.PW) * span));
         }
       }
       if (!w.frame) w.frame = requestAnimationFrame(flush);
@@ -1085,7 +1091,7 @@ function SurgeChart({ date, live, until, nav, waiting, data, shown, groups, sele
       const s0 = pz.view.b - pz.view.a;
       const s1 = Math.min(X1 - X0, Math.max(MIN_SPAN, s0 * (pz.dist / Math.max(10, Math.abs(x2 - x1)))));
       const a1 = pz.mid - (((x1 + x2) / 2 - L) / PW) * s1;
-      setView(clampView(a1, a1 + s1));
+      setView(clampView(a1, a1 + s1, X1));
       setHover(null);
       return;
     }
@@ -1112,7 +1118,7 @@ function SurgeChart({ date, live, until, nav, waiting, data, shown, groups, sele
         }
         if (d.kind === "pan") {
           const shift = (-dx / PW) * s0;
-          setView(clampView(d.view.a + shift, d.view.b + shift));
+          setView(clampView(d.view.a + shift, d.view.b + shift, X1));
           if (d.manualY) {
             const dv = (dy / PRICE_H) * r0;
             setManualY({ lo: d.yr.lo + dv, hi: d.yr.hi + dv });
@@ -1121,7 +1127,7 @@ function SurgeChart({ date, live, until, nav, waiting, data, shown, groups, sele
           const r = r0 * Math.exp(dy / 120), mid = (d.yr.lo + d.yr.hi) / 2;
           setManualY({ lo: mid - r / 2, hi: mid + r / 2 });
         } else {                                         // drag right zooms in about the middle
-          setView(zoomView(d.view, Math.exp(-dx / 200), (d.view.a + d.view.b) / 2));
+          setView(zoomView(d.view, Math.exp(-dx / 200), (d.view.a + d.view.b) / 2, X1));
         }
         setHover(null);
         return;
@@ -1205,11 +1211,11 @@ function SurgeChart({ date, live, until, nav, waiting, data, shown, groups, sele
     if (e.altKey || e.ctrlKey || e.metaKey || drag.current) return;   // a held line or a drag: keys wait
     const by = span * (e.shiftKey ? 0.5 : 0.1);
     switch (e.key) {
-      case "ArrowLeft": stopGlide(); setView((v) => panView(v, -by)); break;
-      case "ArrowRight": stopGlide(); setView((v) => panView(v, by)); break;
+      case "ArrowLeft": stopGlide(); setView((v) => panView(v, -by, X1)); break;
+      case "ArrowRight": stopGlide(); setView((v) => panView(v, by, X1)); break;
       case "+": case "=": zoomX(1 / 1.25); break;
       case "-": case "_": zoomX(1.25); break;
-      case "Home": stopGlide(); setView((v) => clampView(X0, X0 + (v.b - v.a))); break;
+      case "Home": stopGlide(); setView((v) => clampView(X0, X0 + (v.b - v.a), X1)); break;
       case "End": goLatest(); break;
       case "0": stopGlide(); reset(); break;
       default: return;
@@ -1236,7 +1242,7 @@ function SurgeChart({ date, live, until, nav, waiting, data, shown, groups, sele
       ? { start: whole.start, end: whole.end, pct: Math.round((100 * split.b) / (split.b + split.s)) } : null;
     // the volume, VWAP / EMAs and premium are the legend row's
     return { m: hover.m, price, surge: byMinute.get(hover.m), inside, up, down, flips: burst?.flips ?? [], burstSplit,
-      maxPain: mpAt(hover.m), auction: hover.m >= minutes("15:10") ? auAt(hover.m + 59 / 60) : undefined };
+      maxPain: mpAt(hover.m), auction: hover.m >= secsOf(auWin.showFrom) / 60 ? auAt(hover.m + 59 / 60) : undefined };
   })();
   // the floating box keeps what the legend row does not show: the auction, max pain, the levels around, a surge, flips
   const tipMore = tip != null && ((tip.auction != null && (tip.auction[1] != null || tip.auction[2] != null)) || (tip.maxPain != null && tip.price != null)
@@ -1269,7 +1275,9 @@ function SurgeChart({ date, live, until, nav, waiting, data, shown, groups, sele
   const stepDay = (dir: "prev" | "next") => {
     const target = dir === "prev" ? nav?.prev : nav?.next;
     if (!nav || !target) return;
-    presetView(target, data.underlying, dir === "prev" ? { a: X1 - span, b: X1 } : { a: X0, b: X0 + span });
+    // the target day's own end (a day before 7 Dec 2026 ends at 15:30, one from it at 15:41), its span at most its whole day
+    const end = chartDayEnd(target), keep = Math.min(span, end - X0);
+    presetView(target, data.underlying, dir === "prev" ? { a: end - keep, b: end } : { a: X0, b: X0 + keep });
     nav.go(target);
   };
 
@@ -1447,13 +1455,13 @@ function SurgeChart({ date, live, until, nav, waiting, data, shown, groups, sele
             {synthRows.length > 1 && (
               <polyline fill="none" stroke={LEVEL_COLORS.synthetic} strokeWidth="1.5" strokeDasharray="5 3" opacity={0.95}
                 points={synthRows.map((r) => `${X(secsOf(r[0]) / 60).toFixed(1)},${Y(r[1]).toFixed(1)}`).join(" ")}>
-                <title>synthetic index from the options (strike + call − put, less the 15:05-15:15 premium): where the options trade, not the close</title>
+                <title>{`synthetic index from the options (strike + call − put, less the ${auWin.from.slice(0, 5)}-${auWin.freeze.slice(0, 5)} premium${auction.data?.expiry ? `, ${auction.data.expiry} expiry` : ""}${auction.data?.optionsUntil ? `, to ${auction.data.optionsUntil.slice(0, 5)} when those expiring options stopped` : ""}): where the options trade, not the close`}</title>
               </polyline>
             )}
             {iepRows.length > 1 && (
               <polyline fill="none" stroke={LEVEL_COLORS.auction} strokeWidth="1.8" opacity={0.95}
                 points={iepRows.map((r) => `${X(secsOf(r[0]) / 60).toFixed(1)},${Y(r[2]).toFixed(1)}`).join(" ")}>
-                <title>the closing auction's indicative close (each stock's indicative price, weighted): usually within about 10 NIFTY points of the close at 15:28, far off on some expiry days</title>
+                <title>the closing auction's indicative close (each stock's indicative price, weighted): in the old auction (to 4 Dec 2026) usually within about 10 NIFTY points of the close two minutes before it, far off on some expiry days; not yet measured for CAS 2.0</title>
               </polyline>
             )}
             {closePrint && closePrint.m >= a && closePrint.m <= b && inY(closePrint.v) && (
@@ -1607,11 +1615,21 @@ function SurgeChart({ date, live, until, nav, waiting, data, shown, groups, sele
                   full: `synthetic index from the options at ${s[0]}`, color: LEVEL_COLORS.synthetic, fill: false }] : []),
                 ...(i && secsOf(i[0]) / 60 >= a && inY(i[2]) ? [{ key: "iep", y: Y(i[2]), text: `Auc ${nf(i[2], 0)}`,
                   full: `the auction's indicative close at ${i[0]}`, color: LEVEL_COLORS.auction, fill: false }] : []),
+                // the official close: from 7 Dec 2026 it prints ~15:38-15:40, after the index has held at its 15:30 value
+                // through the auction, and can sit well away from it (+73 NIFTY points on 7 Dec), so it gets its own tag;
+                // not once the index line itself has reached it (the last-price tag is then the close, at the same height)
+                ...(closePrint && closePrint.m >= a && closePrint.m <= b && inY(closePrint.v)
+                  && !(minutes(lastShown[0]) >= Math.floor(closePrint.m) && Math.abs(lastShown[1] - closePrint.v) < 0.005)
+                  ? [{ key: "close", y: Y(closePrint.v),
+                  text: `Close ${nf(closePrint.v, 0)}`, full: `official close ${nf(closePrint.v, 2)} at ${auction.data?.closeAt}`,
+                  color: "var(--color-text)", fill: false }] : []),
               ];
             })(),
             ...(drawing?.lines ?? []).filter((l) => inY(shownPrice(l))).map((l) => ({ key: `draw-${l.key}`, y: Y(shownPrice(l)),
               text: nf(shownPrice(l), 1), full: `${l.label} ${nf(shownPrice(l), 2)}`, color: l.color, fill: true })),
-            { key: "last", y: Y(lastShown[1]), text: nf(lastShown[1], 1), full: `${data.underlying} at ${lastShown[0]}`, color: "var(--color-accent)", fill: true },
+            { key: "last", y: Y(lastShown[1]), text: nf(lastShown[1], 1), color: "var(--color-accent)", fill: true,
+              full: closePrint && minutes(lastShown[0]) >= Math.floor(closePrint.m) && Math.abs(lastShown[1] - closePrint.v) < 0.005
+                ? `${data.underlying} official close ${nf(closePrint.v, 2)} at ${auction.data?.closeAt}` : `${data.underlying} at ${lastShown[0]}` },
           ]).map((t) => (
             <g key={t.key}>
               <title>{t.full}</title>
@@ -1731,7 +1749,7 @@ function SurgeChart({ date, live, until, nav, waiting, data, shown, groups, sele
             {tip.auction && (tip.auction[1] != null || tip.auction[2] != null) && (
               <div className="num text-muted">
                 {tip.auction[0]}{tip.auction[1] != null && <> · synthetic {nf(tip.auction[1], 1)}</>}
-                {tip.auction[2] != null && <> · auction est. {nf(tip.auction[2], 1)} ({tip.auction[3]} % of the weight priced{tip.auction[0] < "15:27:00" ? ", still noisy" : ""})</>}
+                {tip.auction[2] != null && <> · auction est. {nf(tip.auction[2], 1)} ({tip.auction[3]} % of the weight priced{tip.auction[0] < iepFrom ? ", still noisy" : ""})</>}
                 {closePrint && <> · close {nf(closePrint.v, 2)} at {auction.data?.closeAt}</>}
               </div>
             )}

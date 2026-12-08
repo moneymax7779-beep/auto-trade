@@ -65,7 +65,8 @@ class OiTapeSeriesTest {
         assertThat(OiTapeController.index(LocalTime.of(9, 34, 29))).isEqualTo(38);
         assertThat(OiTapeController.time(38)).isEqualTo("09:34:00");
         assertThat(OiTapeController.time(39)).isEqualTo("09:34:30");
-        assertThat(OiTapeController.STEPS).isEqualTo(750);
+        assertThat(OiTapeController.steps(LocalTime.of(15, 30))).isEqualTo(750);
+        assertThat(OiTapeController.STEPS).as("arrays run to the latest chart end, 15:41").isEqualTo(772);
     }
 
     /** Today is read to whole steps the capture has written (15 s back), never past the close. */

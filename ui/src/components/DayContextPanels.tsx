@@ -3,6 +3,7 @@ import { type ReactNode, useMemo } from "react";
 import { get, type DayContext, type TradePositionRow, type TradePremium } from "../api";
 import { type ChartLine, TimelineChart, type MinuteView } from "./TimelineChart";
 import { ErrorNote, Loading } from "./ui";
+import { chartDayEnd } from "./chartView";
 
 /** The day around a session (VIX, straddle, gap, expiry, participants, shape); finished days are kept server-side. */
 export function useDayContext(date: string | undefined, underlying: string, live?: boolean) {
@@ -46,7 +47,8 @@ export function DayContextCard({ date, underlying, live, until, rail = false }: 
   if (ctx.error) return <ErrorNote error={ctx.error} />;
   const c = ctx.data;
   if (!c) return null;
-  const replaying = until != null && until < "15:30:00";       // a replay past the close knows its whole day
+  // a replay past its day's chart end (15:30; 15:41 from 7 Dec 2026, the closing auction) knows its whole day
+  const replaying = until != null && Number(until.slice(0, 2)) * 60 + Number(until.slice(3, 5)) < chartDayEnd(date);
   const known = (t: string) => !replaying || `${t.slice(0, 5)}:59` < until!;     // a minute is known once it has closed
   const opening = c.straddle?.find((s) => s[0] >= "09:20" && known(s[0]));
   const fii = c.participants?.find((p) => p.who === "FII");
