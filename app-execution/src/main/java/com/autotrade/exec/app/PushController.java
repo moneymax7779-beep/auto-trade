@@ -105,7 +105,7 @@ class PushController {
                 + "acct.push_subscription where app_user_id = ?", (rs, n) -> new WebPushSender.Subscription(rs.getLong(1),
                 rs.getLong(2), rs.getString(3), rs.getString(4), rs.getString(5)), user.id());
         long ok = mine.stream().filter(s -> push.deliver(s, new WebPushSender.Message("auto-trade",
-                "Test: notifications reach this device.", "/home", false))).count();
+                "Test: notifications reach this device.", "/", false))).count();
         return Map.of("devices", mine.size(), "delivered", ok);
     }
 

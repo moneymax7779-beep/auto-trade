@@ -14,6 +14,13 @@ export interface PushState {
 const ios = () => /iPhone|iPad|iPod/.test(navigator.userAgent);
 const installed = () => window.matchMedia?.("(display-mode: standalone)").matches
   || (navigator as Navigator & { standalone?: boolean }).standalone === true;
+/**
+ * A phone or tablet (by its browser, a phone-width window, or an iPad, which names itself a Mac but has a touch screen)
+ * or a computer's browser: the words on this page follow it.
+ */
+const onPhone = () => /Android|iPhone|iPad|iPod|Mobile/.test(navigator.userAgent)
+  || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1)
+  || window.matchMedia?.("(max-width: 767px)").matches === true;
 export const pushSupported = () => "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
 
 function keyBytes(base64url: string): Uint8Array<ArrayBuffer> {
@@ -43,7 +50,8 @@ export function usePush() {
 /**
  * Mobile phase 4 (17 Nov 2026): notifications on this phone. The same alerts as Telegram (login reminder, LIVE entries
  * and exits, stops, kill switches, broker disconnects) to every device a person turned on; Telegram stays the second
- * channel. On an iPhone, web push works only once the app is on the Home Screen.
+ * channel. On an iPhone, web push works only once the app is on the Home Screen. Desktop notifications (8 Dec 2026): the
+ * same page on a computer speaks of "this browser" and says where a blocked site is allowed again.
  */
 export function NotificationsScreen() {
   const client = useQueryClient();
@@ -54,7 +62,8 @@ export function NotificationsScreen() {
     mutationFn: async () => {
       if (!state.data?.publicKey) throw new Error("notifications are not switched on for this server yet");
       if ((await Notification.requestPermission()) !== "granted") {
-        throw new Error("Notifications are blocked for this site. Allow them in the phone's settings for this app, then try again.");
+        throw new Error(onPhone() ? "Notifications are blocked for this site. Allow them in the phone's settings for this app, then try again."
+          : "Notifications are blocked for this site. Allow them in the browser's site settings (the icon left of the address), then try again.");
       }
       const reg = await navigator.serviceWorker.ready;
       const sub = (await reg.pushManager.getSubscription()) ?? await reg.pushManager.subscribe({ userVisibleOnly: true,
@@ -62,7 +71,7 @@ export function NotificationsScreen() {
       const json = sub.toJSON();
       await postJson("/api/execution/push/subscribe", { endpoint: sub.endpoint, keys: json.keys,
         userAgent: navigator.userAgent });
-      return "Notifications are on for this phone.";
+      return `Notifications are on for this ${onPhone() ? "phone" : "browser"}.`;
     },
     onSuccess: setNote, onSettled: refresh,
   });
@@ -73,7 +82,7 @@ export function NotificationsScreen() {
         await postJson("/api/execution/push/unsubscribe", { endpoint: sub.endpoint });
         await sub.unsubscribe();
       }
-      return "Notifications are off for this phone.";
+      return `Notifications are off for this ${onPhone() ? "phone" : "browser"}.`;
     },
     onSuccess: setNote, onSettled: refresh,
   });
@@ -89,6 +98,7 @@ export function NotificationsScreen() {
   const blocked = permission === "denied";
   const needsInstall = ios() && !installed();
   const busy = on.isPending || off.isPending;
+  const where = onPhone() ? "phone" : "browser";
   return (
     <div className="mx-auto flex max-w-xl flex-col gap-3">
       <h1 className="text-xl font-semibold">Notifications</h1>
@@ -109,8 +119,11 @@ export function NotificationsScreen() {
           </div>
         ) : (
           <div className="flex flex-col gap-2">
-            <p className="text-sm">This phone: <b>{here ? "on" : blocked ? "blocked" : "off"}</b></p>
-            {blocked && <p className="text-xs text-warn">Notifications are blocked for this site in the phone's settings.</p>}
+            <p className="text-sm">This {where}: <b>{here ? "on" : blocked ? "blocked" : "off"}</b></p>
+            {blocked && <p className="text-xs text-warn">{where === "phone" ? "Notifications are blocked for this site in the phone's settings."
+              : "Notifications are blocked for this site: allow them in the browser's site settings (the icon left of the address), then reload."}</p>}
+            {where === "browser" && <p className="text-xs text-muted">On a computer they arrive while the browser is running, with or
+              without an auto-trade tab open. On a Mac, also allow the browser in System Settings › Notifications.</p>}
             {here ? (
               <div className="grid grid-cols-2 gap-2">
                 <Big disabled={test.isPending} onClick={() => test.mutate()}>Send a test</Big>
@@ -118,7 +131,7 @@ export function NotificationsScreen() {
               </div>
             ) : (
               <Big kind="primary" disabled={busy || blocked || !s} onClick={() => on.mutate()}>
-                {on.isPending ? "Turning on…" : "Turn on for this phone"}</Big>
+                {on.isPending ? "Turning on…" : `Turn on for this ${where}`}</Big>
             )}
           </div>
         )}

@@ -53,3 +53,36 @@ test("on an iPhone in Safari (not installed): add to the Home Screen first", asy
   await page.goto("/notifications");
   await expect(page.getByText("On iPhone: add auto-trade to the Home Screen first.")).toBeVisible();
 });
+
+// Desktop notifications (8 Dec 2026): a computer reaches the page from the header's bell and turns them on for "this browser".
+test.describe("desktop", () => {
+  test.use({ viewport: { width: 1440, height: 900 }, isMobile: false, hasTouch: false,
+    userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36" });
+
+  test("the header bell opens Notifications, worded for this browser", async ({ page }) => {
+    test.skip(test.info().project.name !== "pixel-7", "one desktop run is enough");
+    await mock(page, true);
+    await page.goto("/index/NIFTY");
+    await page.getByRole("link", { name: "Notifications" }).click();
+    await expect(page).toHaveURL(/\/notifications$/);
+    await expect(page.getByText("This browser:")).toBeVisible();
+    await expect(page.getByRole("button", { name: "Turn on for this browser" })).toBeEnabled();
+    await expect(page.getByText(/arrive while the browser is running/)).toBeVisible();
+    await expect(page.getByText("iPhone · Safari")).toBeVisible();        // the person's other devices are still listed
+    await page.screenshot({ path: "e2e-out/p4-desktop-notifications.png" });
+  });
+
+  test("server off: the bell still leads to the page, which says so", async ({ page }) => {
+    test.skip(test.info().project.name !== "pixel-7", "one desktop run is enough");
+    await mock(page, false);
+    await page.goto("/live");
+    await page.getByRole("link", { name: "Notifications" }).click();
+    await expect(page.getByText(/not switched on for this server yet/)).toBeVisible();
+  });
+});
+
+test("phone: no bell in the header (Notifications stays under More)", async ({ page }) => {
+  await mock(page, true);
+  await page.goto("/home");
+  await expect(page.getByRole("link", { name: "Notifications", exact: true })).toBeHidden();
+});

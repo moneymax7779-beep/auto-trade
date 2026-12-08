@@ -250,7 +250,9 @@ export function App() {
           {!member && <MoreMenu path={location.pathname} sections={[
             { items: BAR_NAV.filter(([to]) => BAR_WIDE_ONLY.has(to)), narrowOnly: true }, { items: MORE_NAV },
             ...(admin ? [{ title: "Admin", items: ADMIN_NAV }] : [])]} />}
-          <div className="hidden shrink-0 items-center gap-3 md:flex">
+          {/* gap-2 and a p-1 bell: with the bell, gap-3 cut "News" off the bar by 3 px at the 7xl width (8 Dec 2026) */}
+          <div className="hidden shrink-0 items-center gap-2 md:flex">
+            <NotificationsLink />
             <WorkspaceSwitcher />
             <SignedIn />
           </div>
@@ -332,6 +334,22 @@ interface Me {
   /** signed in from a Telegram day link (30 Nov 2026): today's page only, until dayLinkEndsAt */
   dayLink?: boolean;
   dayLinkEndsAt?: string;
+}
+
+/**
+ * Desktop notifications (8 Dec 2026): the Notifications page from the desktop header, for the owner and members alike
+ * (the phone has it under More). A bell, so the bar keeps its width; the page turns alerts on for this browser.
+ */
+function NotificationsLink() {
+  return (
+    <NavLink to="/notifications" aria-label="Notifications" title="Notifications"
+      className={({ isActive }) => `flex shrink-0 items-center rounded p-1 ${isActive ? "bg-panel-2 text-text" : "text-muted hover:bg-panel-2 hover:text-text"}`}>
+      <svg aria-hidden="true" viewBox="0 0 24 24" className="h-5 w-5" fill="none" stroke="currentColor" strokeWidth="2"
+        strokeLinecap="round" strokeLinejoin="round">
+        <path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9" /><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0" />
+      </svg>
+    </NavLink>
+  );
 }
 
 /** Who is signed in (Keycloak, autotrade.auth.mode=oidc) and a sign-out; nothing with mode none. */

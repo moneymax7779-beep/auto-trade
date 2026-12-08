@@ -36,11 +36,14 @@ class WebPushSender {
     private static final Logger log = LoggerFactory.getLogger(WebPushSender.class);
     private static final JsonMapper JSON = JsonMapper.builder().build();
 
-    /** A notification: its title, text, and the app page a tap opens; LIVE ones go out with high urgency. */
+    /**
+     * A notification: its title, text, and the app page a tap opens; LIVE ones go out with high urgency. A plain alert
+     * opens "/" (desktop notifications, 8 Dec 2026): the app sends a phone to its Home and a computer to its first page.
+     */
     record Message(String title, String body, String url, boolean urgent) {
         static Message of(String text) {
             boolean live = text != null && text.contains("LIVE");
-            return new Message(live ? "auto-trade · LIVE" : "auto-trade", text == null ? "" : text, "/home", live);
+            return new Message(live ? "auto-trade · LIVE" : "auto-trade", text == null ? "" : text, "/", live);
         }
     }
 

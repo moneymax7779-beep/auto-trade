@@ -66,16 +66,28 @@ self.addEventListener("push", (event) => {
   const title = data.title || "auto-trade";
   event.waitUntil(self.registration.showNotification(title, {
     body: data.body || "", tag: data.tag, renotify: !!data.tag, icon: "/icons/icon-192.png", badge: "/icons/icon-192.png",
-    data: { url: data.url || "/home" },
+    data: { url: data.url || "/" },
   }));
 });
 
+// A tap focuses a window already on that page; an alert with no page of its own ("/") just brings an open app window
+// forward. Otherwise a phone's app window goes to the page (as before), while a computer opens a new tab (desktop
+// notifications, 8 Dec 2026): it often has several app tabs open (a chart with lines being drawn, the exit desk) and a tap
+// must not take one of them away from its page. The window is focused first, while the tap still allows it; navigate()
+// fails on a window this worker does not control (includeUncontrolled), which used to leave the tap doing nothing: a
+// window is opened then.
+const PHONE = /Android|iPhone|iPad|iPod|Mobile/.test(self.navigator.userAgent);
 self.addEventListener("notificationclick", (event) => {
   event.notification.close();
-  const url = (event.notification.data && event.notification.data.url) || "/home";
+  const url = new URL((event.notification.data && event.notification.data.url) || "/", self.location.origin);
   event.waitUntil(self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((wins) => {
-    const open = wins.find((w) => new URL(w.url).origin === self.location.origin);
-    if (open) { open.navigate(url); return open.focus(); }
-    return self.clients.openWindow(url);
+    const mine = wins.filter((w) => new URL(w.url).origin === url.origin);
+    const there = mine.find((w) => new URL(w.url).pathname === url.pathname);
+    if (there) return there.focus();
+    if (mine.length > 0 && url.pathname === "/") return mine[0].focus();
+    if (PHONE && mine.length > 0) {
+      return mine[0].focus().then((w) => w.navigate(url.href)).catch(() => self.clients.openWindow(url.href));
+    }
+    return self.clients.openWindow(url.href);
   }));
 });

@@ -193,7 +193,7 @@ class PushIT {
         waitFor(() -> alicePhone.got().size() == 1 && viewerPhone.got().size() == 1 && adminPhone.got().size() == 1);
         assertThat(problems).isEmpty();
         assertThat(alicePhone.got()).singleElement().asString().contains("\"title\":\"auto-trade · LIVE\"")
-                .contains("bought NIFTY 24650 CE").contains("\"url\":\"/home\"").doesNotContain("\"tag\"");
+                .contains("bought NIFTY 24650 CE").contains("\"url\":\"/\"").doesNotContain("\"tag\"");
         assertThat(viewerPhone.got()).hasSize(1);
         assertThat(adminPhone.got()).singleElement().asString().contains("Login board 09:10");
         assertThat(jdbc.queryForObject("select count(*) from acct.push_subscription where last_ok_at is not null", Long.class))
