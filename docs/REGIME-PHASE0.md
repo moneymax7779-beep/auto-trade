@@ -84,6 +84,17 @@ ON each day: 750 regime rows (512 OK, 238 WARMUP; 0 gaps), written 750 / dropped
 the snapshot of its own minute; expiry_day true only for the index expiring that day. Not covered by a replay: the signal
 source (SIGNAL-1 runs alongside only live), so its wiring is checked by reading only.
 
+All 47 own-capture tick days (28 Sep – 7 Dec), 8 Dec, after merging main fd3a3c87: BASE = image built from fd3a3c87
+(the code GCP runs, no Phase 0) vs ON = fd3a3c87 + Phase 0 (06104030) with the property ON; live set (chart-line excluded),
+paper-risk v78, features v15, Rs 5 L, `.local/regime1/` (`cmp-result.txt`). On every day: 6,160 decisions, 0 differing rows
+in decision / candidate / rejection / orders / position; net +95,91,155 on both; every ON candidate linked to a stored
+snapshot, BASE wrote none; 750 snapshot rows a day (512 OK). Only non-OK/WARMUP rows: 20 Nov 09:16–09:17, both indices
+STALE because the first option quote arrived after 09:17 (correct).
+
+Mac deploy (8 Dec, user: "deploy and test only in local don't touch GCP"): Mac DB got V72–V74 by hand (V75 already),
+8095 serve + 8096 execution on 06104030-local. The Mac runs no live session (serve mode), so it produces no live
+snapshots; GCP is unchanged (fd3a3c87, property absent).
+
 Tests: `RegimeTrackerTest` 12 (hand-computed ER, RV and ADX; production cadence; gaps; look-ahead; session rollover; stale /
 missing; expiry unknown), `RegimeWriterTest` 3 (database down, full queue, closed writer; written + dropped + failed = rows
 offered), `RegimePersistenceIT` 1 (rows, NaN → null, repeated minute not counted, candidate link, column missing → candidate
