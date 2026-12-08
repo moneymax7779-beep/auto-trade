@@ -185,7 +185,97 @@ test.describe("desktop", () => {
     await line.getByRole("button", { name: "BUY NIFTY CE" }).click();
     await expect(line).toContainText("Buy 2 lots · 130 qty of NIFTY 25600 CE 08 DEC 26");
     await expect(line).toContainText("How it was chosen: you pick CE or PE; the strike (delta ≈ 0.55, nearest expiry)");
-    await expect(line.getByRole("button", { name: /^Confirm BUY 2 lots/ })).toBeVisible();
+    await expect(line.getByRole("button", { name: "BUY 2 lots 25600 CE" })).toBeVisible();
+    expect(errors).toEqual([]);
+  });
+
+  // user 8 Dec 2026: "no need to ask for confirmation, it can still show the data and strike it selected .. one more
+  // time click on the same BUY CE/PE should place the order"
+  test("a second click on the same BUY places what the card shows; no confirm button; a double-click buys nothing", async ({ page }) => {
+    const errors = await mock(page, { manual: "paper" });
+    const buys: unknown[] = [];
+    page.on("request", (r) => { if (r.method() === "POST" && r.url().endsWith("/manual/buy")) buys.push(r.postDataJSON()); });
+    await page.goto("/index/NIFTY");
+    const line = page.getByRole("region", { name: "Manual trade · NIFTY" });
+    await line.getByRole("button", { name: "BUY NIFTY CE" }).click();
+    const armed = line.getByRole("button", { name: "BUY 2 lots 25600 CE" });
+    await expect(armed).toBeVisible();                                   // the button names the order it places
+    await expect(line).toContainText("Buy 2 lots · 130 qty of NIFTY 25600 CE 08 DEC 26");
+    await expect(line).toContainText("Click BUY 2 lots 25600 CE again to buy it");
+    await expect(line.getByRole("button", { name: /Confirm/ })).toHaveCount(0);
+    await expect(line.getByRole("button", { name: "Cancel" })).toHaveCount(0);
+    await expect(line.getByRole("button", { name: "BUY NIFTY PE" })).toBeVisible();   // the other side is not armed
+    await armed.click();                                                  // the double-click's second half: ignored
+    expect(buys).toEqual([]);
+    await page.waitForTimeout(600);
+    await armed.click();
+    await expect.poll(() => buys.length).toBe(1);
+    expect(buys[0]).toEqual({ underlying: "NIFTY", side: "CE", symbol: "NIFTY 25600 CE 08 DEC 26", lots: 2, confirm: "BUY" });
+    await expect(line.getByRole("button", { name: "BUY NIFTY CE" })).toBeVisible();   // the card closes after the buy
+    await page.screenshot({ path: "e2e-out/cockpit_manual_second_click.png" });
+    expect(errors).toEqual([]);
+  });
+
+  test("a refused buy disarms the button: the next click shows a fresh price and never re-sends the refused buy", async ({ page }) => {
+    const errors = await mock(page, { manual: "paper" });
+    let buys = 0, quotes = 0;
+    await page.route("**/api/execution/accounts/5/manual/buy", (r) => { buys++; return r.fulfill({ status: 409, contentType: "application/json",
+      body: JSON.stringify({ message: "the best contract is now NIFTY 25650 CE 08 DEC 26 (you confirmed NIFTY 25600 CE 08 DEC 26)" }) }); });
+    page.on("request", (r) => { if (r.url().includes("/manual/auto-quote")) quotes++; });
+    await page.goto("/index/NIFTY");
+    const line = page.getByRole("region", { name: "Manual trade · NIFTY" });
+    await line.getByRole("button", { name: "BUY NIFTY CE" }).click();
+    await page.waitForTimeout(600);
+    await line.getByRole("button", { name: "BUY 2 lots 25600 CE" }).click();
+    await expect(line).toContainText("Not bought:");
+    await expect(line).toContainText("the best contract is now NIFTY 25650 CE");
+    const plain = line.getByRole("button", { name: "BUY NIFTY CE" });
+    await expect(plain).toBeVisible();                                    // disarmed: no card, no armed label
+    expect(buys).toBe(1);
+    const before = quotes;
+    await plain.click();
+    await expect.poll(() => quotes).toBe(before + 1);                     // a fresh price, not the refused buy again
+    await expect(line.getByRole("button", { name: "BUY 2 lots 25600 CE" })).toBeVisible();
+    expect(buys).toBe(1);
+    expect(errors.filter((e) => !e.includes("409"))).toEqual([]);
+  });
+
+  test("an armed BUY goes back to plain after 30 s: its click then shows a fresh price, never buys the old one", async ({ page }) => {
+    await page.clock.install();
+    const errors = await mock(page, { manual: "paper" });
+    let buys = 0;
+    page.on("request", (r) => { if (r.method() === "POST" && r.url().endsWith("/manual/buy")) buys++; });
+    await page.goto("/index/NIFTY");
+    const line = page.getByRole("region", { name: "Manual trade · NIFTY" });
+    await line.getByRole("button", { name: "BUY NIFTY CE" }).click();
+    await expect(line.getByRole("button", { name: "BUY 2 lots 25600 CE" })).toBeVisible();
+    await page.clock.runFor(31_000);
+    await expect(line.getByRole("button", { name: "BUY NIFTY CE" })).toBeVisible();
+    await expect(line).toContainText("The price shown expired after 30 s: nothing was bought");
+    await line.getByRole("button", { name: "BUY NIFTY CE" }).click();
+    await expect(line.getByRole("button", { name: "BUY 2 lots 25600 CE" })).toBeVisible();
+    expect(buys).toBe(0);
+    expect(errors).toEqual([]);
+  });
+
+  test("a held Enter key never turns the first click into a buy", async ({ page }) => {
+    const errors = await mock(page, { manual: "paper" });
+    let buys = 0;
+    page.on("request", (r) => { if (r.method() === "POST" && r.url().endsWith("/manual/buy")) buys++; });
+    await page.goto("/index/NIFTY");
+    const line = page.getByRole("region", { name: "Manual trade · NIFTY" });
+    await line.getByRole("button", { name: "BUY NIFTY CE" }).focus();
+    await page.keyboard.down("Enter");                                    // held: the first press shows the price
+    const armed = line.getByRole("button", { name: "BUY 2 lots 25600 CE" });
+    await expect(armed).toBeVisible();
+    await armed.focus();
+    await page.waitForTimeout(600);
+    await page.keyboard.down("Enter");                                    // still held: a real repeat keydown
+    await page.waitForTimeout(300);
+    await page.keyboard.up("Enter");
+    expect(buys).toBe(0);
+    await page.keyboard.press("Enter");                                   // a fresh press is the second click
+    await expect.poll(() => buys).toBe(1);
     expect(errors).toEqual([]);
   });
 
@@ -330,5 +420,24 @@ test("phone: the cards follow the chart and nothing is wider than the phone", as
   const sideBox = (await side.boundingBox())!;
   expect(sideBox.x + sideBox.width).toBeLessThanOrEqual(width + 1);
   await page.screenshot({ path: "e2e-out/cockpit_phone.png", fullPage: true });
+  expect(errors).toEqual([]);
+});
+
+test("phone: an armed BUY's longer label stays inside the phone, on the buttons' row", async ({ page }, info) => {
+  test.skip(info.project.name !== "small-375", "one phone is enough");
+  const errors = await mock(page, { manual: "paper" });
+  await page.goto("/index/NIFTY");
+  const manual = page.getByRole("region", { name: "Manual trade · NIFTY" });
+  await manual.getByRole("button", { name: "BUY NIFTY CE" }).click();
+  const armed = manual.getByRole("button", { name: "BUY 2 lots 25600 CE" });
+  await expect(armed).toBeVisible();
+  const width = page.viewportSize()!.width;
+  for (const name of ["BUY 2 lots 25600 CE", "BUY NIFTY PE", "EXIT NIFTY"]) {
+    const box = (await manual.getByRole("button", { name }).boundingBox())!;
+    expect(box.x + box.width, name).toBeLessThanOrEqual(width + 1);
+  }
+  const y = async (name: string) => Math.round((await manual.getByRole("button", { name }).boundingBox())!.y);
+  expect(await y("BUY 2 lots 25600 CE")).toBe(await y("EXIT NIFTY"));
+  await manual.screenshot({ path: "e2e-out/cockpit_manual_armed_phone.png" });
   expect(errors).toEqual([]);
 });

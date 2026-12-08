@@ -1,10 +1,12 @@
-import { type ReactNode, useState } from "react";
+import { type KeyboardEvent, type ReactNode, useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { get, postJson } from "../api";
 import { ErrorNote } from "./ui";
 
-/** How long a BUY card's price may be shown before a confirm is refused (review 16 Nov 2026). */
+/** How long a BUY card's price may be shown before a second click buys a fresh one instead (review 16 Nov 2026). */
 const QUOTE_FRESH_MS = 30_000;
+/** A second click sooner than this after the card opened is the same click (a double-click buys nothing). */
+const SECOND_CLICK_MIN_MS = 500;
 
 /**
  * Manual trading (user, 9 Nov 2026: "buy PE or buy CE buttons so that application should immediately buy the best ATM
@@ -12,8 +14,12 @@ const QUOTE_FRESH_MS = 30_000;
  * BUY CE / BUY PE (from 2 Dec 2026, user: "I just click on buy ce / pe - you just have to decide") buy the strike of
  * ATM +- 2 whose delta is nearest 0.55 (nearest expiry), as many lots as keep the loss at the stop within 2 % of the
  * account's equity (the small-account pool's own cap below it), through the account's normal order path (risk checks, kill switches, LiveGuard, the 25 % broker stop); EXIT cancels a
- * buy not sent yet and sells the index's manual position. Every action is confirmed first, showing the account, its
- * mode, the contract and the quantity; a LIVE account's confirmation is red and says real money.
+ * buy not sent yet and sells the index's manual position. BUY (user 8 Dec 2026: "no need to ask for confirmation, it
+ * can still show the data and strike it selected ... one more time click on the same BUY CE/PE should place the
+ * order"): the first click shows the account, its mode, the contract, the quantity and why that strike; the button then
+ * names that order, and a second click on it places exactly that (a LIVE card is red and says real money). A price over
+ * {@link QUOTE_FRESH_MS} old or a mode changed since the card opened is never bought: the click shows a fresh card.
+ * EXIT is confirmed on its card.
  */
 
 interface ManualAccount {
@@ -97,6 +103,9 @@ const INDICES = ["NIFTY", "SENSEX"] as const;
 const rupees = (v: number | null | undefined) => (v == null || !Number.isFinite(v) ? "–" : `₹${Math.round(v).toLocaleString("en-IN")}`);
 const px = (v: number | null | undefined) => (v == null || !Number.isFinite(v) ? "–" : v.toFixed(2));
 const hhmmss = (iso: string | null | undefined) => (iso ? iso.slice(11, 19) : "–");
+/** What an armed BUY button says: the order its second click places (user 8 Dec 2026). */
+const armedText = (c: { side: string; quote: ManualQuote; mode: string }) =>
+  `BUY ${c.quote.lots} lot${c.quote.lots === 1 ? "" : "s"} ${c.quote.strike} ${c.side}${c.mode === "LIVE" ? " LIVE" : ""}`;
 const btn = "rounded-md border px-4 py-2 text-sm font-semibold disabled:cursor-not-allowed disabled:opacity-40";
 /** the single line's buttons: the same, lower, so the row stays one line on a desktop */
 const lineBtn = "shrink-0 whitespace-nowrap rounded-md border px-3 py-1 text-sm font-semibold disabled:cursor-not-allowed disabled:opacity-40";
@@ -220,8 +229,25 @@ function ManualAccountView({ accountId, index, compact, picker }: { accountId: n
         + ". The account's own checks may still cut it to fit its stop-risk room.");
       setConfirm(null);
     },
+    // review 8 Dec 2026: a refused or failed buy disarms the card, so the next click shows a fresh price and never
+    // re-sends the refused one (the server refuses a second manual buy while one works or is held: refuseIfBusy)
+    onError: (e) => {
+      setConfirm(null);
+      setNote(`Not bought: ${(e as Error).message}. Click BUY again for a fresh price.`);
+    },
     onSettled: refresh,
   });
+  // an armed card goes back to a plain BUY when its price is QUOTE_FRESH_MS old, so the button never names an order its
+  // click would not place (the click's own age check stays: a background tab's timers run late)
+  const armedAt = confirm?.kind === "BUY" ? confirm.at : null;
+  useEffect(() => {
+    if (armedAt === null) return;
+    const t = setTimeout(() => {
+      setConfirm((c) => (c?.kind === "BUY" && c.at === armedAt ? null : c));
+      setNote(`The price shown expired after ${QUOTE_FRESH_MS / 1000} s: nothing was bought. Click BUY again for a fresh one.`);
+    }, Math.max(0, armedAt + QUOTE_FRESH_MS - Date.now()));
+    return () => clearTimeout(t);
+  }, [armedAt]);
   const exit = useMutation({
     mutationFn: () => postJson<{ result: string[] }>(`/api/execution/accounts/${accountId}/manual/exit`,
       { underlying: index, confirm: "EXIT" }),
@@ -247,12 +273,54 @@ function ManualAccountView({ accountId, index, compact, picker }: { accountId: n
   const idx = line ? <span className="sr-only sm:not-sr-only">{index} </span> : <>{index} </>;
   // a phone's line (review 7 Dec 2026): the badge and the three buttons on the first row, the rest under them
   const first = line ? "order-1 sm:order-none" : "";
+  // the card this side's button would buy now (user 8 Dec 2026: a second click on the same button places it)
+  const armed = (side: "CE" | "PE") => (confirm?.kind === "BUY" && confirm.side === side ? confirm : null);
+  const tap = (side: "CE" | "PE") => {
+    const c = armed(side);
+    if (!c) {                                                     // first click (or the other side): show what it buys
+      setNote(null);
+      setConfirm(null);                                           // never leave the other side's card armed
+      buy.reset();
+      quote.mutate({ side, mode: a.mode });
+      return;
+    }
+    const age = Date.now() - c.at;
+    if (age < SECOND_CLICK_MIN_MS) return;                       // a double-click is one click
+    if (c.mode !== a.mode) {
+      setNote(`Not bought: ${a.name} changed from ${c.mode} to ${a.mode} since the card opened. Here is a fresh one: click again to buy.`);
+      setConfirm(null);
+      buy.reset();
+      quote.mutate({ side, mode: a.mode });
+    } else if (age > QUOTE_FRESH_MS) {
+      setNote(`Not bought: the price shown was over ${QUOTE_FRESH_MS / 1000} s old. Here is a fresh one: click again to buy.`);
+      setConfirm(null);
+      buy.reset();
+      quote.mutate({ side, mode: a.mode });
+    } else {
+      setNote(null);
+      buy.mutate({ underlying: c.quote.underlying, side: c.side, symbol: c.quote.symbol, lots: c.quote.lots,
+        asked: c.quote.quantity, live: c.mode === "LIVE" });
+    }
+  };
+  const buyLabel = (side: "CE" | "PE") => {
+    const c = armed(side);
+    if (!c || c.mode !== a.mode) return <>BUY {idx}{side}</>;
+    if (buy.isPending) return <>Sending…</>;
+    // a phone's line (review 8 Dec 2026: the full label pushed EXIT to a third row) shows the strike and side; the lots
+    // and LIVE (its badge is beside it) stay in the button's name and in the card under it
+    const hide = (t: string) => (line ? <span className="sr-only sm:not-sr-only">{t}</span> : t);
+    return <>BUY {hide(`${c.quote.lots} lot${c.quote.lots === 1 ? "" : "s"} `)}{c.quote.strike} {c.side}{c.mode === "LIVE" ? hide(" LIVE") : null}</>;
+  };
+  const armedHere = (side: "CE" | "PE") => armed(side)?.mode === a.mode;
+  // review 8 Dec 2026: a held Enter repeats clicks; a repeat must never be the second click of a LIVE order
+  const noRepeat = (e: KeyboardEvent) => { if (e.repeat) e.preventDefault(); };
+  const ring = (side: "CE" | "PE") => (armedHere(side) ? " ring-2 ring-amber-400 ring-offset-1 ring-offset-bg" : "");
   const buttons = (
     <>
-      <button className={`${b} ${first} border-emerald-600 bg-emerald-600 text-white hover:bg-emerald-700`} disabled={busy || !!buyBlocked}
-        onClick={() => { setNote(null); buy.reset(); quote.mutate({ side: "CE", mode: a.mode }); }}>BUY {idx}CE</button>
-      <button className={`${b} ${first} border-rose-600 bg-rose-600 text-white hover:bg-rose-700`} disabled={busy || !!buyBlocked}
-        onClick={() => { setNote(null); buy.reset(); quote.mutate({ side: "PE", mode: a.mode }); }}>BUY {idx}PE</button>
+      <button className={`${b} ${first} border-emerald-600 bg-emerald-600 text-white hover:bg-emerald-700${ring("CE")}`} disabled={busy || !!buyBlocked}
+        data-armed={armedHere("CE") ? "" : undefined} onKeyDown={noRepeat} onClick={() => tap("CE")}>{buyLabel("CE")}</button>
+      <button className={`${b} ${first} border-rose-600 bg-rose-600 text-white hover:bg-rose-700${ring("PE")}`} disabled={busy || !!buyBlocked}
+        data-armed={armedHere("PE") ? "" : undefined} onKeyDown={noRepeat} onClick={() => tap("PE")}>{buyLabel("PE")}</button>
       <button className={`${b} ${first} border-line bg-bg text-text hover:bg-panel-2`}
         disabled={busy || !a.canExit || (openHere.length === 0 && !pending)}
         onClick={() => { setNote(null); exit.reset(); setConfirm({ kind: "EXIT" }); }}>EXIT{line ? <span className="sr-only sm:not-sr-only"> {index}</span> : ` ${index}`}</button>
@@ -296,24 +364,13 @@ function ManualAccountView({ accountId, index, compact, picker }: { accountId: n
       {confirm?.kind === "BUY" && confirm.mode === a.mode && (
         <div className={`space-y-2 rounded-md border px-3 py-2 text-sm ${live ? "border-down/60 bg-down/10" : "border-line bg-panel-2"}`}>
           <AutoChoice q={confirm.quote} account={a.name} mode={a.mode} broker={a.broker} live={live} how={line ? HOW : undefined} />
-          <div className="flex flex-wrap gap-2">
-            <button className={`${btn} ${live ? "border-rose-700 bg-rose-700" : "border-accent bg-accent"} text-white`} disabled={buy.isPending}
-              onClick={() => {
-                if (confirm.mode !== a.mode) {
-                  setConfirm(null);
-                  setNote(`Not bought: ${a.name} changed from ${confirm.mode} to ${a.mode} since the card opened. Click BUY again.`);
-                } else if (Date.now() - confirm.at > QUOTE_FRESH_MS) {
-                  setConfirm(null);
-                  setNote(`Not bought: the price shown was over ${QUOTE_FRESH_MS / 1000} s old. Click BUY again for a fresh one.`);
-                } else {
-                  buy.mutate({ underlying: confirm.quote.underlying, side: confirm.side, symbol: confirm.quote.symbol,
-                    lots: confirm.quote.lots, asked: confirm.quote.quantity, live: confirm.mode === "LIVE" });
-                }
-              }}>
-              {buy.isPending ? "Sending…" : `Confirm BUY ${confirm.quote.lots} lot${confirm.quote.lots === 1 ? "" : "s"} ${confirm.quote.symbol}${confirm.mode === "LIVE" ? " LIVE" : ""}`}</button>
-            <button className={`${btn} border-line bg-bg text-text`} disabled={buy.isPending} onClick={() => setConfirm(null)}>Cancel</button>
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+            <span role="status" className={live ? "font-semibold text-down" : "font-semibold"}>
+              {buy.isPending ? "Sending…" : <>Click <b>{armedText(confirm)}</b> again to {live ? "send this REAL order" : "buy it"}
+                {" "}(within {QUOTE_FRESH_MS / 1000} s; then this price is dropped and nothing is bought).</>}</span>
+            <button className="text-xs text-muted underline hover:text-text" disabled={buy.isPending}
+              onClick={() => setConfirm(null)}>Close</button>
           </div>
-          {buy.error && <p className="text-down">Not bought: {(buy.error as Error).message}</p>}
         </div>
       )}
 
