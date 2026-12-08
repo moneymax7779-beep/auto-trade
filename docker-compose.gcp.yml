@@ -59,8 +59,9 @@ services:
       # and only after bot.env holds this deployment's own bot (Telegram lets one reader use a bot).
       AUTOTRADE_TELEGRAM_COMMANDS: ${AUTOTRADE_TELEGRAM_COMMANDS:-false}
       AUTOTRADE_TELEGRAM_ALARM_FILE: ${AUTOTRADE_TELEGRAM_ALARM_FILE:-}
-      # READ_LIVE probe on idle accounts (reads only; user 8 Nov 2026): 21 = Ravali Kotak Neo 2 (family-satyatrader)
-      AUTOTRADE_READ_LIVE_PROBE_ACCOUNTS: "21"
+      # READ_LIVE probe on idle accounts (reads only; user 8 Nov 2026): 21 = Ravali Kotak Neo 2 (family-satyatrader);
+      # 49 = My Upstox (BM6462, family-ravi; Upstox LIVE step 2, user 8 Dec 2026)
+      AUTOTRADE_READ_LIVE_PROBE_ACCOUNTS: "21,49"
       # user 25 Nov 2026: broker account ids that may use zt-tiger-v2's Upstox user BM6462 through their own Upstox app
       # (root-only .env; empty = none, as before). zt's app key stays denied.
       AUTOTRADE_UPSTOX_ZT_USER_ACCOUNTS: ${AUTOTRADE_UPSTOX_ZT_USER_ACCOUNTS:-}
@@ -68,7 +69,7 @@ services:
       # listed account it is the only check left between BM6462 and zt's app, so set it in .env before listing one
       AUTOTRADE_UPSTOX_DENIED_API_KEYS: ${AUTOTRADE_UPSTOX_DENIED_API_KEYS:-}
       # ...and its redacted answers kept (D2; user 18 Nov 2026, Kotak LIVE step 2: the READ_LIVE sessions' evidence)
-      AUTOTRADE_READ_LIVE_RECORD_ACCOUNTS: "21"
+      AUTOTRADE_READ_LIVE_RECORD_ACCOUNTS: "21,49"
       # the brokers that may trade LIVE (Kotak step 4, user 18 Nov 2026; default ZERODHA alone): an account still needs
       # its own checked and registered static IP (Kotak), the admin's LIVE eligibility and its owner's LIVE switch
       AUTOTRADE_LIVE_BROKERS: "ZERODHA,KOTAK_NEO"
