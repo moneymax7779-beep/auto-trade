@@ -852,6 +852,11 @@ public final class FollowerSimulator {
             scale = Double.isNaN(scale) ? scale : scale * fit / lots;
             lots = fit;
         }
+        long capped = lotCapFit(day, p, lots);                                         // v31: cut to the lot cap
+        if (capped < lots) {
+            scale = Double.isNaN(scale) ? scale : scale * capped / lots;
+            lots = capped;
+        }
         long quantity = lots * p.lotSize();
         String refused = check(day, p, false, 1, lots, quantity * price);
         if (refused != null) {
@@ -972,6 +977,37 @@ public final class FollowerSimulator {
     }
 
     /**
+     * v31 ({@code positions.trim_to_lot_cap}; user 8 Dec 2026): an entry or add whose lots, with the lots the account
+     * already holds in the index, would pass {@code positions.max_lots_per_underlying} is cut to the lots still free
+     * under it. Unchanged when the file does not trim, when it fits, or when no lot is free ({@link #check} then refuses
+     * it MAX_LOTS as before).
+     */
+    private long lotCapFit(Day day, Pending p, long lots) {
+        if (!risk.trimToLotCap()) {
+            return lots;
+        }
+        long fit = lotCapFit(true, risk.maxLotsPerUnderlying(), lotsHeld(day.account.id(), p.underlying()), lots, 1);
+        if (fit < lots) {
+            log.info("account {} ({}): {} {} sized {} -> {} lots by the lot cap {} per index", day.account.id(),
+                    day.account.displayName(), p.strategyId(), p.symbol(), lots, fit, risk.maxLotsPerUnderlying());
+        }
+        return fit;
+    }
+
+    /**
+     * v31: {@code units} of {@code lotsPerUnit} lots (1 for an entry or add, 2 for a straddle's lot pair) cut to what the
+     * cap leaves above {@code held}; unchanged when not trimming, when they fit, or when not one unit is free (the check
+     * then refuses MAX_LOTS).
+     */
+    static long lotCapFit(boolean trim, int cap, long held, long units, int lotsPerUnit) {
+        if (!trim || units * lotsPerUnit + held <= cap) {
+            return units;
+        }
+        long free = (cap - held) / lotsPerUnit;
+        return free >= 1 ? free : units;
+    }
+
+    /**
      * The one-click buy's lots (2 Dec 2026, "up to"): at most what the lots per index and the capital checks (premium per
      * trade, premium open, broker funds) allow, at least 1 (one lot that does not fit is refused by {@link #check} as
      * any entry). {@link CapitalPolicy#checkEntry} is a pure check, asked with fewer lots until it passes.
@@ -1074,6 +1110,7 @@ public final class FollowerSimulator {
             }
             lots = fit;
         }
+        lots = lotCapFit(day, p, lots);                                                 // v31: cut to the lot cap
         long quantity = lots * p.lotSize();
         String refused = check(day, p, true, 0, lots, quantity * price);
         if (refused != null) {
@@ -1139,6 +1176,15 @@ public final class FollowerSimulator {
                 return List.of(reject(ce, "STOP_RISK", why), reject(pe, "STOP_RISK", why));
             }
             lots = Math.min(lots, fit);
+        }
+        if (risk.trimToLotCap() && lots >= 1) {                                       // v31: both legs within the lot cap
+            long pairs = lotCapFit(true, risk.maxLotsPerUnderlying(), lotsHeld(day.account.id(), ce.underlying()), lots, 2);
+            if (pairs < lots) {
+                log.info("account {} ({}): straddle {} sized {} -> {} lot pairs by the lot cap {} per index",
+                        day.account.id(), day.account.displayName(), ce.underlying(), lots, pairs,
+                        risk.maxLotsPerUnderlying());
+                lots = pairs;
+            }
         }
         if (lots < 1) {
             return List.of(reject(ce, "SIZE", "the straddle budget buys no lot pair"),

@@ -22,13 +22,27 @@ import com.autotrade.config.ThresholdConfig;
  * off that room too, so a losing morning plus the broker stops still stays within the day's limit. From v17,
  * {@code fillLiveAllocation} (live.fill_allocation; user 22 Nov 2026): on a LIVE intent, the strategies selected for LIVE
  * on the account (and subscribed, and in the signal's set) share its whole equity in PAPER-1's proportions: when their
- * budgets add up to less than the reference capital, each is scaled up by reference / their sum, never below 1.
+ * budgets add up to less than the reference capital, each is scaled up by reference / their sum, never below 1. From
+ * v31, {@code trimToLotCap} (positions.trim_to_lot_cap; user 8 Dec 2026, after ZERODHA-1's 13:08 wall-break-rider entry
+ * was refused MAX_LOTS): an entry or add over {@code maxLotsPerUnderlying} (lots held in the index + this one) is cut
+ * to the lots still free under it instead of refused; it is refused only when no lot is free.
  */
 public record FollowerRisk(String version, CapitalLimits limits, int maxOpenPositions, int maxLotsPerUnderlying,
                            double rvolBoostThreshold, double rvolBoostFactor, double adverseBps, OrderRules orders,
                            Combined combined, LiveLimits live, boolean dailyLossCountsOpen, double convictionRvolFull,
                            double maxStopRiskPct, boolean stopRiskCountsRealised, boolean fillLiveAllocation,
-                           PaperFill paperFill, StrategyLimits strategyLimits, Pool pool) {
+                           PaperFill paperFill, StrategyLimits strategyLimits, Pool pool, boolean trimToLotCap) {
+
+    /** A file without {@code positions.trim_to_lot_cap} (every file before v31): an entry over the lot cap is refused. */
+    public FollowerRisk(String version, CapitalLimits limits, int maxOpenPositions, int maxLotsPerUnderlying,
+                        double rvolBoostThreshold, double rvolBoostFactor, double adverseBps, OrderRules orders,
+                        Combined combined, LiveLimits live, boolean dailyLossCountsOpen, double convictionRvolFull,
+                        double maxStopRiskPct, boolean stopRiskCountsRealised, boolean fillLiveAllocation,
+                        PaperFill paperFill, StrategyLimits strategyLimits, Pool pool) {
+        this(version, limits, maxOpenPositions, maxLotsPerUnderlying, rvolBoostThreshold, rvolBoostFactor, adverseBps,
+                orders, combined, live, dailyLossCountsOpen, convictionRvolFull, maxStopRiskPct, stopRiskCountsRealised,
+                fillLiveAllocation, paperFill, strategyLimits, pool, false);
+    }
 
     /** A file without a small-account pool (every file before v24). */
     public FollowerRisk(String version, CapitalLimits limits, int maxOpenPositions, int maxLotsPerUnderlying,
@@ -248,7 +262,7 @@ public record FollowerRisk(String version, CapitalLimits limits, int maxOpenPosi
                         : Double.NaN,
                 c.has("capital.stop_risk_counts_realised") && c.getBoolean("capital.stop_risk_counts_realised"),
                 c.has("live.fill_allocation") && c.getBoolean("live.fill_allocation"), paperFill(c), strategyLimits(c),
-                pool(c));
+                pool(c), c.has("positions.trim_to_lot_cap") && c.getBoolean("positions.trim_to_lot_cap"));
     }
 
     /** v24: the small-account pool; null when the file has no {@code pool.below_equity}. */
