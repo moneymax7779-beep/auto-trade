@@ -24,6 +24,7 @@ import tools.jackson.databind.json.JsonMapper;
 final class TradeStore {
 
     private static final JsonMapper JSON = JsonMapper.builder().build();
+    private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(TradeStore.class);
 
     private final JdbcTemplate jdbc;
 
@@ -151,6 +152,28 @@ final class TradeStore {
     /** A strategy's entry or add request with its context, approved or refused (A-033). */
     void candidate(long session, String strategyId, String underlying, Instant at, String action, String side,
                    String reason, boolean approved, String refusal, double spot, Map<String, Object> context) {
+        candidate(session, strategyId, underlying, at, action, side, reason, approved, refusal, spot, context, null);
+    }
+
+    /**
+     * As above, with {@code regimeAt}: the obs_time of the trade.regime_snapshot it was decided under (Regime Phase 0, V75).
+     * Null = regime snapshots off: the statement is then exactly the pre-V75 one, so a database without V75 still works.
+     */
+    void candidate(long session, String strategyId, String underlying, Instant at, String action, String side,
+                   String reason, boolean approved, String refusal, double spot, Map<String, Object> context,
+                   Instant regimeAt) {
+        if (regimeAt != null) {
+            try {
+                jdbc.update("insert into trade.candidate (session_id, strategy_id, underlying, at, action, side, reason, "
+                                + "approved, refusal, spot, context, regime_at) values (?,?,?,?,?,?,?,?,?,?,?::jsonb,?)",
+                        session, strategyId, underlying, ts(at), action, side, reason, approved, refusal,
+                        Double.isFinite(spot) ? spot : null, JSON.writeValueAsString(context), ts(regimeAt));
+                return;
+            } catch (org.springframework.dao.DataAccessException e) {
+                // e.g. regime snapshots on against a database without V75: the link is lost, never the candidate itself
+                log.warn("candidate regime link not saved, recording it without: {}", e.getMessage());
+            }
+        }
         jdbc.update("insert into trade.candidate (session_id, strategy_id, underlying, at, action, side, reason, approved, "
                         + "refusal, spot, context) values (?,?,?,?,?,?,?,?,?,?,?::jsonb)",
                 session, strategyId, underlying, ts(at), action, side, reason, approved, refusal,
