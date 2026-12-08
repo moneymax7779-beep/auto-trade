@@ -41,7 +41,7 @@ final class LifecycleCommand {
     private static final JsonMapper JSON = JsonMapper.builder().build();
 
     record Request(List<LocalDate> sessions, List<String> underlyings, Path strategyFile, Path featuresFile,
-                   Path exchangeFile, Path costsFile, boolean save, boolean heldOutAllowed, boolean descriptive,
+                   String exchangeFiles, Path costsFile, boolean save, boolean heldOutAllowed, boolean descriptive,
                    String codeVersion) {
     }
 
@@ -52,7 +52,7 @@ final class LifecycleCommand {
                    Request request) throws Exception {
         ThresholdConfig strategyConfig = ThresholdConfig.load(request.strategyFile());
         ThresholdConfig featuresConfig = ThresholdConfig.load(request.featuresFile());
-        ThresholdConfig exchangeConfig = ThresholdConfig.load(request.exchangeFile());
+        com.autotrade.features.config.ExchangeFiles exchangeFiles = com.autotrade.features.config.ExchangeFiles.load(request.exchangeFiles());
         ThresholdConfig costConfig = ThresholdConfig.load(request.costsFile());
         StrategyFactory strategies = Strategies.create(strategyConfig);
         for (String section : strategies.requiredFeatureSections()) {
@@ -115,11 +115,22 @@ final class LifecycleCommand {
             System.err.println("no replayable sessions");
             return 1;
         }
+        // one replay runs on one exchange file: sessions either side of a timing change (CAS 2.0, 7 Dec 2026) are two runs
+        ThresholdConfig exchangeConfig = exchangeFiles.forSession(sessions.getFirst());
+        for (LocalDate session : sessions) {
+            ThresholdConfig own = exchangeFiles.forSession(session);
+            if (own != exchangeConfig) {
+                System.err.println("sessions span two exchange files (" + exchangeConfig.sourceName() + " for "
+                        + sessions.getFirst() + ", " + own.sourceName() + " for " + session
+                        + "): run each side separately");
+                return 2;
+            }
+        }
 
         Map<String, String> configs = new LinkedHashMap<>();
         configs.put(request.strategyFile().getFileName().toString(), strategyConfig.contentHash());
         configs.put(request.featuresFile().getFileName().toString(), featuresConfig.contentHash());
-        configs.put(request.exchangeFile().getFileName().toString(), exchangeConfig.contentHash());
+        configs.put(exchangeConfig.sourceName(), exchangeConfig.contentHash());
         configs.put(request.costsFile().getFileName().toString(), costConfig.contentHash());
         Runs runs = new Runs(target);
         Long runId = request.save() ? runs.start(descriptive ? "LIFECYCLE_DESCRIPTIVE" : "LIFECYCLE", request.codeVersion(), source.name(), sessions,

@@ -28,8 +28,40 @@ class TradingDays {
 
     private final Set<LocalDate> holidays;
 
-    TradingDays(@Value("${autotrade.execution.exchange-file:config/exchange/nse-bse-sessions.v3.yaml}") String file) {
-        this.holidays = load(Path.of(file));
+    /**
+     * {@code files}: one path or a comma-separated list, as trading-core's {@code exchange-file} (each version by its
+     * effective date, 8 Dec 2026). The holidays are the newest file's (latest {@code effective_from}), the list
+     * trading-core's calendar uses, so the login links and the sessions agree on which days trade. A list read as one
+     * path would not be found and every weekday would silently count as a session.
+     */
+    TradingDays(@Value("${autotrade.execution.exchange-file:config/exchange/nse-bse-sessions.v3.yaml}") String files) {
+        this.holidays = load(newest(java.util.Arrays.stream(files.split(",")).map(String::strip).filter(f -> !f.isEmpty())
+                .map(Path::of).toList()));
+    }
+
+    /** The file with the latest {@code effective_from} (a file without one counts as the oldest); the last on a tie. */
+    static Path newest(List<Path> files) {
+        Path best = files.isEmpty() ? Path.of("") : files.getFirst();
+        String bestFrom = "";
+        for (Path file : files) {
+            String from = effectiveFrom(file);
+            if (from.compareTo(bestFrom) >= 0) {
+                best = file;
+                bestFrom = from;
+            }
+        }
+        return best;
+    }
+
+    private static String effectiveFrom(Path file) {
+        try (Reader in = Files.newBufferedReader(file)) {
+            Object root = new Yaml().load(in);
+            Object from = root instanceof Map<?, ?> m ? m.get("effective_from") : null;
+            return from instanceof java.util.Date d ? d.toInstant().atZone(java.time.ZoneOffset.UTC).toLocalDate().toString()
+                    : from == null ? "" : from.toString().strip();
+        } catch (IOException | RuntimeException e) {
+            return "";                                         // unreadable: load() warns when it is the one chosen
+        }
     }
 
     boolean isTradingDay(LocalDate day) {

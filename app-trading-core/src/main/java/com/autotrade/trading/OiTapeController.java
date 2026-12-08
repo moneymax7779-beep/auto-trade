@@ -25,7 +25,8 @@ import com.autotrade.core.time.MarketTime;
 
 /**
  * The OI tape (display only, every recorded index): the index, its near-month future and the option OI of the nearest
- * expiry in 30-second steps from 09:15 to 15:30 IST, from the own capture (md.*), for any day it holds.
+ * expiry in 30-second steps from 09:15 to the day's chart end (15:30 IST; 15:41 from 7 Dec 2026, {@link ChartDay}), from the
+ * own capture (md.*), for any day it holds.
  * <ul>
  *   <li>{@code /api/oi-tape}: per step the index, the future's price and OI, the ATM strike, the call and put OI of
  *       the band ATM ± {@value #BAND} strikes (the {@code band} parameter, 1 to {@value #MAX_BAND}), the <b>flow</b> (the band's OI change from the step before, summed
@@ -62,9 +63,14 @@ class OiTapeController implements org.springframework.beans.factory.DisposableBe
 
     private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(OiTapeController.class);
 
+    /**
+     * {@code CLOSE}: the options' close for the time left to expiry (15:30, when expiring index contracts stop, before
+     * and after CAS 2.0). The tape itself runs to its day's chart end ({@link ChartDay#end}: 15:30, 15:41 from 7 Dec 2026).
+     */
     static final LocalTime PREOPEN = LocalTime.of(9, 0), OPEN = LocalTime.of(9, 15), CLOSE = LocalTime.of(15, 30);
     static final int STEP = 30;
-    static final int STEPS = (int) (java.time.Duration.between(OPEN, CLOSE).toSeconds() / STEP);   // 750
+    /** Steps per array: to the latest chart end (772 to 15:41); a day's own steps stop at its end ({@link #steps}). */
+    static final int STEPS = steps(ChartDay.LATEST);
     static final int BAND = 5, STRIKES = 15;
     /** The widest band a caller may ask for (the capture records about ATM ± 16, re-centred as the market moves). */
     static final int MAX_BAND = 10;
@@ -153,7 +159,7 @@ class OiTapeController implements org.springframework.beans.factory.DisposableBe
         warmer.scheduleAtFixedRate(() -> {
             ZonedDateTime now = ZonedDateTime.now(MarketTime.IST);
             if (!market.tradingDay(now.toLocalDate()) || now.toLocalTime().isBefore(OPEN.plusSeconds(STEP))
-                    || now.toLocalTime().isAfter(CLOSE.plusMinutes(2))) {
+                    || now.toLocalTime().isAfter(ChartDay.end(now.toLocalDate()).plusMinutes(2))) {
                 return;
             }
             for (String u : underlyings) {
@@ -1003,7 +1009,7 @@ class OiTapeController implements org.springframework.beans.factory.DisposableBe
         if (d == null) {
             List<LocalDate> expiries = jdbc.query("select min(expiry) from md.option_tick where session_date = ? and "
                             + "underlying = ? and expiry >= ? and recv_ts >= ? and recv_ts < ?",
-                    (rs, n) -> rs.getObject(1, LocalDate.class), day, u, day, ts(day, PREOPEN), ts(day, CLOSE));
+                    (rs, n) -> rs.getObject(1, LocalDate.class), day, u, day, ts(day, PREOPEN), ts(day, ChartDay.end(day)));
             if (expiries.isEmpty() || expiries.getFirst() == null) {
                 return null;
             }
@@ -1011,7 +1017,7 @@ class OiTapeController implements org.springframework.beans.factory.DisposableBe
         }
         synchronized (d) {
             if (!d.complete) {
-                Instant end = ts(day, CLOSE).toInstant();
+                Instant end = ts(day, ChartDay.end(day)).toInstant();
                 Instant until = readableUntil(Instant.now(), end);
                 read(d, u, until);
                 d.complete = !until.isBefore(end);
@@ -1049,7 +1055,7 @@ class OiTapeController implements org.springframework.beans.factory.DisposableBe
                 }
                 Day fresh = new Day(old.date, old.expiry);
                 synchronized (fresh) {
-                    read(fresh, u, ts(old.date, CLOSE).toInstant());
+                    read(fresh, u, ts(old.date, ChartDay.end(old.date)).toInstant());
                     fresh.complete = true;
                 }
                 // kept when the ticks gave anything new (prices, IV or volume); the IV alone may be missing on old days
@@ -1079,15 +1085,30 @@ class OiTapeController implements org.springframework.beans.factory.DisposableBe
     /** 2 (5 Nov 2026): with each contract's price, IV and volume per step; a format-1 day still reads, without them. */
     private static final int FORMAT = 2;
 
-    /** The kept complete day, now in memory; null when none is kept. */
+    /**
+     * The kept complete day, now in memory; null when none is kept. A day kept before its chart end moved (7 and 8 Dec
+     * 2026, kept to 15:30) is read on from where it stopped.
+     */
     private Day kept(LocalDate day, String u) {
         byte[] payload = db.load(KIND, day, u);
         Day d = payload == null ? null : decode(payload);
+        if (d != null && d.steps < steps(ChartDay.end(day))) {
+            d.complete = false;
+            d.readUntil = ts(day, OPEN).toInstant().plusSeconds((long) d.steps * STEP);
+        }
         return d == null ? null : days.computeIfAbsent(day + "|" + u, k -> d);
+    }
+
+    /** Whole steps from the open to {@code end}. */
+    static int steps(LocalTime end) {
+        return (int) (java.time.Duration.between(OPEN, end).toSeconds() / STEP);
     }
 
     /** A complete day: every per-step array and the pre-open seeds, as read. */
     static byte[] encode(Day d) {
+        // each array only to the day's own end: 750 steps for a day before 7 Dec 2026, as the code before read them (a
+        // rollback keeps those days); 772 from then
+        int n = Math.min(STEPS, steps(ChartDay.end(d.date)));
         return ChartDb.encode(out -> {
             out.writeInt(FORMAT);
             out.writeLong(d.date.toEpochDay());
@@ -1097,14 +1118,14 @@ class OiTapeController implements org.springframework.beans.factory.DisposableBe
                 out.writeUTF(d.futExpiry);
             }
             out.writeInt(d.steps);
-            ChartDb.writeDoubles(out, d.spot);
-            ChartDb.writeDoubles(out, d.futPx);
-            ChartDb.writeDoubles(out, d.futOi);
+            ChartDb.writeDoubles(out, Arrays.copyOf(d.spot, n));
+            ChartDb.writeDoubles(out, Arrays.copyOf(d.futPx, n));
+            ChartDb.writeDoubles(out, Arrays.copyOf(d.futOi, n));
             for (Map<Double, double[]> side : List.of(d.calls, d.puts)) {
                 out.writeInt(side.size());
                 for (Map.Entry<Double, double[]> e : side.entrySet()) {
                     out.writeDouble(e.getKey());
-                    ChartDb.writeDoubles(out, e.getValue());
+                    ChartDb.writeDoubles(out, Arrays.copyOf(e.getValue(), n));
                 }
             }
             for (Map<Double, Double> seed : List.of(d.seedCalls, d.seedPuts)) {
@@ -1118,8 +1139,8 @@ class OiTapeController implements org.springframework.beans.factory.DisposableBe
                 out.writeInt(side.size());
                 for (Map.Entry<Double, float[]> e : side.entrySet()) {
                     out.writeDouble(e.getKey());
-                    for (float v : e.getValue()) {
-                        out.writeFloat(v);
+                    for (int s = 0; s < n; s++) {
+                        out.writeFloat(e.getValue()[s]);
                     }
                 }
             }
@@ -1135,13 +1156,16 @@ class OiTapeController implements org.springframework.beans.factory.DisposableBe
             Day d = new Day(LocalDate.ofEpochDay(in.readLong()), LocalDate.ofEpochDay(in.readLong()));
             d.futExpiry = in.readBoolean() ? in.readUTF() : null;
             d.steps = in.readInt();
-            System.arraycopy(ChartDb.readDoubles(in, STEPS), 0, d.spot, 0, STEPS);
-            System.arraycopy(ChartDb.readDoubles(in, STEPS), 0, d.futPx, 0, STEPS);
-            System.arraycopy(ChartDb.readDoubles(in, STEPS), 0, d.futOi, 0, STEPS);
+            // a day kept with shorter arrays (750 steps to 15:30, before 8 Dec 2026) reads into the longer ones
+            double[] spot = raw(in);
+            int kept = spot.length;                          // the steps each kept array holds
+            System.arraycopy(spot, 0, d.spot, 0, kept);
+            System.arraycopy(raw(in), 0, d.futPx, 0, kept);
+            System.arraycopy(raw(in), 0, d.futOi, 0, kept);
             for (Map<Double, double[]> side : List.of(d.calls, d.puts)) {
                 int n = in.readInt();
                 for (int i = 0; i < n; i++) {
-                    side.put(in.readDouble(), ChartDb.readDoubles(in, STEPS));
+                    side.put(in.readDouble(), doubles(in));
                 }
             }
             for (Map<Double, Double> seed : List.of(d.seedCalls, d.seedPuts)) {
@@ -1157,18 +1181,38 @@ class OiTapeController implements org.springframework.beans.factory.DisposableBe
                     int n = in.readInt();
                     for (int i = 0; i < n; i++) {
                         double k = in.readDouble();
-                        float[] v = new float[STEPS];
-                        for (int s = 0; s < STEPS; s++) {
+                        float[] v = fnan();
+                        for (int s = 0; s < kept; s++) {
                             v[s] = in.readFloat();
                         }
                         side.put(k, v);
                     }
                 }
             }
-            d.readUntil = ts(d.date, CLOSE).toInstant();
+            d.readUntil = ts(d.date, OPEN).toInstant().plusSeconds((long) d.steps * STEP);
             d.complete = true;
             return d;
         });
+    }
+
+    /** A kept per-step array as kept (750 steps before 8 Dec 2026, else {@link #STEPS}). */
+    private static double[] raw(java.io.DataInputStream in) throws java.io.IOException {
+        int n = in.readInt();
+        if (n > STEPS) {
+            throw new java.io.IOException("length " + n + ", at most " + STEPS);
+        }
+        double[] a = new double[n];
+        for (int i = 0; i < n; i++) {
+            a[i] = in.readDouble();
+        }
+        return a;
+    }
+
+    /** A kept per-step array, NaN-padded to {@link #STEPS} when it was kept shorter. */
+    private static double[] doubles(java.io.DataInputStream in) throws java.io.IOException {
+        double[] kept = raw(in), a = nan();
+        System.arraycopy(kept, 0, a, 0, kept.length);
+        return a;
     }
 
     /** How far a day can be read at {@code now}: whole steps written by the capture ({@link #WRITE_LAG}), or the close. */

@@ -1,7 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { useEffect, useMemo, useState } from "react";
 import { OiTapePanel, type TapeInsets } from "../components/OiTapePanel";
-import { presetView, setMoment, useChartView } from "../components/chartView";
+import { CHART_DAY_START, chartDayEnd, presetView, setMoment, useChartView } from "../components/chartView";
 import { LEVEL_COLORS, LevelTogglesBar, levelColor, mergeLevels, useLevels, useLevelToggles, visibleLevels, visibleZones } from "../components/levels";
 import { Link, useParams, useSearchParams } from "react-router";
 import { fixed, get, type DecisionRow, type OrderRow, type SessionRow, type SessionRunRow, type SessionStructure, type TradePositionRow } from "../api";
@@ -238,7 +238,8 @@ export function SessionsPage() {
   );
 }
 
-const WHOLE_DAY = { a: 9 * 60 + 15, b: 15 * 60 + 30 };
+/** The day's whole window, as the index page's charts (15:30 to 4 Dec 2026, 15:41 from 7 Dec: chartDayEnd). */
+const wholeDayOf = (date: string | undefined) => ({ a: CHART_DAY_START, b: chartDayEnd(date) });
 
 export function SessionDetailPage() {
   const { id } = useParams();
@@ -360,6 +361,7 @@ export function SessionDetailPage() {
   const [markerScope, setMarkerScope] = useState<"all" | "selected">("all");
   const [focus, setFocus] = useState<{ from: string; to: string } | null>(null);
   // one time window for the price chart and the OI panels under it (zoom either; the other follows)
+  const WHOLE_DAY = useMemo(() => wholeDayOf(session?.session_date), [session?.session_date]);
   const [view, setView] = useChartView(session?.session_date ?? "", underlying, WHOLE_DAY);
   const [axisWidth, setAxisWidth] = useState(64);
   const tapeInsets = useMemo<TapeInsets>(() => () => ({ L: 0, R: axisWidth }), [axisWidth]);
@@ -377,7 +379,7 @@ export function SessionDetailPage() {
     const at = linkMoment === "entry" ? opened : closed;
     setUnderlying(linkedPosition.underlying);
     setPickedPosition(linkedPosition.id ?? null);
-    presetView(session.session_date, linkedPosition.underlying, WHOLE_DAY);
+    presetView(session.session_date, linkedPosition.underlying, wholeDayOf(session.session_date));
     setMoment("pin", session.session_date, linkedPosition.underlying, at);
   }, [linkedPosition, linkMoment, session]);
   const spotAt = useMemo(() => {

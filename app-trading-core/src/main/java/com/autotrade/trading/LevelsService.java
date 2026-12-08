@@ -162,6 +162,7 @@ class LevelsService {
         out.put("source", fromBars ? "bars" : "ticks");
         out.put("indexMinutes", bars.size());
         out.put("indexLast", bars.isEmpty() ? null : bars.getLast().t().toString());
+        out.put("until", ChartDay.readTo(day, Instant.now()).toString());       // as far as it could be read now
         Map<String, Object> lines = new LinkedHashMap<>();
         // the live session's own VWAP feature; else the own capture's futures ticks (the same exchange VWAP the live
         // engine reads, 30 Nov 2026: the Mac has no live features since 1 Oct); else the stored futures bars
@@ -181,7 +182,7 @@ class LevelsService {
 
     private static List<Bar> bars(JdbcTemplate jdbc, LocalDate day, String underlying) {
         Instant from = day.atTime(9, 15).atZone(MarketTime.IST).toInstant();
-        Instant to = day.atTime(15, 30).atZone(MarketTime.IST).toInstant();
+        Instant to = day.atTime(ChartDay.end(day)).atZone(MarketTime.IST).toInstant();     // to the chart's end
         return jdbc.query("select (date_trunc('minute', recv_ts) at time zone '" + IST + "')::time m, "
                         + "(array_agg(price order by recv_ts, src_seq))[1] o, max(price) h, min(price) l, "
                         + "(array_agg(price order by recv_ts desc, src_seq desc))[1] c from md.index_tick "
@@ -191,13 +192,13 @@ class LevelsService {
                 underlying, java.sql.Timestamp.from(from), java.sql.Timestamp.from(to));
     }
 
-    /** Index minute bars from the stored one-minute history (bar days, archive days): 09:15-15:29. */
+    /** Index minute bars from the stored one-minute history (bar days, archive days): 09:15 to the chart end. */
     private static List<Bar> candleBars(JdbcTemplate jdbc, LocalDate day, String underlying) {
         return jdbc.query("select (bar_start at time zone '" + IST + "')::time, open, high, low, close from hist.candle "
                         + "where underlying = ? and kind = 'INDEX' and bar_start >= ? and bar_start < ? order by bar_start",
                 (rs, i) -> new Bar(rs.getObject(1, LocalTime.class), rs.getDouble(2), rs.getDouble(3), rs.getDouble(4),
                         rs.getDouble(5)),
-                underlying, ts(day, LocalTime.of(9, 15)), ts(day, LocalTime.of(15, 30)));
+                underlying, ts(day, LocalTime.of(9, 15)), ts(day, ChartDay.end(day)));
     }
 
     /** A previous session's range from the stored one-minute bars, newest first. */
@@ -404,7 +405,7 @@ class LevelsService {
         List<String> times = new ArrayList<>();
         List<Double> proxy = new ArrayList<>();
         List<Double> basis = new ArrayList<>();
-        java.sql.Timestamp from = ts(day, LocalTime.of(9, 15)), to = ts(day, LocalTime.of(15, 30));
+        java.sql.Timestamp from = ts(day, LocalTime.of(9, 15)), to = ts(day, ChartDay.end(day));
         String minute = "(date_trunc('minute', recv_ts) at time zone '" + IST + "')::time";
         // every part bounded by recv_ts: the tick tables are chunked by it (session_date alone scanned every chunk)
         jdbc.query("with near as (select min(expiry) e from md.future_tick where underlying = ? and session_date = ? and expiry >= ? "
@@ -435,6 +436,12 @@ class LevelsService {
      */
     static boolean complete(Map<String, Object> value, LocalDate day) {
         if (!(value.get("indexMinutes") instanceof Number n) || n.intValue() == 0) {
+            return false;
+        }
+        // read before its chart end had passed: a day kept to 15:30 before the end moved (7 and 8 Dec 2026, no "until"),
+        // or one computed while it was still today; days with a 15:30 end kept before "until" was recorded are as they were
+        if (!ChartDay.whole(day, value.get("until"))
+                && (value.containsKey("until") || ChartDay.end(day).isAfter(ChartDay.DEFAULT_END))) {
             return false;
         }
         if (day.isBefore(LocalDate.now(MarketTime.IST).minusDays(7))) {
@@ -481,8 +488,8 @@ class LevelsService {
                     times.add(rs.getString(1));
                     proxy.add(pv[0] / pv[1] - b);
                     basis.add(b);
-                }, underlying, day, ts(day, LocalTime.of(9, 15)), ts(day, LocalTime.of(15, 30)),
-                underlying, ts(day, LocalTime.of(9, 15)), ts(day, LocalTime.of(15, 30)));
+                }, underlying, day, ts(day, LocalTime.of(9, 15)), ts(day, ChartDay.end(day)),
+                underlying, ts(day, LocalTime.of(9, 15)), ts(day, ChartDay.end(day)));
         return smoothVwap(times, proxy, basis, BASIS_WINDOW);
     }
 

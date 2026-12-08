@@ -9,6 +9,7 @@ import { filled, LivePositions, LiveTradeList, tradeGroups } from "../components
 import { FactPanel, hasRead, MarketRead } from "../components/MarketCard";
 import { splitDecisionKey, storedScores, StrategyList, strategyShort } from "../components/strategies";
 import { IndexTape } from "../components/IndexTape";
+import { chartDayEnd } from "../components/chartView";
 import { SurgePanel, useChartExpanded, type DayNav } from "../components/SurgePanel";
 import { chartTrades, TradesTable } from "../components/TradesTable";
 import { PcrPanel } from "../components/PcrPanel";
@@ -173,9 +174,10 @@ function LiveDay({ underlying, s, nav, inspect, read, member }: { underlying: st
   // a replay has no manual buy: its button stays in the toolbar, greyed, saying so
   const unavailable: UnavailableWindow[] = s.mode === "PAPER_REPLAY" && MANUAL_INDICES.has(underlying) && manualShown
     ? [{ label: "buy", why: "not in a replay" }] : [];
-  // the closing auction comes forward in its own window (15:00-15:30); the rest of the day it waits under Details
+  // the closing auction comes forward in its own window (15:00 to the auction's end: 15:31 to 4 Dec 2026, 15:46 from
+  // 7 Dec with CAS 2.0; the cas fields are there only while it runs); the rest of the day it waits under Details
   const auctionNow = !!market?.cas && (market.cas.indicative !== undefined || market.cas.iepPressurePct !== undefined)
-    && market.time.slice(0, 5) >= "15:00" && market.time.slice(0, 5) <= "15:31";
+    && market.time.slice(0, 5) >= "15:00" && market.time.slice(0, 5) <= "15:46";
   /*
    * The index cockpit (user 2 Dec 2026: "Give me the best UI for this page"), no side column (user 3 Dec 2026: "I don't
    * want right panel ... make it full size on the screen"): the tape; the day's context ("keep the day context at the
@@ -232,7 +234,7 @@ function LiveDay({ underlying, s, nav, inspect, read, member }: { underlying: st
 }
 
 const istToday = () => new Date(Date.now() + 330 * 60_000).toISOString().slice(0, 10);
-const istClock = () => new Date(Date.now() + 330 * 60_000).toISOString().slice(11, 16);
+const istMinutes = () => { const d = new Date(Date.now() + 330 * 60_000); return d.getUTCHours() * 60 + d.getUTCMinutes(); };
 
 /** The day's context (expiry, gap, VIX, expected move, straddle, FII, shape) as one row of tiles, at the top of the page. */
 function DayContextPanel({ date, underlying, live, until }: { date: string; underlying: string; live?: boolean; until?: string }) {
@@ -292,8 +294,9 @@ function PastDay({ underlying, day, sessionId, nav, read, inspect, member }: { u
   ];
   return (
     <>
-      {/* today with no session: live (refreshing) only while the market is open; after it the tape reads "at the close" */}
-      <IndexTape underlying={underlying} date={day} live={day === istToday() && istClock() < "15:31"} />
+      {/* today with no session: live (refreshing) while the market is open and its closing auction runs (to 15:31 until
+          4 Dec 2026, 15:41 from 7 Dec: chartDayEnd), so the official close is read when it prints; after it, the close */}
+      <IndexTape underlying={underlying} date={day} live={day === istToday() && istMinutes() < chartDayEnd(day) + 1} />
       <div className="space-y-4">
         <DayContextPanel date={day} underlying={underlying} />
         <SurgePanel date={day} underlying={underlying} nav={nav} sessionId={read ? sessionId : undefined} percent={member} trades={chartTrades(trades, underlying, null, strategyShort, noSpot)}

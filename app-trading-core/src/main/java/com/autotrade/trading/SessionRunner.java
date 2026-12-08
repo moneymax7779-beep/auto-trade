@@ -406,7 +406,7 @@ class SessionRunner implements ApplicationRunner {
     private void startScheduler() throws Exception {
         TradingProperties.Trading t = properties.trading();
         calendar = new SessionClock(FeatureConfig.from(ThresholdConfig.load(Path.of(t.featuresFile())),
-                ThresholdConfig.load(Path.of(t.exchangeFile()))));
+                com.autotrade.features.config.ExchangeFiles.load(t.exchangeFile()).latest()));
         ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor(
                 runnable -> Thread.ofPlatform().name("session-scheduler").daemon(true).unstarted(runnable));
         scheduler.scheduleWithFixedDelay(safe(this::tick), 0, 20, TimeUnit.SECONDS);
@@ -599,7 +599,10 @@ class SessionRunner implements ApplicationRunner {
         List<ThresholdConfig> strategyFiles = t.strategyFileList().stream()
                 .map(file -> ThresholdConfig.load(Path.of(file))).toList();
         ThresholdConfig featuresFile = ThresholdConfig.load(Path.of(t.featuresFile()));
-        ThresholdConfig exchangeFile = ThresholdConfig.load(Path.of(t.exchangeFile()));
+        // the exchange file in force on this session's date (a replay of an older day keeps that day's timings); the
+        // holidays from the newest file, which carries the newest list (as the scheduler's calendar)
+        com.autotrade.features.config.ExchangeFiles exchangeFiles = com.autotrade.features.config.ExchangeFiles.load(t.exchangeFile());
+        ThresholdConfig exchangeFile = exchangeFiles.forSession(session);
         ThresholdConfig costsFile = ThresholdConfig.load(Path.of(t.costsFile()));
         // live execution L1: a signal-source session trades the virtual SIGNAL-1 account under signal-source.v1
         TradingProperties.SignalSource signal = properties.signalSource();
@@ -610,7 +613,7 @@ class SessionRunner implements ApplicationRunner {
         String account = signalSource ? signal.accountLabel() : t.account();
         ThresholdConfig riskFile = ThresholdConfig.load(Path.of(signalSource ? signal.riskFileOr() : t.riskFile()));
         FeatureConfig features = FeatureConfig.from(featuresFile, exchangeFile);
-        if (!new SessionClock(features).isTradingDay(session)) {
+        if (!new SessionClock(FeatureConfig.from(featuresFile, exchangeFiles.latest())).isTradingDay(session)) {
             log.warn("{} is not a trading day (weekend or exchange holiday); no session", session);
             return null;
         }
@@ -639,7 +642,12 @@ class SessionRunner implements ApplicationRunner {
         strategies.addAll(unique);
         Map<String, String> hashes = new LinkedHashMap<>();
         List<ThresholdConfig> files = new ArrayList<>(strategyFiles);
-        files.addAll(List.of(featuresFile, exchangeFile, costsFile, riskFile));
+        // every listed exchange file, not only the day's: a replay batch across a timing change (7 Dec 2026) is one run on
+        // the Sessions page (its runs are keyed by these configs); the day's file follows from its date and is logged
+        files.add(featuresFile);
+        files.addAll(exchangeFiles.all());
+        files.addAll(List.of(costsFile, riskFile));
+        log.info("session {}: exchange file {}", session, exchangeFile.sourceName());
         for (ThresholdConfig file : files) {
             hashes.put(file.sourceName(), file.contentHash());
         }
@@ -835,7 +843,9 @@ class SessionRunner implements ApplicationRunner {
                     timer.scheduleAtFixedRate(safe(() -> {
                         LocalTime now = ZonedDateTime.now(MarketTime.IST).toLocalTime();
                         Instant last = upstox.lastEventTime();
-                        boolean marketHours = now.isAfter(LocalTime.of(9, 16)) && now.isBefore(LocalTime.of(15, 39));
+                        // to a minute before the day's derivatives close (15:39 on v3 days, 15:44 from 7 Dec, CAS 2.0)
+                        boolean marketHours = now.isAfter(LocalTime.of(9, 16))
+                                && now.isBefore(features.derivativesClose().minusMinutes(1));
                         if (marketHours && (last == null || Duration.between(last, Instant.now()).toSeconds() > 60)) {
                             upstoxFailed.add(session);
                             upstox.fail("no market data for over 60 s (" + upstox.connection() + ")");

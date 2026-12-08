@@ -125,9 +125,11 @@ class SessionPanelsController {
         Structure s = structure(day, three);
         out.put("source", minutes.fromBars() ? "bars" : "ticks");
         out.put("candles", three.stream().map(b -> List.of(b.t().toString(), b.open(), b.high(), b.low(), b.close())).toList());
-        // the minute bars themselves (30 Nov 2026, the index chart's 1 / 5 / 15-minute candles), 09:15 to the close; a day
-        // not yet finished keeps its last minute, which may still be forming (the chart draws it as it moves)
-        out.put("minutes", minutes.bars().stream().filter(b -> !b.t().isBefore(OPEN) && b.t().isBefore(CLOSE))
+        // the minute bars themselves (30 Nov 2026, the index chart's 1 / 5 / 15-minute candles), 09:15 to the chart's end
+        // (15:30; 15:41 from 7 Dec 2026, the closing auction); a day not yet finished keeps its last minute, which may
+        // still be forming (the chart draws it as it moves). The 3-minute structure stays to 15:30, as ma-cross sees it.
+        LocalTime end = ChartDay.end(day);
+        out.put("minutes", minutes.bars().stream().filter(b -> !b.t().isBefore(OPEN) && b.t().isBefore(end))
                 .map(b -> List.of(b.t().toString(), b.open(), b.high(), b.low(), b.close())).toList());
         out.put("ema9", s.ema9());
         out.put("ema20", s.ema20());

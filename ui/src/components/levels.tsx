@@ -17,7 +17,7 @@ export interface LevelsData {
 
 export interface LevelToggles {
   prior: boolean; today: boolean; period: boolean; months: boolean; lines: boolean; maxPain: boolean; zones: "strong" | "all" | "off";
-  /** 15:10-15:30: the options' synthetic index and the closing auction's indicative close */
+  /** the closing auction (15:10-15:30 to 4 Dec 2026, 15:25-15:40 from 7 Dec): the options' synthetic index and the indicative close */
   auction: boolean;
 }
 const KEY = "chart-level-toggles";
@@ -30,12 +30,35 @@ const DEFAULT: LevelToggles = { prior: true, today: true, period: true, months: 
 export interface MaxPainData { date: string; underlying: string; expiry?: string; deferred?: boolean; series: [string, number, number][] }
 
 /**
- * /api/close-auction (user, 5 Nov 2026): every 15 s from 15:10, [time, synthetic index from the options, the auction's
- * indicative close, % of the index weight priced in the auction]; the 15:15 frozen value and the official close.
+ * /api/close-auction (user, 5 Nov 2026): every 15 s from the window's showFrom, [time, synthetic index from the options,
+ * the auction's indicative close, % of the index weight priced in the auction]; the frozen value and the official close.
+ * The window is the day's own (exchange file in force): freeze 15:15 and close 15:28-15:30 to 4 Dec 2026; freeze 15:30
+ * and close 15:38-15:40 from 7 Dec (CAS 2.0).
  */
+export interface CloseAuctionWindow {
+  from: string; showFrom: string; freeze: string; closeFrom: string; until: string;
+  /** when expiring index options stop at or before the freeze (from 7 Dec 2026: 15:30), that time */
+  expiringClose?: string | null;
+}
 export interface CloseAuctionData {
   date: string; underlying: string; expiry?: string | null; freeze?: number | null; close?: number | null; closeAt?: string | null;
-  basis?: number | null; weightsCovered?: number | null; deferred?: boolean; series: [string, number | null, number | null, number | null][];
+  basis?: number | null; weightsCovered?: number | null; deferred?: boolean; window?: CloseAuctionWindow;
+  /** the synthetic line ends here: on a CAS 2.0 expiry day without the next expiry captured, the expiring options stop */
+  optionsUntil?: string | null;
+  series: [string, number | null, number | null, number | null][];
+}
+
+/** The old (3 Aug-4 Dec 2026) window: an answer cached before the server sent its window. */
+const AUG_2026_WINDOW: CloseAuctionWindow = { from: "15:05:00", showFrom: "15:10:00", freeze: "15:15:00", closeFrom: "15:28:00",
+  until: "15:30:30", expiringClose: null };
+export const auctionWindow = (d: CloseAuctionData | undefined): CloseAuctionWindow => d?.window ?? AUG_2026_WINDOW;
+
+/** "HH:MM:SS" moved by {@code secs}. */
+export function shiftTime(t: string, secs: number): string {
+  const [h, m, s] = t.split(":").map(Number);
+  const x = h * 3600 + m * 60 + (s || 0) + secs;
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${p(Math.floor(x / 3600))}:${p(Math.floor((x % 3600) / 60))}:${p(x % 60)}`;
 }
 
 /** Distinct from the price line (blue) and from each other; plain hex so both chart kinds can use them. */
@@ -165,7 +188,7 @@ export function LevelTogglesBar({ toggles, onChange }: { toggles: LevelToggles; 
       </button>
       <button type="button" aria-pressed={toggles.auction} className={chip(toggles.auction)}
         onClick={() => onChange({ ...toggles, auction: !toggles.auction })}
-        title="15:10-15:30, while the index is frozen for the closing auction: the options' synthetic index (strike + call − put, dashed; where the options trade, not the close) and from 15:27 the auction's indicative close from each stock's indicative price (solid; usually within about 10 NIFTY points of the close at 15:28, far off on some expiry days)">
+        title="while the index is frozen for the closing auction (15:15-15:30 to 4 Dec 2026; 15:30-15:40 from 7 Dec, CAS 2.0): the options' synthetic index (strike + call − put, dashed; where the options trade, not the close; from 7 Dec on an expiry day the next expiry's if captured, else the expiring one's until it stops at 15:30) and in the last three minutes the auction's indicative close from each stock's indicative price (solid; in the old auction usually within about 10 NIFTY points of the close two minutes before it, far off on some expiry days; not yet measured for CAS 2.0)">
         <i className="mr-1.5 inline-block h-0.5 w-3 align-middle" style={{ background: LEVEL_COLORS.synthetic }} />synthetic
         <i className="mx-1.5 inline-block h-0.5 w-3 align-middle" style={{ background: LEVEL_COLORS.auction }} />auction
       </button>

@@ -101,7 +101,8 @@ final class ShadowRunner {
         TradingProperties.Trading t = properties.trading();
         List<ThresholdConfig> strategyFiles = files.stream().map(file -> ThresholdConfig.load(Path.of(file))).toList();
         ThresholdConfig featuresFile = ThresholdConfig.load(Path.of(t.featuresFile()));
-        ThresholdConfig exchangeFile = ThresholdConfig.load(Path.of(t.exchangeFile()));
+        com.autotrade.features.config.ExchangeFiles exchangeFiles = com.autotrade.features.config.ExchangeFiles.load(t.exchangeFile());
+        ThresholdConfig exchangeFile = exchangeFiles.forSession(session);
         ThresholdConfig costsFile = ThresholdConfig.load(Path.of(t.costsFile()));
         ThresholdConfig riskFile = ThresholdConfig.load(Path.of(t.riskFile()));
         FeatureConfig features = FeatureConfig.from(featuresFile, exchangeFile);
@@ -111,7 +112,9 @@ final class ShadowRunner {
             strategies.add(Strategies.create(file));
         }
         List<ThresholdConfig> all = new ArrayList<>(strategyFiles);
-        all.addAll(List.of(featuresFile, exchangeFile, costsFile, riskFile));
+        all.add(featuresFile);
+        all.addAll(exchangeFiles.all());                     // every listed file (one run identity), as SessionRunner
+        all.addAll(List.of(costsFile, riskFile));
         for (ThresholdConfig file : all) {
             hashes.put(file.sourceName(), file.contentHash());
         }

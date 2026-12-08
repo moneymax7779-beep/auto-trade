@@ -41,21 +41,120 @@ import com.autotrade.core.time.MarketTime;
  * </ul>
  * Plus the frozen 15:15 value and the official close (the index's final print) with its time. Display only. A finished
  * day is kept in md.chart_day_cache; an earlier day not kept is read only outside market hours.
+ *
+ * <p>The times above are the 3 Aug-4 Dec 2026 auction. From 7 Dec 2026 (SEBI CAS 2.0) the index runs to 15:30, the
+ * auction is 15:30-15:40 with the close printed in its last two minutes, and expiring index options stop at 15:30. So
+ * the window is read per day from the exchange file in force ({@link Window#of}): freeze = {@code cas.start}, the close
+ * from {@code cas.limit_only_end} less {@code cas.random_close_window_min}. When expiring contracts stop at the freeze
+ * (v4: 15:30), an expiry day's synthetic line uses the next expiry if the capture holds it, else the expiring one only
+ * up to its close: the own capture subscribes only the nearest expiry, so on 8 Dec 2026 (NIFTY expiry) it held the
+ * expiring contract alone, quoted (not traded) to 15:40. The 24-day accuracy figures above are for the old auction only.
  */
 @RestController
 class CloseAuctionController {
 
-    static final LocalTime FROM = LocalTime.of(15, 5), FREEZE = LocalTime.of(15, 15), SHOW_FROM = LocalTime.of(15, 10),
-            CLOSE_FROM = LocalTime.of(15, 28), UNTIL = LocalTime.of(15, 30, 30);
     static final int STEP = 15;
-    static final int BUCKETS = (int) (java.time.Duration.between(FROM, UNTIL).toSeconds() / STEP);   // 102
-    static final int FREEZE_BUCKET = (int) (java.time.Duration.between(FROM, FREEZE).toSeconds() / STEP);
-    static final int SHOW_BUCKET = (int) (java.time.Duration.between(FROM, SHOW_FROM).toSeconds() / STEP);
-    /** Strikes either side of the 15:15 price the synthetic forward uses. */
+
+    /**
+     * One day's auction window: the index frozen from {@code freeze}; lines read from {@code freeze} − 10 min and shown
+     * from {@code freeze} − 5 min; the close looked for from {@code closeFrom}; reads end at {@code until}. The forward's
+     * premium is measured before the freeze and the constituents' reference prices from {@code freeze} − 15 min.
+     */
+    record Window(LocalTime freeze, LocalTime closeFrom, LocalTime until, LocalTime expiringClose) {
+
+        /** 3 Aug-4 Dec 2026 (nse-bse-sessions v3): frozen 15:15, close 15:28-15:30, expiring options trade through it. */
+        static final Window CAS_AUG_2026 = new Window(LocalTime.of(15, 15), LocalTime.of(15, 28), LocalTime.of(15, 30, 30), null);
+
+        /** From an exchange file's {@code cas} block (and {@code normal.expiring_index_derivatives_close}, if any). */
+        static Window of(com.autotrade.config.ThresholdConfig exchange) {
+            LocalTime freeze = exchange.getTime("cas.start");
+            LocalTime limitEnd = exchange.getTime("cas.limit_only_end");
+            int random = exchange.has("cas.random_close_window_min") ? exchange.getInt("cas.random_close_window_min") : 2;
+            // the expiring contracts' close, when it comes at or before the freeze (they have no trades in the auction)
+            LocalTime expiring = exchange.has("normal.expiring_index_derivatives_close")
+                    ? exchange.getTime("normal.expiring_index_derivatives_close") : null;
+            return new Window(freeze, limitEnd.minusMinutes(random), limitEnd.plusSeconds(30),
+                    expiring != null && !expiring.isAfter(freeze) ? expiring : null);
+        }
+
+        /**
+         * The options the synthetic line reads, from the expiries quoted before the window (nearest first): the nearest;
+         * on its expiry day, when it stops at the freeze, the next one if captured, else the nearest to its close.
+         */
+        Options options(LocalDate day, List<LocalDate> quoted) {
+            if (quoted.isEmpty()) {
+                return null;
+            }
+            LocalDate nearest = quoted.getFirst();
+            if (expiringClose == null || !nearest.equals(day)) {
+                return new Options(nearest, until);
+            }
+            return quoted.size() > 1 ? new Options(quoted.get(1), until) : new Options(nearest, expiringClose);
+        }
+
+        LocalTime from() {
+            return freeze.minusMinutes(10);
+        }
+
+        LocalTime showFrom() {
+            return freeze.minusMinutes(5);
+        }
+
+        LocalTime refFrom() {
+            return freeze.minusMinutes(15);
+        }
+
+        int buckets() {
+            return index(until);
+        }
+
+        int freezeBucket() {
+            return index(freeze);
+        }
+
+        int showBucket() {
+            return index(showFrom());
+        }
+
+        private int index(LocalTime t) {
+            return (int) (java.time.Duration.between(from(), t).toSeconds() / STEP);
+        }
+
+        String time(int bucket) {
+            LocalTime t = from().plusSeconds((long) bucket * STEP);
+            return t.toString().length() == 5 ? t + ":00" : t.toString();
+        }
+
+        int bucket(LocalDate day, Timestamp t) {
+            return (int) Math.floorDiv(java.time.Duration.between(day.atTime(from()).atZone(MarketTime.IST).toInstant(),
+                    t.toInstant()).toSeconds(), STEP);
+        }
+
+        Map<String, Object> toJson() {
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("from", hms(from()));
+            out.put("showFrom", hms(showFrom()));
+            out.put("freeze", hms(freeze));
+            out.put("closeFrom", hms(closeFrom));
+            out.put("until", hms(until));
+            out.put("expiringClose", expiringClose == null ? null : hms(expiringClose));
+            return out;
+        }
+
+        private static String hms(LocalTime t) {
+            return t.withNano(0).toString().length() == 5 ? t + ":00" : t.withNano(0).toString();
+        }
+    }
+
+    /** The synthetic line's options: their expiry, read until {@code until} (the window's end, or the expiring close). */
+    record Options(LocalDate expiry, LocalTime until) {
+    }
+
+    /** Strikes either side of the frozen price the synthetic forward uses. */
     static final int NEAR = 2;
     /** BSE contracts' instrument tokens are 2,000,000,000 plus the scrip code the SENSEX weights file uses. */
     private static final long BSE_TOKEN_BASE = 2_000_000_000L;
-    static final String KIND = "close-auction-v2";
+    static final String KIND = "close-auction-v3";   // v3: the window per day (CAS 2.0, 7 Dec 2026)
 
     private final JdbcTemplate jdbc;
     private final ChartDb db;
@@ -70,6 +169,21 @@ class CloseAuctionController {
         this.db = db;
         this.jdbc = db.jdbc();
         this.market = market;
+    }
+
+    private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(CloseAuctionController.class);
+    private final java.util.concurrent.atomic.AtomicBoolean warnedNoExchange = new java.util.concurrent.atomic.AtomicBoolean();
+
+    /** The day's window from the exchange file in force; without the files, the Aug 2026 window (logged). */
+    Window window(LocalDate day) {
+        com.autotrade.config.ThresholdConfig exchange = market.exchangeFor(day);
+        if (exchange == null) {
+            if (warnedNoExchange.compareAndSet(false, true)) {          // once: the page asks every 15-30 s
+                log.warn("close auction: no exchange files loaded, every day uses the Aug 2026 window (wrong from 7 Dec 2026)");
+            }
+            return Window.CAS_AUG_2026;
+        }
+        return Window.of(exchange);
     }
 
     @GetMapping("/api/close-auction")
@@ -115,29 +229,35 @@ class CloseAuctionController {
         return org.springframework.http.ResponseEntity.badRequest().body(Map.of("error", "bad date: " + e.getParsedString()));
     }
 
-    /** The day's ticks from 15:00 to 15:31 (index, five strikes' quotes, constituents, auction), into {@link #build}. */
-    private Map<String, Object> read(LocalDate day, String u) {
-        Timestamp from = ts(day, FROM), until = ts(day, UNTIL), freezeAt = ts(day, FREEZE), refFrom = ts(day, LocalTime.of(15, 0));
-        double[] index = nan(BUCKETS);
+    /** The day's ticks over its window (index, five strikes' quotes, constituents, auction), into {@link #build}. */
+    Map<String, Object> read(LocalDate day, String u) {                // package-private: CloseAuctionIT
+        Window win = window(day);
+        int buckets = win.buckets();
+        Timestamp from = ts(day, win.from()), until = ts(day, win.until()), freezeAt = ts(day, win.freeze()),
+                refFrom = ts(day, win.refFrom());
+        double[] index = nan(buckets);
         jdbc.query("select time_bucket('15 seconds', recv_ts) b, last(price, recv_ts) from md.index_tick where session_date = ? "
                 + "and underlying = ? and recv_ts >= ? and recv_ts < ? and price > 0 group by 1",
-                rs -> { put(index, bucket(day, rs.getTimestamp(1)), rs.getDouble(2)); }, day, u, from, until);
-        // the value the index holds while frozen: its last print up to a minute after 15:15 (the 15:15 value is published a
-        // second or two after 15:15)
+                rs -> { put(index, win.bucket(day, rs.getTimestamp(1)), rs.getDouble(2)); }, day, u, from, until);
+        // the value the index holds while frozen: its last print up to a minute after the freeze (the freeze value is
+        // published a second or two after it)
         List<Double> frozen = jdbc.queryForList("select last(price, recv_ts) from md.index_tick where session_date = ? "
                 + "and underlying = ? and recv_ts >= ? and recv_ts < ? and price > 0", Double.class, day, u, refFrom,
-                ts(day, FREEZE.plusMinutes(1)));
+                ts(day, win.freeze().plusMinutes(1)));
         double freeze = frozen.isEmpty() || frozen.getFirst() == null ? Double.NaN : frozen.getFirst();
-        // the close: the index's final value, from the moment it took that value after 15:28. Until the auction's result
-        // prints, the index still repeats its frozen 15:15 value, which is not the close (code review 5 Nov 2026); a close
+        // the close: the index's final value, from the moment it took that value after closeFrom. Until the auction's
+        // result prints, the index still repeats its frozen value, which is not the close (code review 5 Nov 2026); a close
         // equal to the frozen value is known only once the day is over
         double close = Double.NaN;
-        Instant closeAt = null, lastPrint = null;
+        Instant closeAt = null, lastPrint = null, firstPrint = null;
         for (Map<String, Object> r : jdbc.queryForList("select recv_ts, price from md.index_tick where session_date = ? "
                 + "and underlying = ? and recv_ts >= ? and recv_ts < ? and price > 0 order by recv_ts", day, u,
-                ts(day, CLOSE_FROM), ts(day, LocalTime.of(16, 0)))) {
+                ts(day, win.closeFrom()), ts(day, LocalTime.of(16, 0)))) {
             double p = ((Number) r.get("price")).doubleValue();
             lastPrint = ((Timestamp) r.get("recv_ts")).toInstant();
+            if (firstPrint == null) {
+                firstPrint = lastPrint;
+            }
             if (Double.isNaN(close) && p == freeze) {
                 continue;
             }
@@ -147,15 +267,19 @@ class CloseAuctionController {
             }
         }
         if (closeAt == null && lastPrint != null && !Double.isNaN(freeze) && ChartDb.finished(day)) {
+            // the close equals the frozen value: it came in the close window, not at the day's last print (up to 15:59)
             close = freeze;
-            closeAt = lastPrint;
+            closeAt = firstPrint;
         }
-        // the synthetic forward: the five strikes nearest the 15:15 price, of the nearest expiry
-        double[] forward = nan(BUCKETS);
-        List<LocalDate> expiries = jdbc.query("select min(expiry) from md.option_tick where session_date = ? and underlying = ? "
-                + "and expiry >= ? and recv_ts >= ? and recv_ts < ?", (rs, n) -> rs.getObject(1, LocalDate.class),
+        // the synthetic forward: the five strikes nearest the frozen price, of the expiry Window#options picks (the two
+        // nearest quoted before the window are enough)
+        double[] forward = nan(buckets);
+        List<LocalDate> quoted = jdbc.query("select distinct expiry from md.option_tick where session_date = ? and underlying = ? "
+                + "and expiry >= ? and recv_ts >= ? and recv_ts < ? order by 1 limit 2", (rs, n) -> rs.getObject(1, LocalDate.class),
                 day, u, day, refFrom, from);
-        LocalDate expiry = expiries.isEmpty() ? null : expiries.getFirst();
+        Options options = win.options(day, quoted);
+        LocalDate expiry = options == null ? null : options.expiry();
+        Timestamp optionsUntil = options == null ? until : ts(day, options.until());
         if (expiry != null && !Double.isNaN(freeze)) {
             List<Double> ks = jdbc.queryForList("select distinct strike from md.option_tick where session_date = ? and underlying = ? "
                     + "and expiry = ? and recv_ts >= ? and recv_ts < ? order by 1", Double.class, day, u, expiry, refFrom, from);
@@ -167,13 +291,15 @@ class CloseAuctionController {
                         + "and recv_ts >= ? and recv_ts < ? and bid_px[1] > 0 and ask_px[1] > 0 group by 1, 2, 3",
                         rs -> {
                             Map<Double, double[]> side = "PE".equals(rs.getString(3)) ? puts : calls;
-                            put(side.computeIfAbsent(rs.getDouble(2), k -> nan(BUCKETS)), bucket(day, rs.getTimestamp(1)), rs.getDouble(4));
-                        }, day, u, expiry, near.getFirst(), near.getLast(), from, until);
+                            put(side.computeIfAbsent(rs.getDouble(2), k -> nan(buckets)), win.bucket(day, rs.getTimestamp(1)), rs.getDouble(4));
+                        }, day, u, expiry, near.getFirst(), near.getLast(), from, optionsUntil);
             }
-            double[] f = forward(calls, puts);
-            System.arraycopy(f, 0, forward, 0, BUCKETS);
+            double[] f = forward(buckets, calls, puts);
+            // nothing after the options stop (the forward carries mids on: it would draw a flat line to the window's end)
+            int stop = Math.min(buckets, Math.max(0, win.bucket(day, optionsUntil)));
+            System.arraycopy(f, 0, forward, 0, stop);
         }
-        // the auction: each constituent's last price before 15:15 and its indicative price from 15:15 (banks are captured
+        // the auction: each constituent's last price before the freeze and its indicative price from it (banks are captured
         // under BANKNIFTY too, so every index's rows are read)
         Map<String, Double> w = weights.weights(u, day);
         Map<String, Double> p0 = new HashMap<>();
@@ -192,11 +318,11 @@ class CloseAuctionController {
                     rs -> {
                         String key = key(w, rs.getString(2), rs.getLong(3));
                         if (key != null) {
-                            put(iep.computeIfAbsent(key, k -> nan(BUCKETS)), bucket(day, rs.getTimestamp(1)), rs.getDouble(4));
+                            put(iep.computeIfAbsent(key, k -> nan(buckets)), win.bucket(day, rs.getTimestamp(1)), rs.getDouble(4));
                         }
                     }, day, freezeAt, until);
         }
-        Map<String, Object> out = build(index, forward, freeze, w, p0, iep);
+        Map<String, Object> out = build(win, index, forward, freeze, w, p0, iep);
         Map<String, Object> head = new LinkedHashMap<>();
         head.put("date", day.toString());
         head.put("underlying", u);
@@ -205,24 +331,29 @@ class CloseAuctionController {
         head.put("close", closeAt == null ? null : close);
         head.put("closeAt", closeAt == null ? null : closeAt.atZone(MarketTime.IST).toLocalTime().withNano(0).toString());
         head.put("stepSeconds", STEP);
+        head.put("window", win.toJson());
+        // set when the synthetic line ends early: the expiring options it reads stopped (CAS 2.0 expiry day)
+        head.put("optionsUntil", options == null || !options.until().isBefore(win.until()) ? null
+                : options.until().toString().length() == 5 ? options.until() + ":00" : options.until().toString());
         head.putAll(out);
         return head;
     }
 
     /**
      * The two lines from the per-bucket inputs: [time, synthetic, indicative, share of the index weight with an
-     * indicative price (%)] from 15:10, and the forward's premium over the index ({@code basis}).
+     * indicative price (%)] from the window's showFrom, and the forward's premium over the index ({@code basis}).
      */
-    static Map<String, Object> build(double[] index, double[] forward, double freeze, Map<String, Double> weights,
+    static Map<String, Object> build(Window win, double[] index, double[] forward, double freeze, Map<String, Double> weights,
                                      Map<String, Double> p0, Map<String, double[]> iep) {
+        int buckets = win.buckets(), freezeBucket = win.freezeBucket();
         List<Double> gaps = new ArrayList<>();
-        for (int b = 0; b < FREEZE_BUCKET; b++) {
+        for (int b = 0; b < freezeBucket; b++) {
             if (!Double.isNaN(forward[b]) && !Double.isNaN(index[b])) {
                 gaps.add(forward[b] - index[b]);
             }
         }
         double basis = median(gaps);
-        // the constituents that count: a weight and a price before 15:15
+        // the constituents that count: a weight and a price before the freeze
         double totalWeight = 0;
         for (Map.Entry<String, Double> e : weights.entrySet()) {
             if (p0.containsKey(e.getKey())) {
@@ -231,7 +362,7 @@ class CloseAuctionController {
         }
         Map<String, Double> lastIep = new HashMap<>();
         List<Object> series = new ArrayList<>();
-        for (int b = SHOW_BUCKET; b < BUCKETS; b++) {
+        for (int b = win.showBucket(); b < buckets; b++) {
             double synthetic = Double.isNaN(basis) || Double.isNaN(forward[b]) ? Double.NaN : forward[b] - basis;
             for (Map.Entry<String, double[]> e : iep.entrySet()) {
                 if (!Double.isNaN(e.getValue()[b])) {
@@ -239,7 +370,7 @@ class CloseAuctionController {
                 }
             }
             double indicative = Double.NaN, covered = 0;
-            if (b >= FREEZE_BUCKET && !lastIep.isEmpty() && totalWeight > 0 && !Double.isNaN(freeze)) {
+            if (b >= freezeBucket && !lastIep.isEmpty() && totalWeight > 0 && !Double.isNaN(freeze)) {
                 double sum = 0;
                 for (Map.Entry<String, Double> e : weights.entrySet()) {
                     Double ref = p0.get(e.getKey());
@@ -253,7 +384,7 @@ class CloseAuctionController {
                 indicative = freeze * sum / totalWeight;
             }
             if (!Double.isNaN(synthetic) || !Double.isNaN(indicative)) {
-                series.add(Arrays.asList(time(b), round(synthetic), round(indicative),
+                series.add(Arrays.asList(win.time(b), round(synthetic), round(indicative),
                         Double.isNaN(indicative) ? null : Math.round(1000 * covered / totalWeight) / 10.0));
             }
         }
@@ -265,10 +396,10 @@ class CloseAuctionController {
     }
 
     /** Per bucket, the median over strikes quoted on both sides of strike + call mid − put mid (mids carried forward). */
-    static double[] forward(Map<Double, double[]> calls, Map<Double, double[]> puts) {
-        double[] out = nan(BUCKETS);
+    static double[] forward(int buckets, Map<Double, double[]> calls, Map<Double, double[]> puts) {
+        double[] out = nan(buckets);
         Map<Double, Double> callNow = new HashMap<>(), putNow = new HashMap<>();
-        for (int b = 0; b < BUCKETS; b++) {
+        for (int b = 0; b < buckets; b++) {
             for (Map.Entry<Double, double[]> e : calls.entrySet()) {
                 if (!Double.isNaN(e.getValue()[b])) {
                     callNow.put(e.getKey(), e.getValue()[b]);
@@ -325,16 +456,6 @@ class CloseAuctionController {
         }
         double[] v = values.stream().mapToDouble(Double::doubleValue).sorted().toArray();
         return v.length % 2 == 1 ? v[v.length / 2] : (v[v.length / 2 - 1] + v[v.length / 2]) / 2;
-    }
-
-    static String time(int bucket) {
-        return FROM.plusSeconds((long) bucket * STEP).toString().length() == 5 ? FROM.plusSeconds((long) bucket * STEP) + ":00"
-                : FROM.plusSeconds((long) bucket * STEP).toString();
-    }
-
-    private static int bucket(LocalDate day, Timestamp t) {
-        return (int) Math.floorDiv(java.time.Duration.between(day.atTime(FROM).atZone(MarketTime.IST).toInstant(), t.toInstant())
-                .toSeconds(), STEP);
     }
 
     private static void put(double[] a, int i, double v) {

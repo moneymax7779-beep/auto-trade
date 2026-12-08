@@ -3,6 +3,21 @@ import { useSyncExternalStore } from "react";
 /** The visible minutes of a surge chart (minutes since midnight IST). */
 export interface View { a: number; b: number }
 
+/**
+ * The minute a day's charts end (minutes since midnight IST), shared by the price chart, the OI tape and the session
+ * page so a linked window means the same on each. To 4 Dec 2026 the index froze at 15:15 and the auction's close printed
+ * by 15:30: 15:30. From 7 Dec (CAS 2.0) the index trades to 15:30 and the auction runs 15:30-15:40 with the close
+ * printed in its last two minutes: 15:41, so the auction lines and the close fit. One row per exchange file whose
+ * auction ends after 15:30 (config/exchange, by effective_from); ExchangeChartEndTest checks this table against them.
+ */
+const CHART_ENDS: [from: string, end: number][] = [["2026-12-07", 15 * 60 + 41]];
+export const CHART_DAY_START = 9 * 60 + 15;
+export function chartDayEnd(date: string | undefined): number {
+  let end = 15 * 60 + 30;
+  for (const [from, e] of CHART_ENDS) if (date != null && date >= from) end = e;
+  return end;
+}
+
 const LINK_KEY = "chart-link-time";
 const views = new Map<string, View>();
 const listeners = new Set<() => void>();
