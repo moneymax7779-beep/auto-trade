@@ -790,6 +790,7 @@ class SessionRunner implements ApplicationRunner {
         // review 16 Nov 2026 (D9): the engine was started before the steps below; one that threw (the signal source, the
         // snapshot run) left its sync thread running, and the retry started a second engine beside it
         boolean workerStarted = false;
+        RegimeWriter regimeToClose = null;                   // closed below if the session never starts
         ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor();
         // 23 Nov 2026: the capture is flushed on its own thread every CAPTURE_FLUSH (was every 5 s on the heartbeat's
         // timer). LIVE Kotak, Upstox and Groww orders are priced from these rows (CapturedQuotes); at 5 s a Kotak entry
@@ -869,6 +870,15 @@ class SessionRunner implements ApplicationRunner {
             }
             SnapshotWriter snapshotWriter = snapshots;
             Long snapshotRunId = snapshotRun;
+            // Regime Phase 0 (docs/REGIME-PHASE0.md): observational regime snapshots, off unless asked for
+            RegimeWriter regimeWriter = null;
+            if (regimeSnapshotsOn()) {
+                regimeWriter = new RegimeWriter(target);
+                regimeToClose = regimeWriter;
+                trading.recordRegime(regimeWriter);
+                log.info("regime snapshots on (Phase 0: observed only, no decision reads them)");
+            }
+            RegimeWriter regimeOut = regimeWriter;
             SessionHistory cachedHistory = history;
             Thread worker = Thread.ofPlatform().name("trading-session-" + session).start(() -> {
                 Map<String, Object> summary;
@@ -896,6 +906,13 @@ class SessionRunner implements ApplicationRunner {
                         log.warn("live snapshot run not finalised: {}", e.getMessage());
                     }
                 }
+                if (regimeOut != null) {
+                    try {
+                        regimeOut.close();
+                    } catch (RuntimeException e) {
+                        log.warn("regime writer not closed: {}", e.toString());
+                    }
+                }
                 if (upstoxFeedUsed && "FAILED".equals(trading.status().get("status"))) {
                     upstoxFailed.add(session);
                 }
@@ -915,6 +932,9 @@ class SessionRunner implements ApplicationRunner {
                 if (chartOrders != null) {
                     chartOrders.close();
                 }
+                if (regimeToClose != null) {
+                    regimeToClose.close();
+                }
                 timer.shutdownNow();                             // its heartbeat and snapshot flush, too
                 captureTimer.shutdownNow();
                 if (signalFeed != null) {
@@ -925,6 +945,11 @@ class SessionRunner implements ApplicationRunner {
                 }
             }
         }
+    }
+
+    /** Regime Phase 0 (docs/REGIME-PHASE0.md): autotrade.trading.regime-snapshots, off unless set to true. */
+    private boolean regimeSnapshotsOn() {
+        return context.getEnvironment().getProperty("autotrade.trading.regime-snapshots", Boolean.class, false);
     }
 
     /** The owner's tenant of the signal source (its chart-line kill stops the lines), null when there is none. */
@@ -982,6 +1007,11 @@ class SessionRunner implements ApplicationRunner {
         long copyGroup = accounts.ensureCopyGroup(tenant, signal.copyGroupName(), signalAccount);
         signalSession.publishSignals(new SignalRecorder(new com.autotrade.execution.SignalDecisionStore(target), copyGroup,
                 risk.startingCapital(), strategies.stream().map(StrategyFactory::id).toList()));
+        // Regime Phase 0: the signal source links its own candidates (its own rows, its own writer and lifecycle)
+        RegimeWriter signalRegime = regimeSnapshotsOn() ? new RegimeWriter(target) : null;
+        if (signalRegime != null) {
+            signalSession.recordRegime(signalRegime);
+        }
         ScheduledExecutorService signalTimer = Executors.newSingleThreadScheduledExecutor();
         if (!replay) {
             signalTimer.scheduleAtFixedRate(safe(signalSession::heartbeat), 1, 1, TimeUnit.SECONDS);
@@ -999,6 +1029,9 @@ class SessionRunner implements ApplicationRunner {
                 log.error("signal source failed (the session continues): {}", e.getMessage());
             } finally {
                 signalTimer.shutdownNow();
+                if (signalRegime != null) {
+                    signalRegime.close();
+                }
                 if (feed.failure() != null) {
                     failure = feed.failure();
                     log.error("signal source stopped: {}", feed.failure());

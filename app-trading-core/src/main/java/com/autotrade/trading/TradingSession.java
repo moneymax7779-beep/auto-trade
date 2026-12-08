@@ -145,6 +145,10 @@ public final class TradingSession {
     /** The charts' live push (LiveTicks): every index tick, handed on as it arrives; null when none. */
     private volatile java.util.function.Consumer<com.autotrade.core.event.IndexTick> indexTap;
     private final Map<String, FeatureSnapshot> lastSnapshots = new LinkedHashMap<>();
+    /** Regime Phase 0 (docs/REGIME-PHASE0.md): observed only, never read by any decision; null = off. */
+    private volatile RegimeWriter regimeWriter;
+    private final Map<String, com.autotrade.features.regime.RegimeTracker> regimeTrackers = new java.util.HashMap<>();
+    private final Map<String, Instant> regimeAt = new java.util.concurrent.ConcurrentHashMap<>();
     private SignalRecorder signals;                       // live execution L1: only on the signal-source session
     /** V35: the strategies the owner turned OFF (none unless {@link #strategySwitch} attached a reader: live sessions). */
     private volatile Supplier<Set<String>> switchedOff = Set::of;
@@ -330,6 +334,14 @@ public final class TradingSession {
     /** Saves every feature snapshot (the live decision evidence, and later IV history) through {@code writer}. */
     public void recordSnapshots(com.autotrade.md.store.SnapshotWriter writer) {
         this.snapshotWriter = writer;
+    }
+
+    /**
+     * Regime Phase 0 (docs/REGIME-PHASE0.md): one regime snapshot a minute per underlying through {@code writer}, and each
+     * candidate row names the one it was decided under. Observational: no decision, size, risk check or order reads it.
+     */
+    void recordRegime(RegimeWriter writer) {
+        this.regimeWriter = writer;
     }
 
     /**
@@ -546,6 +558,7 @@ public final class TradingSession {
         LocalTime time = snapshot.time().atZone(MarketTime.IST).toLocalTime();
         lastSpot.put(underlying, snapshot.spot());
         lastSnapshots.put(underlying, snapshot);
+        observeRegime(underlying, snapshot);
         LiveChartLines lines = liveLines;
         if (lines != null) {
             try {                                            // D7: after 15:15 the lines follow the synthetic index
@@ -585,6 +598,25 @@ public final class TradingSession {
         }
         if (squareOff && !oms.livePositions().isEmpty()) {
             squareOff("SQUARE_OFF");
+        }
+    }
+
+    /** Regime Phase 0: observe only; a failure is logged and never reaches the decisions below it. */
+    private void observeRegime(String underlying, FeatureSnapshot snapshot) {
+        RegimeWriter writer = regimeWriter;
+        if (writer == null) {
+            return;
+        }
+        try {
+            com.autotrade.features.regime.RegimeSnapshot regime = regimeTrackers
+                    .computeIfAbsent(underlying, com.autotrade.features.regime.RegimeTracker::new).onSnapshot(snapshot);
+            if (regime != null) {
+                regimeAt.put(underlying, regime.obsTime());
+                writer.add(sessionId, regime);
+            }
+        } catch (RuntimeException e) {
+            regimeAt.remove(underlying);                     // never link a candidate to an older minute's state
+            log.warn("regime snapshot not taken ({}): {}", underlying, e.toString());
         }
     }
 
@@ -898,7 +930,8 @@ public final class TradingSession {
             SideView side = intent.side() == null ? null : intent.side() == OptionSide.CE ? decision.ce() : decision.pe();
             store.candidate(sessionId, strategyId, underlying, snapshot.time(), intent.action().name(),
                     intent.side() == null ? null : intent.side().name(), intent.reason(), approved,
-                    approved ? null : refusal, snapshot.spot(), CandidateContext.of(snapshot, side, lastSnapshots));
+                    approved ? null : refusal, snapshot.spot(), CandidateContext.of(snapshot, side, lastSnapshots),
+                    regimeWriter == null ? null : regimeAt.get(underlying));
         } catch (RuntimeException e) {
             log.warn("candidate not recorded ({} {} {}): {}", strategyId, underlying, intent.action(), e.getMessage());
         }
