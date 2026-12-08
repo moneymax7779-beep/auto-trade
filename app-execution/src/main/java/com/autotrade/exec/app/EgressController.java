@@ -139,8 +139,9 @@ class EgressController {
         return switch (broker) {
             case KOTAK_NEO -> "Kotak Neo: the Trade API section of your Kotak Neo account (static IP, primary)";
             case ZERODHA -> "Zerodha: your app on the Kite Connect developer console (IP whitelist)";
-            case UPSTOX -> "Upstox: your app on the Upstox developer console (static IP; changing it logs every session "
-                    + "out)";
+            // review 8 Dec 2026: Upstox keeps the static IP per user (every app of the user), one change a week
+            case UPSTOX -> "Upstox: the static IP on the Upstox developer console (it is your Upstox user's, for every app "
+                    + "of yours; one change a week; changing it logs every session of that user out)";
             case GROWW -> "Groww: the Trade API keys page (whitelisted IPs)";
             default -> "";
         };

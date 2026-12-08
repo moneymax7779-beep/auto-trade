@@ -56,7 +56,10 @@ import tools.jackson.databind.node.ObjectNode;
  *       wait.</li>
  *   <li><b>Books</b>: {@link #poll()} pulls the order book (the truth) and emits an {@link OrderUpdate} for each change of
  *       status or filled quantity; a repeated or older report changes nothing. Positions are those of the configured
- *       product only.</li>
+ *       product only. A real Upstox's order book and order-history look-ups are read at most once per
+ *       {@link #BOOK_EVERY}, shared by the user's gateways (Upstox's read limits; review 8 Dec 2026).</li>
+ *   <li><b>Session hours</b>: a place that would reach Upstox is refused, nothing sent, outside 09:15-15:30 IST on a
+ *       weekday (Upstox infers an after-market order from the time; review 8 Dec 2026).</li>
  *   <li><b>Quotes</b>: Upstox's quote API is not called in this build. {@link #quote} answers from the supplied quote
  *       source (the simulator's book in STORED DRY_RUN and tests; our own live capture when reading the real broker),
  *       and without one refuses with a {@link BrokerException}, which the venue treats as no quote: no order is sent.</li>
@@ -95,6 +98,49 @@ public final class UpstoxGateway implements BrokerConnection {
     private final Object pollLock = new Object();
 
     /**
+     * Review 8 Dec 2026 (Upstox LIVE): Upstox limits reads too, per user per API (50 a second, 500 a minute, 2,000 in 30
+     * minutes; developer docs, rate limiting). A working order's venue reads the book every {@code poll_ms} (250 ms), plus
+     * an order-history call while the tag is not in the book: about 4 a second, the 30-minute budget gone in about 8
+     * minutes, after which a 429 leaves the book unreadable and the venue cancels. So a real Upstox's order book, and each
+     * look-up of a tag in its order history, is read at most once per {@code BOOK_EVERY}, shared by every gateway of the
+     * same Upstox user; a reader inside that time gets the last answer (at most that old; the venue waits 5 s before it
+     * calls a placed order absent). A simulator's book is read every time.
+     */
+    static final java.time.Duration BOOK_EVERY = java.time.Duration.ofMillis(1_100);  // <= 1,637 reads in 30 minutes
+    private static final Map<String, Snapshot> BOOKS = new ConcurrentHashMap<>();
+    /**
+     * Review 8 Dec 2026: Upstox's 10 orders a second are per user, so every LIVE gateway of one user shares one limiter
+     * (as its order budget, {@link #budgetFor}); a second account of the same user had a limiter of its own.
+     */
+    private static final Map<String, RateLimiter> LIMITERS = new ConcurrentHashMap<>();
+    private final Snapshot book;
+    private final Map<String, Snapshot> searches = new ConcurrentHashMap<>();
+    private final long readEveryNanos;
+    private volatile java.time.Clock clock = java.time.Clock.systemUTC();
+
+    /**
+     * The last answer of a read, given again to readers within {@code everyNanos} (one read at a time: a reader waiting
+     * on a read in flight gets its answer). A failed read leaves the last answer and is thrown to its caller.
+     */
+    static final class Snapshot {
+        private long at;
+        private boolean has;
+        private Object value;
+
+        @SuppressWarnings("unchecked")
+        synchronized <T> T get(long everyNanos, java.util.function.Supplier<T> read) {
+            if (has && everyNanos > 0 && System.nanoTime() - at < everyNanos) {
+                return (T) value;
+            }
+            T fresh = read.get();
+            value = fresh;
+            has = true;
+            at = System.nanoTime();
+            return fresh;
+        }
+    }
+
+    /**
      * @param quotes the executable book by our instrument key ({@code null}: no quote source; {@link #quote} refuses)
      */
     public UpstoxGateway(UpstoxConfig config, UpstoxHttp http, UpstoxInstruments instruments,
@@ -112,9 +158,49 @@ public final class UpstoxGateway implements BrokerConnection {
         this.http = http;
         this.instruments = instruments;
         this.quotes = quotes;
-        this.limiter = new RateLimiter(config.maxOrdersPerSecond());
         this.budget = budgetFor(config, upstoxUser);
+        String user = upstoxUser == null || upstoxUser.isBlank() ? null : "UPSTOX:"
+                + upstoxUser.trim().toUpperCase(Locale.ROOT);
+        boolean real = config.isRealBroker();
+        this.readEveryNanos = real ? BOOK_EVERY.toNanos() : 0;
+        this.book = real && user != null ? BOOKS.computeIfAbsent(user, k -> new Snapshot()) : new Snapshot();
+        this.limiter = config.isLive() && config.ordersReachUpstox()
+                ? LIMITERS.computeIfAbsent(user, k -> new RateLimiter(config.maxOrdersPerSecond()))
+                : new RateLimiter(config.maxOrdersPerSecond());
     }
+
+    /** Tests: the order budget this gateway charges. */
+    OrderBudget budget() {
+        return budget;
+    }
+
+        /** Tests: the clock the session-hours check reads. */
+    void clock(java.time.Clock clock) {
+        this.clock = clock;
+    }
+
+    /**
+     * Review 8 Dec 2026 (Upstox LIVE): Upstox ignores {@code is_amo} and infers the session from the time (v3 place order),
+     * so an order sent after the close would wait as an after-market order for the next session. A place that would
+     * reach Upstox is refused (nothing sent) outside 09:15-15:30 IST on a weekday; the reason, or null when inside. An
+     * exchange holiday is not known here (no session runs on one).
+     */
+    static String outsideSession(Instant now) {
+        java.time.ZonedDateTime t = now.atZone(IST);
+        java.time.DayOfWeek d = t.getDayOfWeek();
+        java.time.LocalTime time = t.toLocalTime();
+        if (d == java.time.DayOfWeek.SATURDAY || d == java.time.DayOfWeek.SUNDAY) {
+            return "it is " + d + " in India: Upstox would keep it as an after-market order";
+        }
+        if (time.isBefore(SESSION_OPEN) || !time.isBefore(SESSION_CLOSE)) {
+            return "it is " + time.withNano(0) + " IST, outside 09:15-15:30: Upstox would keep it as an after-market order";
+        }
+        return null;
+    }
+
+    private static final java.time.ZoneId IST = java.time.ZoneId.of("Asia/Kolkata");
+    private static final java.time.LocalTime SESSION_OPEN = java.time.LocalTime.of(9, 15),
+            SESSION_CLOSE = java.time.LocalTime.of(15, 30);
 
     /**
      * Validation 16 Nov 2026: Upstox counts orders per user per API (10 a second, 500 a minute, 2,000 in 30 minutes):
@@ -197,18 +283,25 @@ public final class UpstoxGateway implements BrokerConnection {
         if (r.quantity() > Integer.MAX_VALUE) {
             throw new BrokerException(Kind.TERMINAL, "place " + tag + ": quantity too large");
         }
+        if (config.ordersReachUpstox()) {
+            String outside = outsideSession(clock.instant());
+            if (outside != null) {
+                throw BrokerException.notSent("place " + tag + " refused (nothing sent): " + outside, null);
+            }
+        }
         boolean stop = r.type() == OrderType.STOP_LIMIT;
+        BigDecimal[] prices = prices(r.limitPrice(), stop ? r.triggerPrice() : 0, c.tickSize(), r.side(), stop);
         ObjectNode body = http.object();
         body.put("quantity", (int) r.quantity());
         body.put("product", config.product());
         body.put("validity", "DAY");
-        body.put("price", price(r.limitPrice(), c.tickSize(), r.side()));
+        body.put("price", prices[0]);
         body.put("tag", tag);
         body.put("instrument_token", c.instrumentKey());
         body.put("order_type", stop ? "SL" : "LIMIT");
         body.put("transaction_type", r.side() == OrderSide.BUY ? "BUY" : "SELL");
         body.put("disclosed_quantity", 0);
-        body.put("trigger_price", stop ? price(r.triggerPrice(), c.tickSize(), null) : BigDecimal.ZERO);
+        body.put("trigger_price", prices[1]);
         body.put("is_amo", false);
         body.put("slice", false);
         budget.charge(r.side() == OrderSide.BUY, "place " + tag);
@@ -226,9 +319,15 @@ public final class UpstoxGateway implements BrokerConnection {
                 brokerIdByTag.put(tag, id);
                 placedIds = ids;
             } catch (BrokerException e) {
-                if (e.kind() == Kind.RETRYABLE && !mayHaveReached(e) && attempt < 3) {
-                    sleep(200L * attempt);                              // 429 or refused connection: not at the broker
-                    continue;
+                if (e.kind() == Kind.RETRYABLE && !mayHaveReached(e)) {
+                    if (attempt < 3) {
+                        sleep(200L * attempt);                          // 429 or refused connection: not at the broker
+                        continue;
+                    }
+                    // review 8 Dec 2026: three tries never reached Upstox: nothing was sent, so an exit may be sent again
+                    // (NOT_SENT, retried by the exit path) instead of ending as a plain broker rejection
+                    throw BrokerException.notSent("place " + tag + " not sent after " + attempt + " tries: "
+                            + e.getMessage(), e);
                 }
                 if (e.kind() == Kind.UNKNOWN || (e.kind() == Kind.RETRYABLE && mayHaveReached(e))) {
                     Optional<BrokerOrder> found;
@@ -295,10 +394,17 @@ public final class UpstoxGateway implements BrokerConnection {
     public void modify(String clientOrderId, long quantity, double limitPrice, double triggerPrice) {
         refuseRealOrders("modify");
         BrokerOrder order = known(clientOrderId);
-        if (order.filledQuantity() > 0 && quantity > 0 && quantity != order.quantity()) {
+        boolean resize = quantity > 0 && quantity != order.quantity();
+        if (resize && readEveryNanos > 0) {
+            // review 8 Dec 2026: a size change reads the broker's fill count now, never the book's last answer (up to
+            // BOOK_EVERY old), so a fill just before it is seen and the resize refused below
+            order = fresh(clientOrderId).orElse(order);
+            resize = quantity != order.quantity();
+        }
+        if (order.filledQuantity() > 0 && resize) {
             // whether Upstox's modify quantity is the order's total or what remains is not proven (canary first): a
             // partly filled order is never re-sized by modify (review 8 Nov 2026); the venue cancels and re-places it
-            throw new BrokerException(Kind.TERMINAL, "modify " + clientOrderId + " refused: resize a partly filled order "
+            throw new com.autotrade.broker.PartlyFilledModifyRefused("modify " + clientOrderId + " refused: resize a partly filled order "
                     + "by cancel and re-place (" + order.filledQuantity() + " of " + order.quantity() + " filled, asked "
                     + quantity + ")");
         }
@@ -307,11 +413,15 @@ public final class UpstoxGateway implements BrokerConnection {
         ObjectNode body = http.object();
         body.put("order_id", order.brokerOrderId());
         body.put("validity", "DAY");
-        body.put("price", price(limitPrice > 0 ? limitPrice : order.limitPrice(), c.tickSize(), order.side()));
+        BigDecimal[] prices = prices(limitPrice > 0 ? limitPrice : order.limitPrice(),
+                stop ? (triggerPrice > 0 ? triggerPrice : order.triggerPrice()) : 0, c.tickSize(), order.side(), stop);
+        body.put("price", prices[0]);
         body.put("order_type", stop ? "SL" : "LIMIT");
-        body.put("trigger_price", stop ? price(triggerPrice > 0 ? triggerPrice : order.triggerPrice(), c.tickSize(), null)
-                : BigDecimal.ZERO);
-        if (quantity > 0) {
+        body.put("trigger_price", prices[1]);
+        if (resize) {
+            // review 8 Dec 2026: only a real size change sends a quantity (then the order has filled nothing, so its total
+            // and what remains agree); an unchanged one is left out, so a partly filled stop moved to a new price never
+            // sends its total, which Upstox might read as what remains (UNCONFIRMED) and oversell by the filled part
             body.put("quantity", (int) quantity);
         }
         // validation 16 Nov 2026: disclosed_quantity is not sent (Upstox: if sent it must be non-zero, UDAPI1039)
@@ -396,10 +506,27 @@ public final class UpstoxGateway implements BrokerConnection {
     @Override
     public List<BrokerOrder> orders() {
         List<BrokerOrder> orders = new ArrayList<>();
-        for (JsonNode o : rows(UpstoxHttp.ORDERS)) {
+        for (JsonNode o : book.get(readEveryNanos, this::readBook)) {
             orders.add(order(o));
         }
         return orders;
+    }
+
+    private List<JsonNode> readBook() {
+        List<JsonNode> read = new ArrayList<>();
+        rows(UpstoxHttp.ORDERS).forEach(read::add);
+        return List.copyOf(read);
+    }
+
+    /** Our order with this tag in a book read now (the shared last answer is replaced by it). */
+    private Optional<BrokerOrder> fresh(String clientTag) {
+        for (JsonNode o : book.get(0, this::readBook)) {
+            BrokerOrder order = order(o);
+            if (clientTag.equals(order.clientTag())) {
+                return Optional.of(order);
+            }
+        }
+        return Optional.empty();
     }
 
     /**
@@ -412,6 +539,14 @@ public final class UpstoxGateway implements BrokerConnection {
         if (inBook.isPresent()) {
             return inBook;
         }
+        if (searches.size() > 1_000) {
+            searches.clear();                                       // a day's tags, read at most once per BOOK_EVERY each
+        }
+        return searches.computeIfAbsent(clientTag, t -> new Snapshot()).get(readEveryNanos, () -> searched(clientTag));
+    }
+
+    /** The newest order of Upstox's order history with this tag; none when the history has no such tag. */
+    private Optional<BrokerOrder> searched(String clientTag) {
         try {
             JsonNode data = http.get(UpstoxHttp.HISTORY + "?" + UpstoxHttp.query("tag", clientTag)).path("data");
             BrokerOrder newest = null;
@@ -648,6 +783,27 @@ public final class UpstoxGateway implements BrokerConnection {
     /**
      * A price on the tick as a JSON number with two decimals: a buy rounds up, a sell down, a trigger to the nearest.
      */
+    /**
+     * The limit and trigger of an order on the tick: the limit as {@link #price} (a buy up, a sell down), the trigger to
+     * the nearest tick (zero when not a stop). Review 8 Dec 2026: rounding could bring a stop's trigger and limit onto the
+     * same tick (a sell stop's limit must stay below its trigger, a buy stop's above); the limit then moves one tick
+     * further (a sell lower, a buy higher), never the trigger.
+     */
+    static BigDecimal[] prices(double limit, double trigger, double tick, OrderSide side, boolean stop) {
+        BigDecimal l = price(limit, tick, side);
+        if (!stop) {
+            return new BigDecimal[] {l, BigDecimal.ZERO};
+        }
+        BigDecimal t = price(trigger, tick, null);
+        BigDecimal step = new BigDecimal(tick > 0 ? tick : 0.05).setScale(2, RoundingMode.HALF_UP);
+        if (side == OrderSide.SELL && l.compareTo(t) >= 0) {
+            l = t.subtract(step).max(step);
+        } else if (side == OrderSide.BUY && l.compareTo(t) <= 0) {
+            l = t.add(step);
+        }
+        return new BigDecimal[] {l, t};
+    }
+
     static BigDecimal price(double price, double tick, OrderSide side) {
         double t = tick > 0 ? tick : 0.05;
         double ticks = price / t;

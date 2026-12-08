@@ -645,18 +645,98 @@ class UpstoxGatewayTest {
     }
 
     @Test
+    void aPlaceThatNeverReachedUpstoxInThreeTriesIsNotSentSoAnExitMayBeSentAgain() {
+        // review 8 Dec 2026: three 429s ended as a plain RETRYABLE, which an exit books as BROKER_REJECTED, not NOT_SENT
+        for (int i = 0; i < 3; i++) {
+            sim.failNext("place", Fault.HTTP_429);
+        }
+        assertThatThrownBy(() -> gateway.place(buy("F8E1", 65, 100.2))).isInstanceOfSatisfying(BrokerException.class,
+                e -> {
+                    assertThat(e.isNotSent()).as("nothing reached Upstox").isTrue();
+                    assertThat(e.kind()).isEqualTo(Kind.RETRYABLE);
+                });
+        assertThat(sim.orderCount()).isZero();
+        gateway.place(buy("F8E1", 65, 100.2));                       // the same tag, sent again once Upstox answers
+        assertThat(sim.orderCount()).isEqualTo(1);
+    }
+
+    @Test
+    void anOrderThatWouldReachUpstoxIsSentOnlyInTheSessionOnAWeekday() {
+        // review 8 Dec 2026: Upstox ignores is_amo; a place after the close would wait as an after-market order
+        java.util.function.Function<String, java.time.Instant> ist = t -> java.time.LocalDateTime.parse(t)
+                .atZone(java.time.ZoneId.of("Asia/Kolkata")).toInstant();
+        assertThat(UpstoxGateway.outsideSession(ist.apply("2026-12-08T09:15:00"))).isNull();          // Tuesday
+        assertThat(UpstoxGateway.outsideSession(ist.apply("2026-12-08T15:29:59"))).isNull();
+        assertThat(UpstoxGateway.outsideSession(ist.apply("2026-12-08T09:14:59"))).contains("outside 09:15-15:30");
+        assertThat(UpstoxGateway.outsideSession(ist.apply("2026-12-08T15:30:00"))).contains("after-market");
+        assertThat(UpstoxGateway.outsideSession(ist.apply("2026-12-12T11:00:00"))).contains("SATURDAY");
+        // a simulator's orders are sent at any time (only a place that would reach Upstox itself is checked)
+        gateway.clock(java.time.Clock.fixed(ist.apply("2026-12-12T23:00:00"), java.time.ZoneOffset.UTC));
+        gateway.place(buy("F9E1", 65, 100.2));
+        assertThat(sim.orderCount()).isEqualTo(1);
+    }
+
+    @Test
+    void aStopsTriggerAndLimitNeverRoundOntoTheSameTick() {
+        // review 8 Dec 2026: the limit rounds down (a sell), the trigger to the nearest: a small offset met on one tick
+        BigDecimal[] sell = UpstoxGateway.prices(100.04, 100.06, 0.05, OrderSide.SELL, true);
+        assertThat(sell[1]).isEqualByComparingTo("100.05");
+        assertThat(sell[0]).as("one tick under the trigger").isEqualByComparingTo("100.00");
+        BigDecimal[] wide = UpstoxGateway.prices(95.0, 100.0, 0.05, OrderSide.SELL, true);
+        assertThat(wide[0]).isEqualByComparingTo("95.00");
+        assertThat(wide[1]).isEqualByComparingTo("100.00");
+        BigDecimal[] buy = UpstoxGateway.prices(100.06, 100.04, 0.05, OrderSide.BUY, true);
+        assertThat(buy[0]).as("a buy stop's limit one tick over").isEqualByComparingTo("100.10");
+        BigDecimal[] limit = UpstoxGateway.prices(100.04, 0, 0.05, OrderSide.SELL, false);
+        assertThat(limit[0]).isEqualByComparingTo("100.00");
+        assertThat(limit[1]).isEqualByComparingTo("0");
+        assertThat(UpstoxGateway.prices(0.05, 0.05, 0.05, OrderSide.SELL, true)[0]).as("never under one tick")
+                .isEqualByComparingTo("0.05");
+    }
+
+    @Test
+    void aRealUpstoxsBookIsReadAtMostOncePerIntervalAndASimulatorsEveryTime() {
+        // review 8 Dec 2026: the venue reads every 250 ms; Upstox allows 2,000 reads in 30 minutes per user per API
+        assertThat(java.time.Duration.ofMinutes(30).toNanos() / UpstoxGateway.BOOK_EVERY.toNanos()).isLessThan(2_000);
+        UpstoxGateway.Snapshot s = new UpstoxGateway.Snapshot();
+        int[] reads = {0};
+        long every = java.time.Duration.ofSeconds(30).toNanos();
+        assertThat(s.<Integer>get(every, () -> ++reads[0])).isEqualTo(1);
+        assertThat(s.<Integer>get(every, () -> ++reads[0])).as("the last answer within the interval").isEqualTo(1);
+        assertThat(s.<Integer>get(0, () -> ++reads[0])).as("no interval: read again").isEqualTo(2);
+        UpstoxGateway.Snapshot failing = new UpstoxGateway.Snapshot();
+        assertThatThrownBy(() -> failing.get(every, () -> {
+            throw new BrokerException(Kind.RETRYABLE, "429");
+        })).hasMessageContaining("429");
+        assertThat(failing.<Integer>get(every, () -> 7)).as("a failed read is not kept").isEqualTo(7);
+
+        int before = sim.requests("orders");
+        gateway.orders();
+        gateway.orders();
+        assertThat(sim.requests("orders")).as("a simulator's book every time").isEqualTo(before + 2);
+    }
+
+    @Test
     void aPartlyFilledOrderIsNeverResizedByModify() {
         sim.partialFills(0.5);
         gateway.place(buy("M1E1", 260, 100.2));                      // 130 of 260 filled
         int modifies = sim.requests("modify");
         assertThatThrownBy(() -> gateway.modify("M1E1", 390, 100.2, 0)).satisfies(e -> {
+            // review 8 Dec 2026: the venue's own type for it (an exit chase cancels and sells the rest anew), as Kotak's
+            assertThat(e).isInstanceOf(com.autotrade.broker.PartlyFilledModifyRefused.class);
             assertThat(kind(e)).isEqualTo(Kind.TERMINAL);
             assertThat(e.getMessage()).contains("resize a partly filled order by cancel and re-place");
         });
         assertThat(sim.requests("modify")).as("refused before any call").isEqualTo(modifies);
         gateway.modify("M1E1", 0, 99.0, 0);                           // price only (below the ask): allowed
+        assertThat(sim.lastModifyBody().has("quantity")).as("no quantity on a price change").isFalse();
         gateway.modify("M1E1", 260, 99.05, 0);                        // the same total: allowed
+        // review 8 Dec 2026: an unchanged total is never sent (Upstox might read it as what remains: 260 more to sell)
+        assertThat(sim.lastModifyBody().has("quantity")).as("the unchanged total left out").isFalse();
         assertThat(sim.requests("modify")).isEqualTo(modifies + 2);
+        gateway.place(buy("M2E1", 65, 99.0));                         // resting, nothing filled
+        gateway.modify("M2E1", 130, 99.0, 0);                         // a real resize of an unfilled order: sent
+        assertThat(sim.lastModifyBody().path("quantity").asInt()).isEqualTo(130);
     }
 
     @Test
