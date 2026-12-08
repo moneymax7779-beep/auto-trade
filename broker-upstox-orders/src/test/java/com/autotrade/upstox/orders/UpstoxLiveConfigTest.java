@@ -98,6 +98,25 @@ class UpstoxLiveConfigTest {
                 .isNotSameAs(UpstoxGateway.budgetFor(UpstoxConfig.simulator(sim.baseUri()), null));
     }
 
+    /** The gateway charges its budget: once the minute is full a buy is refused with nothing sent; a sell still goes. */
+    @Test
+    void aFullMinuteRefusesBuysButNeverExits() throws Exception {
+        // review 8 Dec 2026 (Upstox LIVE): as KotakLiveConfigTest's
+        UpstoxGateway gateway = gateway(UpstoxConfig.simulator(sim.baseUri()));
+        gateway.place(buy("F1E1"));
+        OrderBudget budget = gateway.budget();
+        for (int i = 1; i < UpstoxGateway.ORDERS_PER_MINUTE; i++) {
+            budget.count();                                             // the rest of the minute's calls
+        }
+        int placed = sim.requests("place");
+        assertThatThrownBy(() -> gateway.place(buy("F2E1"))).isInstanceOf(OrderBudget.Exceeded.class)
+                .satisfies(e -> assertThat(((BrokerException) e).kind()).isEqualTo(BrokerException.Kind.RETRYABLE));
+        assertThat(sim.requests("place")).as("nothing sent").isEqualTo(placed);
+        gateway.place(new OrderRequest("F1X1", 3000047168L, KEY, "N", "NSE_FO", OrderSide.SELL, OrderType.LIMIT, 65, 99.5,
+                0, "F1X1"));
+        assertThat(sim.requests("place")).as("an exit is never held by our cap").isEqualTo(placed + 1);
+    }
+
     /** Production gaps B1: the client binds to the config's egress; one this host lacks never falls back. */
     @Test
     void theClientLeavesFromTheEgressAddressAndNeverFallsBackToTheDefaultRoute() throws Exception {

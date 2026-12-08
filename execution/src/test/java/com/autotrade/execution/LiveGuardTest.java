@@ -34,6 +34,7 @@ class LiveGuardTest {
     private final List<OrderRequest> sent = new ArrayList<>();
     private BrokerException nextRead;                          // the next order-book read fails with this
     private final java.util.Map<String, Long> carried = new java.util.HashMap<>();   // overnight positions, all products
+    private BrokerOrder searchHit;                             // what the gateway's own look-up by tag finds outside the book
     private final LiveGuard guard = new LiveGuard(new Book(), new FollowerRisk.LiveLimits(1, 2, Set.of("ma-cross")),
             key -> LOT);
 
@@ -45,6 +46,18 @@ class LiveGuardTest {
                 .isInstanceOfSatisfying(BrokerException.class, e -> assertThat(e.kind()).isEqualTo(BrokerException.Kind.TERMINAL))
                 .hasMessageContaining("never short");
         assertThat(sent).isEmpty();
+    }
+
+    @Test
+    void anOrderIsFoundByItsTagOnlyInTheDaysBookNeverByTheGatewaysSearch() {
+        // review 8 Dec 2026 (Upstox LIVE): UpstoxGateway.orderByTag falls back to Upstox's order history by tag; the guard
+        // (and so the canary's READ_BY_TAG, the venue and the slot count) must read the book alone, so a book that drops
+        // our tags shows at the canary instead of passing it while every guard check takes our orders for hand orders
+        searchHit = order("F1E1", CE, OrderSide.BUY, OrderStatus.OPEN, LOT, 0);
+        book.add(order(null, CE, OrderSide.BUY, OrderStatus.OPEN, LOT, 0));            // the same order, its tag dropped
+        assertThat(guard.orderByTag("F1E1")).isEmpty();
+        book.add(order("F1E1", CE, OrderSide.BUY, OrderStatus.OPEN, LOT, 0));
+        assertThat(guard.orderByTag("F1E1")).isPresent();
     }
 
     @Test
@@ -266,6 +279,12 @@ class LiveGuardTest {
                 throw e;
             }
             return List.copyOf(book);
+        }
+
+        @Override
+        public java.util.Optional<BrokerOrder> orderByTag(String tag) {
+            return searchHit != null && tag.equals(searchHit.clientTag()) ? java.util.Optional.of(searchHit)
+                    : BrokerConnection.super.orderByTag(tag);
         }
 
         @Override

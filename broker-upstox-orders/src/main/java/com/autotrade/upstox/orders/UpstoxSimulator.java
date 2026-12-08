@@ -379,6 +379,13 @@ public final class UpstoxSimulator implements AutoCloseable {
         return requestsByOperation.getOrDefault(operation, 0);
     }
 
+    private JsonNode lastModify;
+
+    /** The last modify request's body as received (tests: which fields a modify sends). */
+    public synchronized JsonNode lastModifyBody() {
+        return lastModify;
+    }
+
     /** Instrument file requests that carried an Authorization header (the files are public: must be zero). */
     public synchronized int tokensSentToAssets() {
         return tokensSentToAssets;
@@ -692,6 +699,7 @@ public final class UpstoxSimulator implements AutoCloseable {
     }
 
     private ObjectNode modify(JsonNode b) {
+        lastModify = b;
         Order o = orders.get(b.path("order_id").asString(""));
         if (o == null) {
             return status(400, error(NOT_FOUND, "Order not found"));
