@@ -33,7 +33,7 @@ public record TradingProperties(Trading trading, Source source, Upstox upstox, S
         }
 
         public String riskFileOr() {
-            return riskFile == null || riskFile.isBlank() ? "config/risk/signal-source.v3.yaml" : riskFile;
+            return riskFile == null || riskFile.isBlank() ? "config/risk/signal-source.v4.yaml" : riskFile;
         }
 
         public String copyGroupName() {

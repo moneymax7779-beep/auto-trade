@@ -242,7 +242,7 @@ export function useChartDesk(underlying: string, enabled: boolean, replay = fals
     onPlace: (price) => {
       if (!tool) return;
       const d = tool === "CE" ? 1 : -1, risk = firstStop(underlying);
-      setDraft({ side: tool, entry: price, stop: half(price - d * risk), target: half(price + d * 2 * risk), lots: 1, validUntil: "14:45" });
+      setDraft({ side: tool, entry: price, stop: half(price - d * risk), target: half(price + d * 2 * risk), lots: 1, validUntil: "15:00" });
       setTool(null);
     },
     onDrag: (key, price) => {
