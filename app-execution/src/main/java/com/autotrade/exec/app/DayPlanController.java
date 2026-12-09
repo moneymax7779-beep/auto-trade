@@ -289,8 +289,12 @@ class DayPlanController {
     }
 
     private static FollowerRisk riskOrNull(BrokerAccount a) {
+        return riskOrNull(a.riskFile());
+    }
+
+    private static FollowerRisk riskOrNull(String riskFile) {
         try {
-            return FollowerRisk.load(Path.of(a.riskFile()));
+            return FollowerRisk.load(Path.of(riskFile));
         } catch (RuntimeException e) {
             return null;
         }
@@ -336,7 +340,8 @@ class DayPlanController {
             require(lossMax == null || loss <= lossMax, String.format("loss limit: at most Rs %,.0f (the platform admin's "
                     + "ceiling for %s)", lossMax == null ? 0 : lossMax, a.displayName()));
         }
-        FollowerRisk risk = riskOrNull(a);
+        // the file the save leaves the account on: at Rs 1 L or less the small-account pool's v32 (applySettings moves it)
+        FollowerRisk risk = riskOrNull(com.autotrade.account.SmallAccounts.riskFile(a.riskFile(), capital, a.brokerType()));
         LiveStrategies liveStrategies = new LiveStrategies(jdbc.getDataSource());
         if (!live.isEmpty()) {
             require(risk != null && risk.live() != null, a.displayName() + "'s risk file has no LIVE limits: PAPER only");
