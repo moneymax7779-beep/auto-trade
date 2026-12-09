@@ -28,6 +28,7 @@
         <module>strategy-api</module>
         <module>strategy-ecr</module>
         <module>strategy-egb</module>
+        <module>lab</module>
         <module>research</module>
         <module>broker-api</module>
         <module>broker-paper</module>
@@ -108,6 +109,11 @@
             <dependency>
                 <groupId>com.autotrade</groupId>
                 <artifactId>strategy-egb</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.autotrade</groupId>
+                <artifactId>lab</artifactId>
                 <version>${project.version}</version>
             </dependency>
             <dependency>

@@ -1,0 +1,251 @@
+package com.autotrade.lab;
+
+import com.autotrade.core.event.OptionTick.OptionType;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.support.GeneratedKeyHolder;
+import tools.jackson.core.type.TypeReference;
+import tools.jackson.databind.json.JsonMapper;
+
+import javax.sql.DataSource;
+import java.sql.PreparedStatement;
+import java.sql.Statement;
+import java.sql.Timestamp;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+/** The lab's own tables (V79: lab.run, lab.structure, lab.event, lab.state). */
+public final class JdbcLabStore implements LabSink {
+
+    private static final JsonMapper JSON = JsonMapper.builder().build();
+    private static final TypeReference<Map<String, Object>> MAP = new TypeReference<>() { };
+    private static final TypeReference<List<Map<String, Object>>> LIST = new TypeReference<>() { };
+
+    private final JdbcTemplate jdbc;
+    private final long runId;
+    private final String scope;
+    private final boolean live;
+    private final List<Object[]> events = new ArrayList<>();
+
+    /**
+     * {@code live}: reuses the newest LIVE run with the same config hash (so open structures and guard state carry from
+     * day to day); otherwise a new REPLAY run.
+     */
+    public JdbcLabStore(DataSource dataSource, boolean live, LocalDate first, String configFile, String configHash,
+                        String codeVersion) {
+        this.jdbc = new JdbcTemplate(dataSource);
+        this.live = live;
+        Long existing = null;
+        if (live) {
+            List<Long> ids = jdbc.queryForList("select id from lab.run where kind = 'LIVE' and config_hash = ? "
+                    + "order by id desc limit 1", Long.class, configHash);
+            existing = ids.isEmpty() ? null : ids.getFirst();
+        }
+        if (existing != null) {
+            runId = existing;
+        } else {
+            GeneratedKeyHolder key = new GeneratedKeyHolder();
+            jdbc.update(c -> {
+                PreparedStatement ps = c.prepareStatement("insert into lab.run (kind, first_session, config_file, "
+                        + "config_hash, code_version) values (?, ?, ?, ?, ?)", new String[]{"id"});
+                ps.setString(1, live ? "LIVE" : "REPLAY");
+                ps.setObject(2, first);
+                ps.setString(3, configFile);
+                ps.setString(4, configHash);
+                ps.setString(5, codeVersion);
+                return ps;
+            }, key);
+            runId = key.getKey().longValue();
+        }
+        scope = live ? "LIVE" : "REPLAY:" + runId;
+    }
+
+    public long runId() {
+        return runId;
+    }
+
+    @Override
+    public long opened(Structure s) {
+        GeneratedKeyHolder key = new GeneratedKeyHolder();
+        jdbc.update(c -> {
+            PreparedStatement ps = c.prepareStatement("insert into lab.structure (run_id, arm, label, book, book_reason, "
+                    + "underlying, expiry, lot, lots, opened_at, credit_pts, max_loss_rs, legs, adjustments, meta) "
+                    + "values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?::jsonb, ?::jsonb)", Statement.RETURN_GENERATED_KEYS);
+            ps.setLong(1, runId);
+            ps.setString(2, s.arm);
+            ps.setString(3, s.label.name());
+            ps.setString(4, s.book.name());
+            ps.setString(5, s.bookReason);
+            ps.setString(6, s.und);
+            ps.setObject(7, s.expiry);
+            ps.setInt(8, s.lot);
+            ps.setInt(9, s.lots);
+            ps.setTimestamp(10, Timestamp.from(s.openedAt));
+            ps.setDouble(11, round(s.creditPts()));
+            ps.setObject(12, s.meta.get("maxLossRs"));
+            ps.setString(13, JSON.writeValueAsString(legs(s)));
+            ps.setString(14, JSON.writeValueAsString(s.adjustments));
+            ps.setString(15, JSON.writeValueAsString(s.meta));
+            return ps;
+        }, key);
+        Object id = key.getKeys() != null ? key.getKeys().get("id") : key.getKey();
+        return ((Number) id).longValue();
+    }
+
+    @Override
+    public void updated(Structure s) {
+        boolean closed = s.closedAt != null;
+        jdbc.update("update lab.structure set book = ?, book_reason = ?, closed_at = ?, close_reason = ?, gross_rs = ?, "
+                        + "costs_rs = ?, net_rs = ?, legs = ?::jsonb, adjustments = ?::jsonb, meta = ?::jsonb where id = ?",
+                s.book.name(), s.bookReason, closed ? Timestamp.from(s.closedAt) : null, s.reason,
+                closed ? round(s.gross()) : null, closed ? round(s.costs()) : null, closed ? round(s.net()) : null,
+                JSON.writeValueAsString(legs(s)), JSON.writeValueAsString(s.adjustments), JSON.writeValueAsString(s.meta),
+                s.id);
+    }
+
+    @Override
+    public void event(Instant at, String arm, String und, String kind, Map<String, Object> detail) {
+        events.add(new Object[]{runId, Timestamp.from(at), arm, und, kind, JSON.writeValueAsString(detail)});
+        if (events.size() >= 500) {
+            flush();
+        }
+    }
+
+    @Override
+    public void flush() {
+        if (events.isEmpty()) {
+            return;
+        }
+        jdbc.batchUpdate("insert into lab.event (run_id, at, arm, underlying, kind, detail) values (?, ?, ?, ?, ?, ?::jsonb)",
+                events);
+        events.clear();
+    }
+
+    @Override
+    public void saveState(String key, Map<String, Object> state) {
+        jdbc.update("insert into lab.state (scope, key, state) values (?, ?, ?::jsonb) on conflict (scope, key) do update "
+                + "set state = excluded.state, updated_at = now()", scope, key, JSON.writeValueAsString(state));
+    }
+
+    @Override
+    public Map<String, Object> loadState(String key) {
+        List<String> rows = jdbc.queryForList("select state::text from lab.state where scope = ? and key = ?", String.class,
+                scope, key);
+        return rows.isEmpty() ? Map.of() : JSON.readValue(rows.getFirst(), MAP);
+    }
+
+    /** Open structures in LIVE runs other than this one (a lab file change leaves them unmanaged). */
+    public int openInOtherLiveRuns() {
+        Integer n = jdbc.queryForObject("select count(*) from lab.structure s join lab.run r on r.id = s.run_id "
+                + "where r.kind = 'LIVE' and r.id <> ? and s.closed_at is null", Integer.class, runId);
+        return n == null ? 0 : n;
+    }
+
+    /**
+     * Asks to un-pause a paused arm (the account holder's decision, design 4.3). Written as a request the engine applies
+     * at the next session start: editing the guard row while a live lab runs would be overwritten by its next save.
+     * Returns false when no paused arm with that id exists in the scope.
+     */
+    public static boolean unpause(DataSource dataSource, String scope, String arm) {
+        JdbcTemplate jdbc = new JdbcTemplate(dataSource);
+        List<String> rows = jdbc.queryForList("select state::text from lab.state where scope = ? and key = ?",
+                String.class, scope, "guard:" + arm);
+        if (rows.isEmpty() || !Boolean.TRUE.equals(JSON.readValue(rows.getFirst(), MAP).get("paused"))) {
+            return false;
+        }
+        String req = JSON.writeValueAsString(Map.of("requested", java.time.Instant.now().toString()));
+        jdbc.update("insert into lab.state (scope, key, state, updated_at) values (?, ?, ?::jsonb, now()) "
+                + "on conflict (scope, key) do update set state = excluded.state, updated_at = now()",
+                scope, "unpause:" + arm, req);
+        return true;
+    }
+
+    /**
+     * A settlement price for an expired structure the lab could not settle (it missed the expiry day's close and our
+     * capture has no 15:00-15:29 index minutes). Applied at the next session start. Returns false when no open
+     * structure has that id.
+     */
+    public static boolean settleByHand(DataSource dataSource, long id, double price) {
+        return new JdbcTemplate(dataSource).update("update lab.structure set meta = meta || jsonb_build_object("
+                + "'settlementManual', ?::double precision) where id = ? and closed_at is null", price, id) == 1;
+    }
+
+    static Map<String, Map<String, Object>> readStates(JdbcTemplate jdbc, String scope) {
+        Map<String, Map<String, Object>> out = new LinkedHashMap<>();
+        jdbc.query("select key, state::text from lab.state where scope = ? order by key",
+                rs -> {
+                    out.put(rs.getString(1), JSON.readValue(rs.getString(2), MAP));
+                }, scope);
+        return out;
+    }
+
+    @Override
+    public List<Structure> openStructures() {
+        return jdbc.query("select * from lab.structure where run_id = ? and closed_at is null order by id", (rs, i) -> {
+            Structure s = new Structure(rs.getString("arm"), Structure.Label.valueOf(rs.getString("label")),
+                    rs.getString("underlying"), rs.getObject("expiry", LocalDate.class), rs.getInt("lot"), rs.getInt("lots"));
+            s.id = rs.getLong("id");
+            s.book = Structure.Book.valueOf(rs.getString("book"));
+            s.bookReason = rs.getString("book_reason");
+            s.openedAt = rs.getTimestamp("opened_at").toInstant();
+            for (Map<String, Object> l : JSON.readValue(rs.getString("legs"), LIST)) {
+                Structure.Kind kind = Structure.Kind.valueOf((String) l.get("kind"));
+                Structure.Leg leg = new Structure.Leg(kind, LocalDate.parse((String) l.get("expiry")),
+                        ((Number) l.getOrDefault("strike", 0)).intValue(),
+                        l.get("type") == null ? null : OptionType.valueOf((String) l.get("type")),
+                        ((Number) l.get("sign")).intValue());
+                leg.entryPx = num(l.get("entryPx"));
+                leg.exitPx = num(l.get("exitPx"));
+                leg.entryCost = zero(l.get("entryCost"));
+                leg.exitCost = zero(l.get("exitCost"));
+                s.legs.add(leg);
+            }
+            s.adjustments.addAll(JSON.readValue(rs.getString("adjustments"), new TypeReference<List<String>>() { }));
+            s.meta.putAll(JSON.readValue(rs.getString("meta"), MAP));
+            return s;
+        }, runId);
+    }
+
+    @Override
+    public void runEnded(LocalDate lastSession) {
+        flush();
+        if (live) {
+            jdbc.update("update lab.run set last_session = ? where id = ?", lastSession, runId);
+        } else {
+            jdbc.update("update lab.run set last_session = ?, ended_at = now() where id = ?", lastSession, runId);
+        }
+    }
+
+    static List<Map<String, Object>> legs(Structure s) {
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (Structure.Leg l : s.legs) {
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("kind", l.kind.name());
+            m.put("expiry", l.expiry.toString());
+            m.put("strike", l.strike);
+            m.put("type", l.type == null ? null : l.type.name());
+            m.put("sign", l.sign);
+            m.put("entryPx", Double.isNaN(l.entryPx) ? null : l.entryPx);
+            m.put("exitPx", Double.isNaN(l.exitPx) ? null : l.exitPx);
+            m.put("entryCost", round(l.entryCost));
+            m.put("exitCost", round(l.exitCost));
+            out.add(m);
+        }
+        return out;
+    }
+
+    private static double round(double x) {
+        return Math.round(x * 100) / 100.0;
+    }
+
+    private static double num(Object o) {
+        return o instanceof Number n ? n.doubleValue() : Double.NaN;
+    }
+
+    private static double zero(Object o) {
+        return o instanceof Number n ? n.doubleValue() : 0;
+    }
+}
