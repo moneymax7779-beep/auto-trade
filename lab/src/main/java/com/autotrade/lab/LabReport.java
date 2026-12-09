@@ -29,6 +29,22 @@ public final class LabReport {
     }
 
     /** Every structure (closed and open), one CSV line each, for trade-by-trade checks. */
+    /** Defence snapshots, one row per open structure per minute (replays). */
+    public static void snapshotsCsv(List<DefenceRisk.Snapshot> xs, java.nio.file.Path file) throws java.io.IOException {
+        try (var w = java.nio.file.Files.newBufferedWriter(file)) {
+            w.write("id,arm,und,at,spot,forward,atm_iv,delta,gamma,theta,vega,liq_value,estimated,realized,unrealized,"
+                    + "max_loss,stress_worst,stress_cell,margin,short_dist_pct,short_dist_sigma,liquidity\n");
+            for (DefenceRisk.Snapshot x : xs) {
+                w.write(String.format(java.util.Locale.ROOT,
+                        "%d,%s,%s,%s,%.2f,%.2f,%.4f,%.1f,%.4f,%.1f,%.1f,%.1f,%b,%.1f,%.1f,%.1f,%.1f,%s,%.1f,%.3f,%.3f,%s%n",
+                        x.structureId(), x.arm(), x.und(), x.at(), x.spot(), x.forward(), x.atmIv(), x.delta(),
+                        x.gamma(), x.theta(), x.vega(), x.liqValue(), x.estimated(), x.realized(), x.unrealized(),
+                        x.maxLoss(), x.stressWorst(), x.stressCell(), x.margin(), x.shortDistPct(), x.shortDistSigma(),
+                        x.liquidity()));
+            }
+        }
+    }
+
     public static String csv(List<Structure> structures) {
         StringBuilder sb = new StringBuilder("id,arm,label,book,book_reason,und,expiry,opened,closed,reason,credit_pts,"
                 + "max_loss_rs,gross,costs,net,legs,adjustments,settlement\n");

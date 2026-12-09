@@ -34,6 +34,18 @@ public final class MarketState {
     public record OptKey(LocalDate expiry, int strike, OptionTick.OptionType type) {
     }
 
+    /** The captured depth of one option (up to 5 levels a side, best first) and the feed's own IV, for the defence
+     *  monitor's liquidation value and liquidity checks. Prices and quantities are as sent (quantity in units). */
+    public record Book(double[] bidPx, long[] bidQty, double[] askPx, long[] askQty, Double brokerIv, Instant at) {
+        public long bidQty1() {
+            return bidQty.length == 0 ? 0 : bidQty[0];
+        }
+
+        public long askQty1() {
+            return askQty.length == 0 ? 0 : askQty[0];
+        }
+    }
+
     /** One underlying. */
     public static final class Und {
         public final String name;
@@ -46,6 +58,7 @@ public final class MarketState {
         Double futVwap;
         Double futOi;
         final Map<OptKey, Quote> opts = new HashMap<>();
+        final Map<OptKey, Book> books = new HashMap<>();
         final NavigableMap<LocalTime, Double> spotMinute = new TreeMap<>();
         final NavigableMap<LocalTime, Double> futMinute = new TreeMap<>();
 
@@ -93,6 +106,10 @@ public final class MarketState {
             return opts;
         }
 
+        public Book book(LocalDate expiry, int strike, OptionTick.OptionType type) {
+            return books.get(new OptKey(expiry, strike, type));
+        }
+
         /** Last index price of each minute (IST minute start). */
         public NavigableMap<LocalTime, Double> spotMinutes() {
             return spotMinute;
@@ -126,6 +143,11 @@ public final class MarketState {
         return session;
     }
 
+    /** Underlyings seen so far. */
+    public java.util.Set<String> underlyings() {
+        return unds.keySet();
+    }
+
     /** A new trading day: quotes and minute series start empty; lot sizes are kept. */
     public void newSession(LocalDate day) {
         session = day;
@@ -137,6 +159,7 @@ public final class MarketState {
             u.futVwap = null;
             u.futOi = null;
             u.opts.clear();
+            u.books.clear();
             u.spotMinute.clear();
             u.futMinute.clear();
         }
@@ -210,8 +233,11 @@ public final class MarketState {
                 }
                 double b = o.bids().price(0), a = o.asks().price(0);
                 if (b > 0 && a >= b) {
-                    u.opts.put(new OptKey(o.expiry(), (int) Math.round(o.strike()), o.optionType()),
-                            new Quote(b, a, o.lastPrice(), o.openInterest(), delta(o), t));
+                    OptKey key = new OptKey(o.expiry(), (int) Math.round(o.strike()), o.optionType());
+                    u.opts.put(key, new Quote(b, a, o.lastPrice(), o.openInterest(), delta(o), t));
+                    Double iv = o.impliedVolatility();
+                    u.books.put(key, new Book(o.bids().prices(), o.bids().quantities(), o.asks().prices(),
+                            o.asks().quantities(), iv == null || iv <= 0 || !o.analyticsComplete() ? null : iv, t));
                 }
             }
             default -> {

@@ -48,6 +48,7 @@ public final class LabEngine implements Consumer<MarketEvent> {
     private final double perTradeCap;
     private final List<Structure> open = new ArrayList<>();
     private final Ctx ctx = new Ctx();
+    private final DefenceMonitor defence;
 
     private LocalDate session;
     private LocalTime minute;
@@ -65,6 +66,7 @@ public final class LabEngine implements Consumer<MarketEvent> {
         this.sink = sink;
         this.fiiOi = fiiOi == null ? d -> null : fiiOi;
         this.perTradeCap = pool.perTradeMaxLoss;
+        this.defence = new DefenceMonitor(sink, pool.capital, null);
         arms.forEach(a -> armById.put(a.id(), a));
         if (restore) {
             open.addAll(sink.openStructures());
@@ -86,6 +88,11 @@ public final class LabEngine implements Consumer<MarketEvent> {
 
     public MarketState state() {
         return state;
+    }
+
+    /** The defence monitor (VIRTUAL: records risk and alerts; blocks account entries only when enforcing). */
+    public DefenceMonitor defence() {
+        return defence;
     }
 
     @Override
@@ -248,6 +255,18 @@ public final class LabEngine implements Consumer<MarketEvent> {
                     sink.event(now, a.id(), u, "ARM_ERROR", Map.of("error", String.valueOf(ex)));
                 }
             }
+        }
+        List<Structure> watched = new ArrayList<>();
+        for (Structure s : open) {
+            if (!pending(s)) {
+                watched.add(s);
+            }
+        }
+        try {                                                 // after the arms: their registered exits come first
+            defence.onMinute(now, session, minute, watched, state, LabEngine::account);
+        } catch (RuntimeException ex) {
+            log.warn("lab defence monitor failed at {}: {}", minute, ex.toString());
+            sink.event(now, "DEFENCE", "-", "DEFENCE_ERROR", Map.of("error", String.valueOf(ex)));
         }
         if (dirty) {                                          // a restart mid-day must not re-enter a cycle or lose a close
             saveStates();
@@ -498,6 +517,7 @@ public final class LabEngine implements Consumer<MarketEvent> {
         s.reason = reason;
         dirty = true;
         open.remove(s);
+        defence.forget(s);
         sink.updated(s);
         Map<String, Object> d = new LinkedHashMap<>();
         d.put("id", s.id);
@@ -599,6 +619,7 @@ public final class LabEngine implements Consumer<MarketEvent> {
             s.meta.put("marginRs", Math.round(marginRs));
             Arm a = armById.get(s.arm);
             ArmGuard g = guards.get(s.arm);
+            String wouldBlock = null;
             if (s.label != Structure.Label.CANDIDATE) {
                 // COMPARISON and RESEARCH_FAILED arms are measured virtually: on the pool they would take the §1a
                 // structure slots (max 3) and crowd out the candidate they are compared with (lab-replay 9 Dec: the
@@ -620,9 +641,15 @@ public final class LabEngine implements Consumer<MarketEvent> {
                     }
                 }
                 String refuse = pool.refuse(s, maxLossRs, marginRs, account, openPnl);
+                String block = refuse == null ? defence.blockReason(s.und, now) : null;
                 if (refuse != null) {
                     s.book = Structure.Book.VIRTUAL;
                     s.bookReason = refuse;
+                } else if (block != null && defence.enforcing()) {
+                    s.book = Structure.Book.VIRTUAL;      // measured, but kept off the account (defence §1)
+                    s.bookReason = "defence: " + block;
+                } else if (block != null) {
+                    wouldBlock = block;
                 }
             }
             s.openedAt = now;
@@ -639,6 +666,9 @@ public final class LabEngine implements Consumer<MarketEvent> {
                 d.put("bookReason", s.bookReason);
             }
             sink.event(now, s.arm, s.und, "OPEN", d);
+            if (wouldBlock != null) {
+                sink.event(now, s.arm, s.und, "DEFENCE_WOULD_BLOCK", Map.of("id", s.id, "why", wouldBlock));
+            }
             return true;
         }
 

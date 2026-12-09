@@ -77,3 +77,30 @@ create table lab.settlement (
     entered_at timestamptz   not null default now(),
     primary key (underlying, expiry)
 );
+
+-- Defence monitor (VIRTUAL): each open structure's risk once a minute, in rupees for its quantity
+-- (docs/plans/2026-12-09-defence-engine-design.md section 2). Alerts are lab.event rows (DEFENCE_ALERT / DEFENCE_CLEAR).
+create table lab.defence_snapshot (
+    run_id           bigint           not null references lab.run (id),
+    structure_id     bigint           not null,
+    at               timestamptz      not null,
+    spot             double precision,
+    forward          double precision,
+    atm_iv           double precision,
+    delta            double precision,          -- rupees per index point
+    gamma            double precision,          -- rupees per point squared (P&L ~ delta dS + gamma dS^2 / 2)
+    theta            double precision,          -- rupees per calendar day
+    vega             double precision,          -- rupees per vol point
+    liq_value        double precision,          -- closing every open leg now, depth-walked, net of exit costs
+    estimated        boolean          not null,
+    realized         double precision,
+    unrealized       double precision,
+    max_loss         double precision,          -- remaining worst loss at expiry; null for futures
+    stress_worst     double precision,
+    stress_cell      text,
+    margin           double precision,
+    short_dist_pct   double precision,
+    short_dist_sigma double precision,
+    liquidity        text             not null, -- OK, THIN, ILLIQUID, STALE
+    primary key (structure_id, at)
+);

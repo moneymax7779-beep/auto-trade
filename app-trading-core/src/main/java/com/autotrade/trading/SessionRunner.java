@@ -1355,6 +1355,8 @@ class SessionRunner implements ApplicationRunner {
                 java.nio.file.Files.writeString(dir.resolve("replay-" + from + "_" + to + "-structures.csv"),
                         com.autotrade.lab.LabReport.csv(m.structures));
                 java.nio.file.Files.write(dir.resolve("replay-" + from + "_" + to + "-events.txt"), m.events);
+                com.autotrade.lab.LabReport.snapshotsCsv(m.snapshots, dir.resolve("replay-" + from + "_" + to
+                        + "-defence.csv"));
             } catch (java.io.IOException e) {
                 log.warn("lab-replay: could not write the trade files: {}", e.toString());
             }

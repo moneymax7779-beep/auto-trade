@@ -203,4 +203,29 @@ class JdbcLabStoreIT {
         assertThat(fsp.apply("NIFTY", unseen)).isEqualTo(25510.0);
         assertThat(fsp.apply("SENSEX", before)).isNull();
     }
+
+    @Test
+    void theDefenceMonitorWritesOneRiskRowPerOpenStructurePerMinute() {
+        LabEngineTest t = new LabEngineTest();
+        LabConfig cfg = t.config(FLY);
+        JdbcLabStore store = new JdbcLabStore(dataSource, true, ENTRY, "lab.v1.yaml", "sha256:defence", "it");
+        LabEngine e = new LabEngine(new LabCalendar(Set.of(), Set.of()), cfg.arms, cfg.guards, cfg.pool(), store,
+                d -> null, true);
+        e.accept(t.index(ENTRY, "09:59:30", 26010));
+        t.flyQuotes(e, ENTRY, "09:59:40", 150, 151, 140, 141, 20, 21, 19, 20);
+        e.accept(t.index(ENTRY, "10:00:05", 26012));
+        for (int i = 0; i <= 3; i++) {                              // quotes every minute, as the feed sends them
+            t.flyQuotes(e, ENTRY, String.format("10:%02d:10", i), 150, 151, 140, 141, 20, 21, 19, 20);
+            e.accept(t.index(ENTRY, String.format("10:%02d:20", i), 26012));
+        }
+        e.finish(false);
+        long id = e.open().getFirst().id();
+        Map<String, Object> row = jdbc().queryForMap("select count(*) n, max(max_loss) ml, min(gamma) g, "
+                + "bool_and(not estimated) quoted, max(liquidity) liq from lab.defence_snapshot where structure_id = ?", id);
+        assertThat(((Number) row.get("n")).intValue()).isGreaterThanOrEqualTo(3);
+        assertThat(((Number) row.get("ml")).doubleValue()).isGreaterThan((500 - 249) * 65.0);
+        assertThat(((Number) row.get("g")).doubleValue()).isNegative();
+        assertThat(row.get("quoted")).isEqualTo(true);
+        assertThat(row.get("liq")).isEqualTo("OK");
+    }
 }

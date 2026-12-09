@@ -29,6 +29,7 @@ public final class JdbcLabStore implements LabSink {
     private final String scope;
     private final boolean live;
     private final List<Object[]> events = new ArrayList<>();
+    private final List<Object[]> snapshots = new ArrayList<>();
 
     /**
      * {@code live}: reuses the newest LIVE run with the same config hash (so open structures and guard state carry from
@@ -117,13 +118,34 @@ public final class JdbcLabStore implements LabSink {
     }
 
     @Override
-    public void flush() {
-        if (events.isEmpty()) {
-            return;
+    public void snapshot(DefenceRisk.Snapshot x) {
+        snapshots.add(new Object[]{runId, x.structureId(), Timestamp.from(x.at()), num(x.spot()), num(x.forward()),
+                num(x.atmIv()), num(x.delta()), num(x.gamma()), num(x.theta()), num(x.vega()), num(x.liqValue()),
+                x.estimated(), num(x.realized()), num(x.unrealized()), num(x.maxLoss()), num(x.stressWorst()),
+                x.stressCell(), num(x.margin()), num(x.shortDistPct()), num(x.shortDistSigma()), x.liquidity()});
+        if (snapshots.size() >= 500) {
+            flush();
         }
-        jdbc.batchUpdate("insert into lab.event (run_id, at, arm, underlying, kind, detail) values (?, ?, ?, ?, ?, ?::jsonb)",
-                events);
-        events.clear();
+    }
+
+    private static Double num(double v) {
+        return Double.isFinite(v) ? v : null;
+    }
+
+    @Override
+    public void flush() {
+        if (!events.isEmpty()) {
+            jdbc.batchUpdate("insert into lab.event (run_id, at, arm, underlying, kind, detail) values (?, ?, ?, ?, ?, "
+                    + "?::jsonb)", events);
+            events.clear();
+        }
+        if (!snapshots.isEmpty()) {
+            jdbc.batchUpdate("insert into lab.defence_snapshot (run_id, structure_id, at, spot, forward, atm_iv, delta, "
+                    + "gamma, theta, vega, liq_value, estimated, realized, unrealized, max_loss, stress_worst, "
+                    + "stress_cell, margin, short_dist_pct, short_dist_sigma, liquidity) values (?, ?, ?, ?, ?, ?, ?, ?, "
+                    + "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) on conflict do nothing", snapshots);
+            snapshots.clear();
+        }
     }
 
     @Override

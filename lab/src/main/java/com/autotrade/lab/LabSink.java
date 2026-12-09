@@ -26,6 +26,10 @@ public interface LabSink {
     /** Open structures to restore on a live start. */
     List<Structure> openStructures();
 
+    /** One defence risk snapshot (an open structure at one minute). */
+    default void snapshot(DefenceRisk.Snapshot s) {
+    }
+
     default void flush() {
     }
 
@@ -37,6 +41,12 @@ public interface LabSink {
         public final List<Structure> structures = new ArrayList<>();
         public final List<String> events = new ArrayList<>();
         public final Map<String, Map<String, Object>> states = new java.util.HashMap<>();
+        public final List<DefenceRisk.Snapshot> snapshots = new ArrayList<>();
+
+        @Override
+        public void snapshot(DefenceRisk.Snapshot s) {
+            snapshots.add(s);
+        }
 
         @Override
         public long opened(Structure s) {
