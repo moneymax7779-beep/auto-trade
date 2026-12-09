@@ -49,6 +49,19 @@ public final class ManualOrders {
     /** A chart order's largest size (the account's own lot, capital and loss checks still apply on top). */
     public static final int MAX_LOTS = 10;
     public static final double STOP_PCT = 25;
+
+    /**
+     * User 9 Dec 2026: when one lot at {@link #STOP_PCT} does not fit the account's stop-risk room (its day loss limit less
+     * the open positions' stops and today's loss), the buy takes one lot with its broker stop tightened to fit, never
+     * tighter than this (or the file's pool.min_stop_pct when its pool fits stops); refused only below it.
+     */
+    public static final double MIN_FITTED_STOP_PCT = 10;
+
+    /** The tightest broker stop a manual buy is fitted to on an account on {@code risk}. */
+    public static double fittedStopFloor(FollowerRisk risk) {
+        return risk != null && risk.pool() != null && risk.pool().fitsStop() ? risk.pool().minStopPct()
+                : MIN_FITTED_STOP_PCT;
+    }
     public static final List<String> UNDERLYINGS = List.of("NIFTY", "SENSEX");
     static final LocalTime FIRST_BUY = LocalTime.of(9, 15);
     /**
@@ -348,11 +361,22 @@ public final class ManualOrders {
                     // the account's turn takes fewer lots rather than none ("up to"): the quote says so first
                     sizing += String.format(" (%d lot(s): what the stop-risk room of %.0f allows)", fit, room.room());
                     lots = (int) fit;
+                } else if (fit < 1 && fittedStop(lotCost, offset, room.room(), fittedStopFloor(risk)) > 0) {
+                    // user 9 Dec 2026: one lot with a tighter broker stop instead of a refusal; said before the click
+                    double stop = fittedStop(lotCost, offset, room.room(), fittedStopFloor(risk));
+                    lots = 1;
+                    warnings.add(String.format("one lot only, with its broker stop at about %.1f %% instead of %.0f %%: "
+                            + "at %.0f %% one lot risks Rs %,.0f, but only Rs %,.0f of the Rs %,.0f day loss limit is left "
+                            + "(open positions' stops Rs %,.0f, lost today Rs %,.0f). Raise the loss limit to at least "
+                            + "Rs %,.0f (Accounts page or today's plan) for the full stop", stop, STOP_PCT, STOP_PCT,
+                            riskPerLot, Math.max(0, room.room()), room.limit(), room.openStops(), room.lostToday(),
+                            Math.ceil((room.limit() + (riskPerLot - room.room()) / (risk.maxStopRiskPct() / 100)) / 100)
+                                    * 100));
                 } else if (fit < 1) {
                     double need = room.limit() + (riskPerLot - room.room()) / (risk.maxStopRiskPct() / 100);
                     warnings.add(String.format("one lot risks Rs %,.0f at the %.0f %% broker stop, but only Rs %,.0f of "
-                            + "the Rs %,.0f day loss limit is left (open positions' stops Rs %,.0f, lost today Rs %,.0f): "
-                            + "this buy would be refused. Raise the loss limit to at least Rs %,.0f (Accounts page or "
+                            + "the Rs %,.0f day loss limit is left (open positions' stops Rs %,.0f, lost today Rs %,.0f), "
+                            + "not enough even with the broker stop at " + fittedStopFloor(risk) + " %%: this buy would be refused. Raise the loss limit to at least Rs %,.0f (Accounts page or "
                             + "today's plan) to take it", riskPerLot, STOP_PCT, Math.max(0, room.room()), room.limit(),
                             room.openStops(), room.lostToday(), Math.ceil(need / 100) * 100));
                 }
@@ -363,6 +387,19 @@ public final class ManualOrders {
         }
         Pick pick = new Pick(wide.underlying(), wide.side(), wide.spot(), wide.spotAt(), best, wide.candidates());
         return new AutoPick(pick, greeks, lots, riskPerLot, budget, riskPct, capital, sizing, List.copyOf(warnings));
+    }
+
+    /**
+     * The loosest broker stop (at most {@link #STOP_PCT}, rounded down to 0.5 %) at which one lot costing {@code lotCost}
+     * loses at most {@code room} filled at its limit, as the account's turn fits it (charges aside); 0 when even
+     * {@code floor} % loses more.
+     */
+    static double fittedStop(double lotCost, double offsetPct, double room, double floor) {
+        if (!(lotCost > 0) || !(room > 0)) {
+            return 0;
+        }
+        double stop = Math.min(STOP_PCT, Math.floor(200 * (1 - (1 - room / lotCost) / (1 - offsetPct / 100))) / 2);
+        return stop >= floor ? stop : 0;
     }
 
     /** The loss share of a position stopped at {@code stopPct} with its stop-limit {@code offsetPct} under the trigger. */

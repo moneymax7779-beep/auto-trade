@@ -949,6 +949,28 @@ public final class FollowerSimulator {
             lots = Math.min(lots, strategyCap);
         }
         long fit = stopRiskFit(day, p, price);
+        double entryStop = p.stopPct();
+        if (fit < 1 && lots >= 1 && (lots == 1 || p.lotsUpTo()) && manual(p) && risk.capsStopRisk()) {
+            // user 9 Dec 2026 (myzerodha: 18 manual buys refused STOP_RISK, one lot at the 25 % stop over the Rs 3,500
+            // limit's room): one lot with its broker stop tightened so that, filled at the stop's limit with the round
+            // trip's charges, it loses at most the room; never tighter than ManualOrders.fittedStopFloor (10 %)
+            long one = p.lotSize();
+            double room = stopRiskRoom(day) - charge(day.date, p.underlying(), Side.BUY, price, one)
+                    - charge(day.date, p.underlying(), Side.SELL, price, one);
+            PoolStop fitted = fitPoolStop(1, p.lotSize(), price, p.stopPct(), risk.orders().defaultStopPct(),
+                    risk.orders().stopLimitOffsetPct(), room, ManualOrders.fittedStopFloor(risk));
+            if (fitted.lots() >= 1) {
+                log.info("account {} ({}): manual buy {} {} -> 1 lot, broker stop {} -> {} % (the day's loss room {} "
+                        + "after charges)", day.account.id(), day.account.displayName(), p.symbol(), lots,
+                        Double.isNaN(p.stopPct()) ? "default" : p.stopPct(), fitted.stopPct(), Math.round(room));
+                lots = 1;
+                fit = 1;
+                entryStop = fitted.stopPct();
+            } else {
+                return reject(p, "STOP_RISK", stopRiskReason(day, p, price, ManualOrders.fittedStopFloor(risk))
+                        + " (even with the broker stop at " + ManualOrders.fittedStopFloor(risk) + " %)");
+            }
+        }
         if (fit < lots && p.lotsUpTo() && fit >= 1) {
             // the one-click buy (2 Dec 2026): its lots are "up to"; the account-wide stop-risk room (open positions'
             // stops, today's loss) takes fewer rather than none
@@ -971,7 +993,11 @@ public final class FollowerSimulator {
         if (fill.quantity() == 0) {
             return notFilled(day, p, fill);
         }
-        long positionId = insertPosition(day, p, p.side(), fill, Double.NaN);
+        if (!sameStop(entryStop, p.stopPct())) {
+            // a fitted manual stop is fitted again on what filled (the broker's ask, its buy charges), as a pool entry's
+            entryStop = poolStopAfterFill(day, p, fill, entryStop);
+        }
+        long positionId = insertPosition(day, p, p.side(), fill, Double.NaN, entryStop);
         protect(day, p, positionId);
         reconcileIfUnknown(day, p, fill);
         return done(p, fill.quantity());
