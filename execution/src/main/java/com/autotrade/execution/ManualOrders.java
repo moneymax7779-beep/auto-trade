@@ -68,26 +68,22 @@ public final class ManualOrders {
 
     /**
      * Why a LIVE manual buy on {@code account} would be refused now, or null (user 7 Dec 2026: "even the manual trade
-     * should be eligible for LIVE trade"). The LIVE gates of {@link FollowerSimulator}'s check, so the panel's
-     * reason and the buy's refusal say what the follower would: manual in the risk file's LIVE list, not turned OFF, in
-     * the account's effective LIVE list (the owner's global list and the account's own choice), and the file's manual day
-     * loss (follower-risk v29/v30: Rs 10,000) not reached. The day loss counted here is the closed manual positions' net
-     * today; the follower's check also marks an open one at the bid (one per index, so a second buy on the other index
-     * can still be refused there).
+     * should be eligible for LIVE trade"; 9 Dec 2026: "manual trading is always allowed by any trader account"). The
+     * LIVE gates of {@link FollowerSimulator}'s check, so the panel's reason and the buy's refusal say what the follower
+     * would: the risk file has LIVE limits, manual is not turned OFF by the owner, and the file's manual day loss
+     * (follower-risk v29/v30: Rs 10,000) is not reached. A manual buy is not one of the strategies chosen for LIVE (the
+     * file's list, the owner's global list, the account's or today's plan's choice): those choose the system's trades.
+     * The day loss counted here is the closed manual positions' net today; the follower's check also marks an open one at
+     * the bid (one per index, so a second buy on the other index can still be refused there).
      */
     public static String liveRefusal(DataSource dataSource, BrokerAccount account, FollowerRisk risk, LocalDate day) {
         String file = risk.version();
-        if (risk.live() == null || !risk.live().strategies().contains(STRATEGY)) {
-            return "its risk file " + file + " does not list manual as a LIVE strategy (follower-risk v29/v30 do)";
+        if (risk.live() == null) {
+            return "its risk file " + file + " has no LIVE limits";
         }
         LiveStrategies live = new LiveStrategies(dataSource);
         if (live.off().contains(STRATEGY)) {
             return "manual is turned OFF by the owner (Strategies)";
-        }
-        List<String> effective = live.effective(account.id(), risk);
-        if (!effective.contains(STRATEGY)) {
-            return "manual is not one of this account's LIVE strategies " + effective
-                    + " (the owner's global LIVE list and the account's own choice, Accounts page)";
         }
         double limit = risk.strategyLimits().dailyLossFor(STRATEGY);
         if (Double.isFinite(limit)) {
@@ -245,10 +241,12 @@ public final class ManualOrders {
     /**
      * What a BUY on the account would do now: the contract (the buyable strike whose delta is nearest {@link #TARGET_DELTA},
      * the tighter spread on a tie), its lots and the reasoning. {@code riskPerLot}: what one lot loses at the broker stop;
-     * {@code riskBudget}: what the buy may lose ({@code riskPct} % of {@code capital}).
+     * {@code riskBudget}: what the buy may lose ({@code riskPct} % of {@code capital}). {@code warnings} (user 9 Dec
+     * 2026): why the account's turn would refuse it as things stand (the stop-risk room under the loss limit, the day's
+     * loss stop), shown before the click.
      */
     public record AutoPick(Pick pick, Map<Long, Greeks> greeks, int lots, double riskPerLot, double riskBudget,
-                           double riskPct, double capital, String sizing) {
+                           double riskPct, double capital, String sizing, List<String> warnings) {
 
         public Greeks chosenGreeks() {
             return greeks.getOrDefault(pick.chosen().token(), Greeks.NONE);
@@ -306,8 +304,9 @@ public final class ManualOrders {
                 realisedNet(account.id(), account.equityFrom(), day));
         double riskPct = RISK_PCT;
         String sizing = RISK_PCT + " % of the capital at the stop";
+        FollowerRisk risk = null;
         try {
-            FollowerRisk risk = FollowerRisk.load(java.nio.file.Path.of(account.riskFile()));
+            risk = FollowerRisk.load(java.nio.file.Path.of(account.riskFile()));
             if (risk.pool() != null && risk.pool().applies(capital)) {
                 // v28: a pool fitted to the day's loss: a manual buy (its fixed 25 % stop) risks at most the day's limit
                 riskPct = risk.pool().fitsStop() ? Math.min(risk.pool().maxRiskPct(), risk.limits().dailyLossPct())
@@ -318,18 +317,113 @@ public final class ManualOrders {
             // an unreadable risk file: the manual 2 %, and the account's turn refuses what its file does not allow
         }
         double lotCost = best.ask() * best.lotSize();
-        double riskPerLot = lotCost * (1 - (1 - STOP_PCT / 100) * 0.95);   // the stop-limit fills up to 5 % below
+        double offset = risk == null || risk.orders() == null ? 5 : risk.orders().stopLimitOffsetPct();
+        double riskPerLot = lotCost * stopShare(STOP_PCT, offset);          // the stop-limit fills up to 5 % below
         double budget = riskPct / 100 * capital;
-        int lots = lots(lotCost, riskPerLot, budget, capital, best.askQuantity(), best.lotSize());
+        // user 9 Dec 2026: on a broker-routed account the cash is the broker's (its funds as last read today, less the
+        // file's buffer), not the allocation; with no reading the account's turn checks the broker's funds itself
+        Funds funds = account.tradeMode().needsBrokerFunds() ? brokerFunds(account.id(), day) : null;
+        double buffer = risk == null ? 10 : risk.limits().brokerFundsBufferPct();
+        double cash = account.tradeMode().needsBrokerFunds()
+                ? (funds == null ? Double.POSITIVE_INFINITY : funds.available() * (1 - buffer / 100) / 0.9)
+                : capital;
+        int lots = lots(lotCost, riskPerLot, budget, cash, best.askQuantity(), best.lotSize());
         if (lots < 1) {
-            throw new IllegalArgumentException(String.format("one lot of %s costs %.0f, over 90 %% of %s's capital %.0f: "
-                    + "nothing bought", best.symbol(), lotCost, account.displayName(), capital));
+            throw new IllegalArgumentException(funds != null
+                    ? String.format("one lot of %s costs %.0f, over the broker's usable funds %.0f (free %.0f less %.0f %%, "
+                    + "read %s IST): nothing bought", best.symbol(), lotCost, funds.available() * (1 - buffer / 100),
+                    funds.available(), buffer, hhmm(funds.at()))
+                    : String.format("one lot of %s costs %.0f, over 90 %% of %s's capital %.0f: nothing bought",
+                    best.symbol(), lotCost, account.displayName(), capital));
         }
         if (riskPerLot > budget) {
             sizing += String.format(" (one lot risks %.0f, over the %.0f budget: one lot, the least)", riskPerLot, budget);
         }
+        List<String> warnings = new ArrayList<>();
+        if (risk != null) {
+            StopRoom room = stopRoom(account, risk, capital, day);
+            if (room != null) {
+                long fit = riskPerLot > 0 ? (long) Math.floor(room.room() / riskPerLot) : lots;
+                if (fit >= 1 && fit < lots) {
+                    // the account's turn takes fewer lots rather than none ("up to"): the quote says so first
+                    sizing += String.format(" (%d lot(s): what the stop-risk room of %.0f allows)", fit, room.room());
+                    lots = (int) fit;
+                } else if (fit < 1) {
+                    double need = room.limit() + (riskPerLot - room.room()) / (risk.maxStopRiskPct() / 100);
+                    warnings.add(String.format("one lot risks Rs %,.0f at the %.0f %% broker stop, but only Rs %,.0f of "
+                            + "the Rs %,.0f day loss limit is left (open positions' stops Rs %,.0f, lost today Rs %,.0f): "
+                            + "this buy would be refused. Raise the loss limit to at least Rs %,.0f (Accounts page or "
+                            + "today's plan) to take it", riskPerLot, STOP_PCT, Math.max(0, room.room()), room.limit(),
+                            room.openStops(), room.lostToday(), Math.ceil(need / 100) * 100));
+                }
+            }
+        }
+        if (dayStopped(account.id(), day)) {
+            warnings.add("the day's loss stop fired on this account earlier today: no new buy today (exits still work)");
+        }
         Pick pick = new Pick(wide.underlying(), wide.side(), wide.spot(), wide.spotAt(), best, wide.candidates());
-        return new AutoPick(pick, greeks, lots, riskPerLot, budget, riskPct, capital, sizing);
+        return new AutoPick(pick, greeks, lots, riskPerLot, budget, riskPct, capital, sizing, List.copyOf(warnings));
+    }
+
+    /** The loss share of a position stopped at {@code stopPct} with its stop-limit {@code offsetPct} under the trigger. */
+    static double stopShare(double stopPct, double offsetPct) {
+        return 1 - (1 - stopPct / 100) * (1 - offsetPct / 100);
+    }
+
+    /** The broker's free funds as the engine last read them today (exec.broker_funds_reading, V76). */
+    record Funds(double available, Instant at) {
+    }
+
+    private Funds brokerFunds(long accountId, LocalDate day) {
+        return jdbc.query("select available, read_at from exec.broker_funds_reading where broker_account_id = ? "
+                + "and read_at >= ?", rs -> rs.next() ? new Funds(rs.getDouble("available"),
+                rs.getTimestamp("read_at").toInstant()) : null, accountId,
+                Timestamp.from(day.atStartOfDay(IST).toInstant()));
+    }
+
+    /**
+     * The stop-risk room as the account's turn counts it (follower-risk v14/v15, {@link FollowerSimulator}): the cap
+     * (max_stop_risk_pct_of_daily_loss of the account's own loss limit, else the file's % of the equity), less what the
+     * open positions could lose to their broker stops, less today's realised loss when the file counts it. Null when the
+     * file does not cap stop risk.
+     */
+    record StopRoom(double limit, double openStops, double lostToday, double room) {
+    }
+
+    private StopRoom stopRoom(BrokerAccount account, FollowerRisk risk, double equity, LocalDate day) {
+        if (!risk.capsStopRisk()) {
+            return null;
+        }
+        Double own = jdbc.queryForObject("select daily_loss_limit from acct.broker_account where id = ?", Double.class,
+                account.id());
+        double limit = own != null && own > 0 ? own : equity * risk.limits().dailyLossPct() / 100;
+        double offset = risk.orders() == null ? 0 : risk.orders().stopLimitOffsetPct();
+        double defaultStop = risk.orders() == null ? Double.NaN : risk.orders().defaultStopPct();
+        double openStops = 0;
+        for (Map<String, Object> pos : jdbc.queryForList("select quantity_open, average_entry, stop_pct from exec.position "
+                + "where broker_account_id = ? and status = 'OPEN' and quantity_open > 0", account.id())) {
+            double stop = pos.get("stop_pct") == null ? defaultStop : ((Number) pos.get("stop_pct")).doubleValue();
+            openStops += ((Number) pos.get("quantity_open")).longValue() * ((Number) pos.get("average_entry")).doubleValue()
+                    * (Double.isNaN(stop) ? 1 : stopShare(stop, offset));
+        }
+        double lost = 0;
+        if (risk.stopRiskCountsRealised()) {
+            Double net = jdbc.queryForObject("select coalesce(sum(realised_gross - charges), 0) from exec.position where "
+                    + "broker_account_id = ? and status = 'CLOSED' and (closed_at at time zone 'Asia/Kolkata')::date = ?",
+                    Double.class, account.id(), Date.valueOf(day));
+            lost = Math.max(0, net == null ? 0 : -net);
+        }
+        double cap = limit * risk.maxStopRiskPct() / 100;
+        return new StopRoom(cap, openStops, lost, cap - openStops - lost);
+    }
+
+    /** Whether the day's loss stop already fired on the account (it holds all day, whatever the limit is now). */
+    private boolean dayStopped(long accountId, LocalDate day) {
+        return Boolean.TRUE.equals(jdbc.queryForObject("select exists (select 1 from exec.audit_log where broker_account_id "
+                + "= ? and action = 'DAILY_LOSS_STOP' and (at at time zone 'Asia/Kolkata')::date = ?) or exists (select 1 "
+                + "from exec.trade_intent where broker_account_id = ? and reject_code = 'DAILY_LOSS' and (created_at at "
+                + "time zone 'Asia/Kolkata')::date = ?)", Boolean.class, accountId, Date.valueOf(day), accountId,
+                Date.valueOf(day)));
     }
 
     /** The confirmed candidate when it is still buyable and its delta within {@link #KEEP_CONFIRMED_GAP} of the best. */
@@ -869,6 +963,10 @@ public final class ManualOrders {
             throw new IllegalArgumentException("side: CE or PE");
         }
         return s;
+    }
+
+    private static String hhmm(Instant at) {
+        return LocalTime.ofInstant(at, IST).format(java.time.format.DateTimeFormatter.ofPattern("HH:mm"));
     }
 
     private static String ist(Instant at) {

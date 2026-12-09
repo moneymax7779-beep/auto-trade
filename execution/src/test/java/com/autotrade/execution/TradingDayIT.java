@@ -208,6 +208,64 @@ class TradingDayIT {
         assertThat(new TradingDay(dataSource).idle(new AccountStore(dataSource).byId(w.real()).orElseThrow())).isFalse();
     }
 
+    /**
+     * User 9 Dec 2026: a LIVE account's free funds at its broker are kept in exec.broker_funds_reading (what a capital
+     * raise is checked against), read at most once a minute per account; a failed read never fails the turn.
+     */
+    @Test
+    void theBrokersFundsAreRecordedAtMostOnceAMinuteAndAFailedReadIsHarmless() {
+        Workspace w = workspace("funda", TradingDay.today(), true);
+        BrokerAccount real = new AccountStore(dataSource).byId(w.real()).orElseThrow();
+        java.util.concurrent.atomic.AtomicReference<Object> funds = new java.util.concurrent.atomic.AtomicReference<>(
+                54_321.456);
+        java.util.concurrent.atomic.AtomicInteger reads = new java.util.concurrent.atomic.AtomicInteger();
+        com.autotrade.broker.BrokerConnection connection = (com.autotrade.broker.BrokerConnection) java.lang.reflect.Proxy
+                .newProxyInstance(getClass().getClassLoader(), new Class<?>[] {com.autotrade.broker.BrokerConnection.class},
+                        (proxy, method, args) -> {
+                            if (!method.getName().equals("availableFunds")) {
+                                throw new UnsupportedOperationException(method.getName());
+                            }
+                            reads.incrementAndGet();
+                            if (funds.get() instanceof RuntimeException e) {
+                                throw e;
+                            }
+                            return funds.get();
+                        });
+        CostModel costs = CostModel.from(ThresholdConfig.load(Path.of("..", "config", "costs",
+                "india-index-options-costs.v2.yaml")));
+        QuoteSource none = (d, u, t, at) -> Double.NaN;
+        try (ExecutionLoop loop = new ExecutionLoop(dataSource, "ignored", "*", "worker-TD", costs, none, 1e9)) {
+            loop.recordFunds(real, connection);
+            assertThat(reading(w.real())).isEqualTo("54321.46");
+            funds.set(10_000.0);
+            loop.recordFunds(real, connection);
+            assertThat(reads.get()).as("once a minute").isEqualTo(1);
+            assertThat(reading(w.real())).isEqualTo("54321.46");
+        }
+        try (ExecutionLoop loop = new ExecutionLoop(dataSource, "ignored", "*", "worker-TD", costs, none, 1e9)) {
+            funds.set(new com.autotrade.broker.BrokerException(com.autotrade.broker.BrokerException.Kind.RETRYABLE, "busy"));
+            loop.recordFunds(real, connection);
+            assertThat(reading(w.real())).as("a failed read keeps the older reading").isEqualTo("54321.46");
+        }
+        try (ExecutionLoop loop = new ExecutionLoop(dataSource, "ignored", "*", "worker-TD", costs, none, 1e9)) {
+            funds.set(new IllegalStateException("bad answer"));
+            loop.recordFunds(real, connection);
+            funds.set(61_000.0);
+            loop.recordFunds(real, connection);
+            assertThat(reading(w.real())).as("the minute counts from the failed try").isEqualTo("54321.46");
+        }
+        try (ExecutionLoop loop = new ExecutionLoop(dataSource, "ignored", "*", "worker-TD", costs, none, 1e9)) {
+            loop.recordFunds(real, connection);
+            assertThat(reading(w.real())).as("overwritten by the next read").isEqualTo("61000.00");
+        }
+        assertThat(reads.get()).isEqualTo(4);
+    }
+
+    private static String reading(long accountId) {
+        return jdbc.queryForObject("select available::text from exec.broker_funds_reading where broker_account_id = ?",
+                String.class, accountId);
+    }
+
     @Test
     void anIdleRealAccountGetsNoTurnAndItsExitsAndAddsAreClosed() {
         LocalDate today = TradingDay.today();

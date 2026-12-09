@@ -463,7 +463,8 @@ class AccountAdminController {
         Access.require(user.manages(a.tenantId()), user.support(a.tenantId())
                 ? "SUPPORT needs the member's grant (their Settings page) to change settings"
                 : "only an OWNER or ADMIN may change an account's settings");
-        // the trader day-link rules here too (review 30 Nov 2026): the admin's ceilings, only tighter after 09:15
+        // the trader day-link rules here too (review 30 Nov 2026): the admin's ceilings; user 9 Dec 2026: a capital raise
+        // only up to the broker's funds, the loss limit at most the capital, at any time of the day
         String refused = DayRules.money(jdbc, tradingDays, java.time.Clock.systemUTC(), user, a, body.allocation(),
                 body.dailyLossLimit(), Boolean.TRUE.equals(body.clearDailyLossLimit()));
         require(refused == null, refused);

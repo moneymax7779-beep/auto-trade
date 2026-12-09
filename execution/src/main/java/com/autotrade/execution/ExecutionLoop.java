@@ -167,6 +167,9 @@ public final class ExecutionLoop implements AutoCloseable {
         this.entryHoldAfter = after;
         return this;
     }
+    /** How often a LIVE account's broker funds are read for {@code exec.broker_funds_reading} ({@link #recordFunds}). */
+    static final java.time.Duration FUNDS_EVERY = java.time.Duration.ofSeconds(60);
+    private final Map<Long, Instant> fundsRead = new ConcurrentHashMap<>();
     private final Map<Long, FollowerRisk> risks = new ConcurrentHashMap<>();
     private final Map<Long, String> signatures = new ConcurrentHashMap<>();
     private final Map<Long, AccountStatus> status = new ConcurrentHashMap<>();
@@ -623,6 +626,9 @@ public final class ExecutionLoop implements AutoCloseable {
                         reconciled.put(account.id(), Instant.now());
                     }
                 }
+            }
+            if (route.connection() != null && route.venue().live()) {
+                recordFunds(account, route.connection());       // user 9 Dec 2026: what a capital raise is checked against
             }
             FollowerSimulator simulator = simulators.computeIfAbsent(account.id(), id -> follower(account, risk, route,
                     epoch));
@@ -1420,6 +1426,36 @@ public final class ExecutionLoop implements AutoCloseable {
 
     private <T> T onLane(BrokerAccount account, LaneWork<T> work) throws Exception {
         return onLane(account, false, work);
+    }
+
+    /**
+     * User 9 Dec 2026 ("adjust my capital and loss limit any time of the day, as long as broker capital exists"): a LIVE
+     * account's free funds at its broker, read here on the account's own lane at most every {@link #FUNDS_EVERY} and kept
+     * in {@code exec.broker_funds_reading}, where the Accounts page and today's plan check a capital raise against it.
+     * Never while a person's exit waits for the lane; a failed read is logged and never fails the turn (the next try is a
+     * minute later; an older reading simply stays).
+     */
+    void recordFunds(BrokerAccount account, com.autotrade.broker.BrokerConnection connection) {
+        Instant last = fundsRead.get(account.id());
+        Instant now = Instant.now();
+        if (last != null && last.plus(FUNDS_EVERY).isAfter(now) || exitWaiting(account.id())) {
+            return;
+        }
+        fundsRead.put(account.id(), now);
+        try {
+            double available = connection.availableFunds();
+            if (!Double.isFinite(available)) {
+                return;
+            }
+            jdbc.update("insert into exec.broker_funds_reading (broker_account_id, available, read_at) values (?, ?, ?) "
+                    + "on conflict (broker_account_id) do update set available = excluded.available, read_at = "
+                    + "excluded.read_at", account.id(), java.math.BigDecimal.valueOf(available)
+                    .setScale(2, java.math.RoundingMode.HALF_UP), java.sql.Timestamp.from(now));
+        } catch (BrokerException e) {
+            log.debug("account {}: broker funds not read ({}): {}", account.id(), e.kind(), e.getMessage());
+        } catch (RuntimeException e) {
+            log.warn("account {}: broker funds not recorded: {}", account.id(), e.toString());
+        }
     }
 
     /** Whether a person's exit waits for the account's lane now (its running turn yields to it). */

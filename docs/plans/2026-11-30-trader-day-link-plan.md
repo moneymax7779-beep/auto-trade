@@ -19,6 +19,21 @@ outside market hours.
    unchanged).
 4. The trader sets capital, loss limit and strategies within the platform admin's ceilings.
 5. After 09:15 IST only tightening (lower capital or loss limit, LIVE → PAPER/OFF); loosening needs the platform admin.
+   *Amended 9 Dec 2026 (user: "adjust my capital and loss limit any time of the day, as long as broker capital
+   exists"):* capital and loss limit change at any time, within the ceilings; a capital raise only up to the broker's
+   funds (`exec.broker_funds_reading`, V76, read by the engine on a LIVE account's lane at most once a minute, plus the
+   premium in open positions; no reading today: allowed, entries are capped at order time). The loss limit stays at
+   most the capital. After 09:15 no new LIVE strategy or index is unchanged. A day's loss stop that fired stays latched
+   when the limit is raised.
+   *Same day (user: "manual trading is always allowed by any trader account"):* a manual buy is not one of the
+   strategies chosen for LIVE (only the file's LIVE limits and the owner's OFF switch), a broker account's manual buy is
+   held to the broker's funds instead of the allocation's premium caps, a Telegram link session reaches the manual
+   BUY / EXIT (the panel is on the Today page), and the quote warns before the click when the stop-risk room or the
+   day's loss stop would refuse it.
+   *Same day ("budget below 1 lac rupees should use the full capital and trade, honoring the stop loss limit, which
+   ever strategy triggers first open that position"):* follower-risk v32 = v31 + v28's pool (Rs 1 L or less: 97 % on
+   the first signal, one position, broker stop fitted to the day's loss room, sized down under a 10 % stop); V77 moves
+   real accounts of Rs 1 L or less on v29-v31 and their paper twins to v32 (audited SMALL_ACCOUNT_POOL).
 
 ## What exists (main a9e89a42) and is reused
 

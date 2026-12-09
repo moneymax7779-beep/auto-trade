@@ -21,6 +21,13 @@ class DayLinkScopeTest {
         assertThat(DayLinkScope.allowed("POST", "/api/execution/accounts/12/flatten")).isTrue();
         assertThat(DayLinkScope.allowed("POST", "/api/execution/accounts/12/positions/99/exit")).isTrue();
         assertThat(DayLinkScope.allowed("POST", "/api/execution/day-links/revoke")).isTrue();
+        // user 9 Dec 2026: manual trading from a link session too
+        assertThat(DayLinkScope.allowed("GET", "/api/execution/manual/accounts")).isTrue();
+        assertThat(DayLinkScope.allowed("GET", "/api/execution/accounts/12/manual")).isTrue();
+        assertThat(DayLinkScope.allowed("GET", "/api/execution/accounts/12/manual/auto-quote")).isTrue();
+        assertThat(DayLinkScope.allowed("POST", "/api/execution/accounts/12/manual/buy")).isTrue();
+        assertThat(DayLinkScope.allowed("POST", "/api/execution/accounts/12/manual/exit")).isTrue();
+        assertThat(DayLinkScope.allowed("POST", "/api/execution/accounts/12/chart-orders")).as("chart orders").isFalse();
 
         assertThat(DayLinkScope.allowed("POST", "/api/execution/accounts/12/settings")).as("settings").isFalse();
         assertThat(DayLinkScope.allowed("POST", "/api/execution/accounts/12/live-strategies")).isFalse();

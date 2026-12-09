@@ -32,6 +32,24 @@ class CapitalPolicyTest {
         assertThat(POLICY.checkEntry(TradeMode.LIVE, 200_000, 90_000, 150_000, 0, 5_000_000).code()).isEqualTo("CAPITAL");
     }
 
+    /**
+     * User 9 Dec 2026 ("manual trading is always allowed by any trader account"): a manual buy on a broker-routed account
+     * is held to the broker's real funds and the day's loss, not to the allocation's caps; a PAPER account keeps them.
+     */
+    @Test
+    void aManualBuyOnABrokerAccountIsHeldToTheBrokersFundsNotTheAllocation() {
+        assertThat(POLICY.checkEntry(TradeMode.LIVE, 200_000, 110_000, 150_000, 0, 5_000_000, Double.NaN, true).approved())
+                .isTrue();
+        assertThat(POLICY.checkEntry(TradeMode.DRY_RUN, 200_000, 110_000, 150_000, 0, 5_000_000, Double.NaN, true)
+                .approved()).isTrue();
+        assertThat(POLICY.checkEntry(TradeMode.LIVE, 200_000, 110_000, 0, 0, 100_000, Double.NaN, true).code())
+                .as("the broker's funds less the 10 % buffer").isEqualTo("BROKER_FUNDS");
+        assertThat(POLICY.checkEntry(TradeMode.LIVE, 200_000, 10_000, 0, -5_000, 1e6, 5_000, true).code())
+                .as("the day's loss still stops it").isEqualTo("DAILY_LOSS");
+        assertThat(POLICY.checkEntry(TradeMode.PAPER, 200_000, 110_000, 0, 0, Double.NaN, Double.NaN, true).code())
+                .as("a PAPER account's money is its allocation").isEqualTo("PER_TRADE");
+    }
+
     @Test
     void theDailyLossLimitStopsEntries() {
         assertThat(POLICY.checkEntry(TradeMode.LIVE, 200_000, 10_000, 0, -39_999, 1e6).approved()).isTrue();

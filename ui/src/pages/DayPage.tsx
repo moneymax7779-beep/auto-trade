@@ -3,12 +3,13 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { BROKER_NAMES, get, plainError, postJson, type ExecMe, type LoginResult } from "../api";
 import { Loading, Panel } from "../components/ui";
 import { INDICES, IndexPicker } from "../components/IndexPicker";
+import { ManualTradePanel } from "../components/ManualTradePanel";
 
 /**
  * Today's page (trader day link, plan docs/plans/2026-11-30-trader-day-link-plan.md): for each real broker account of a
  * member workspace, the broker login, today's capital, loss limit and strategies (LIVE / PAPER / OFF), Confirm, the day's
- * PAPER/LIVE switch and the stop controls. Opened from the Telegram day link (a limited session that sees only this page)
- * or from the menu. The platform admin also sets each account's ceilings here.
+ * PAPER/LIVE switch, the stop controls and the manual BUY CE / PE / EXIT. Opened from the Telegram day link (a limited
+ * session that sees only this page) or from the menu. The platform admin also sets each account's ceilings here.
  */
 
 interface DayPlan { capital: number; dailyLossLimit: number; live: string[]; paper: string[]; at: string; viaLink: boolean;
@@ -87,7 +88,7 @@ export function DayPage() {
       <div className="flex flex-wrap items-baseline justify-between gap-2">
         <h1 className="text-lg font-semibold">Today · {d.day}</h1>
         <span className="text-sm text-muted">{!d.tradingDay ? "not a trading day" : !d.marketOpen ? "before the open"
-          : restricted ? "market open: a confirmed plan can only lower risk now" : "market open"}</span>
+          : restricted ? "market open: capital and loss limit can still change (up to the broker's funds); no new LIVE strategy or index" : "market open"}</span>
       </div>
       {me.data?.dayLink && (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-warn/40 bg-warn/10 px-4 py-2 text-sm">
@@ -102,6 +103,9 @@ export function DayPage() {
         Brokers page (sign in on the site).</p>}
       {d.accounts.map((a) => <AccountDay key={a.id} a={a} day={d} admin={admin}
         onChange={() => client.invalidateQueries({ queryKey: ["day"] })} />)}
+      {/* user 9 Dec 2026: "manual trading is always allowed by any trader account", a Telegram link session included
+          (this is the only page it sees); nothing shows when no account may be bought or exited on */}
+      {d.tradingDay && <ManualTradePanel />}
     </div>
   );
 }

@@ -187,7 +187,7 @@ class DayPlanIT {
     }
 
     @Test
-    void aPlanStaysWithinTheCeilingsAndTheChoosableStrategiesAndOnlyTightensAfterTheOpen() {
+    void aPlanStaysWithinTheCeilingsAndTheChoosableStrategiesAndTheBrokersFundsAndOnlyTightensLiveAfterTheOpen() {
         assertThat(tradingDays.isTradingDay(LocalDate.of(2026, 12, 1))).isTrue();
         long ravi = member("ravi", "OWNER");
         long acc = account("ravi", ravi, "Kite", "RV1234");
@@ -243,12 +243,32 @@ class DayPlanIT {
         assertThat(jdbc.queryForObject("select count(*) from exec.audit_log where broker_account_id = ? and action = "
                 + "'DAY_PLAN'", Long.class, acc)).isOne();
 
-        // from 09:15 only tighter, except for the platform admin
+        // user 9 Dec 2026: from 09:15 capital and loss limit still change, a raise only up to the broker's funds;
+        // LIVE strategies and indices stay tighten-only, except for the platform admin
         DayPlanController open = at("2026-12-01T10:00:00");
-        assertThat(reason(() -> open.setPlan("ravi", acc, plan(160_000, 15_000, List.of("ma-cross"), List.of()))))
-                .contains("capital can only go down");
-        assertThat(reason(() -> open.setPlan("ravi", acc, plan(150_000, 16_000, List.of("ma-cross"), List.of()))))
-                .contains("loss limit can only go down");
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> openRows = (List<Map<String, Object>>) open.day("ravi").get("accounts");
+        assertThat(openRows).singleElement().satisfies(r -> assertThat(r).as("LIVE / index only")
+                .containsEntry("tightenOnly", true));
+        open.setPlan("ravi", acc, plan(160_000, 16_000, List.of("ma-cross"), List.of()));
+        assertThat(DayPlanController.plan(jdbc, acc, LocalDate.of(2026, 12, 1)).capital())
+                .as("a raise with no funds reading from today").isEqualTo(160_000);
+        assertThat(DayPlanController.plan(jdbc, acc, LocalDate.of(2026, 12, 1)).dailyLossLimit()).isEqualTo(16_000);
+        jdbc.update("insert into exec.broker_funds_reading (broker_account_id, available, read_at) values (?, 120000, "
+                + "'2026-11-30 15:00:00+05:30')", acc);
+        open.setPlan("ravi", acc, plan(170_000, 16_000, List.of("ma-cross"), List.of()));
+        assertThat(DayPlanController.plan(jdbc, acc, LocalDate.of(2026, 12, 1)).capital())
+                .as("yesterday's reading does not count").isEqualTo(170_000);
+        jdbc.update("update exec.broker_funds_reading set read_at = '2026-12-01 09:58:00+05:30' where broker_account_id = ?",
+                acc);
+        assertThat(reason(() -> open.setPlan("ravi", acc, plan(180_000, 16_000, List.of("ma-cross"), List.of()))))
+                .isEqualTo("capital: at most Rs 120,000 at the broker (free Rs 120,000 + Rs 0 in open positions, read "
+                        + "09:58 IST)");
+        open.setPlan("ravi", acc, plan(150_000, 15_000, List.of("ma-cross"), List.of()));
+        assertThat(DayPlanController.plan(jdbc, acc, LocalDate.of(2026, 12, 1)).capital())
+                .as("lowering always passes, even above the broker's funds").isEqualTo(150_000);
+        assertThat(reason(() -> open.setPlan("ravi", acc, plan(150_000, 160_000, List.of("ma-cross"), List.of()))))
+                .contains("at most the capital");
         assertThat(reason(() -> open.setPlan("ravi", acc, plan(150_000, 15_000, List.of("ma-cross",
                 "early-confirm-runner"), List.of())))).contains("no strategy can be added to LIVE");
         open.setPlan("ravi", acc, plan(100_000, 10_000, List.of(), List.of("ma-cross", "early-confirm-runner")));
@@ -278,6 +298,66 @@ class DayPlanIT {
         RequestContextHolder.resetRequestAttributes();
         open.setPlan("satya", acc, plan(180_000, 15_000, List.of("ma-cross"), List.of()));
         assertThat(DayPlanController.plan(jdbc, acc, LocalDate.of(2026, 12, 1)).capital()).isEqualTo(180_000);
+    }
+
+    /**
+     * User 9 Dec 2026: the Accounts page's settings change capital and loss limit at any time of the day, within the
+     * platform admin's ceilings and the broker's funds as the engine last read them today, plus the premium in the
+     * account's open positions; lowering always passes; the loss limit never above the capital.
+     */
+    @Test
+    void theAccountsPageRaisesCapitalAnyTimeUpToTheBrokersFundsAndKeepsTheLossLimitWithinTheCapital() {
+        long asha = member("asha", "OWNER");
+        long acc = account("asha", asha, "Kite", "AS1234");
+        DayPlanController today = now();
+        today.setPlan("asha", acc, plan(100_000, 5_000, List.of(), List.of("ma-cross")));
+        // a plan exists today: before 9 Dec a raise after 09:15 was refused here; now only the broker's funds count
+        admin.settings("asha", acc, settings(150_000.0, null));
+        assertThat(capital(acc)).as("no funds reading from today: the raise passes").isEqualTo(150_000);
+
+        jdbc.update("insert into exec.broker_funds_reading (broker_account_id, available, read_at) values (?, 160000, now())",
+                acc);
+        long batch = jdbc.queryForObject("insert into exec.trade_batch (tenant_id, source, idempotency_key, status) values "
+                + "(?, 'MANUAL', ?, 'DONE') returning id", Long.class, asha, "funds-" + acc);
+        long intent = jdbc.queryForObject("insert into exec.trade_intent (tenant_id, trade_batch_id, broker_account_id, "
+                + "broker_type, execution_mode, strategy_id, priority, underlying, action, option_side, state, "
+                + "idempotency_key) values (?, ?, ?, 'ZERODHA', 'DRY_RUN', 'ma-cross', 1, 'NIFTY', 'ENTER', 'PE', "
+                + "'EXECUTED', ?) returning id", Long.class, asha, batch, acc, "funds-" + acc);
+        jdbc.update("insert into exec.position (tenant_id, broker_account_id, entry_trade_intent_id, strategy_id, underlying, "
+                + "option_side, instrument_token, instrument_key, symbol, quantity_open, average_entry, opened_at, status) "
+                + "values (?, ?, ?, 'ma-cross', 'NIFTY', 'CE', 3000050001, 'NSE_FO|50001', 'NIFTY 23200 CE', 100, 200, now(), "
+                + "'OPEN')", asha, acc, intent);
+        String refused = reason(() -> admin.settings("asha", acc, settings(190_000.0, null)));
+        assertThat(refused).startsWith("capital: at most Rs 180,000 at the broker (free Rs 160,000 + Rs 20,000 in open "
+                + "positions, read ").endsWith(" IST)");
+        assertThat(capital(acc)).isEqualTo(150_000);
+        admin.settings("asha", acc, settings(180_000.0, null));
+        assertThat(capital(acc)).as("free funds + the premium in open positions").isEqualTo(180_000);
+        admin.settings("asha", acc, settings(80_000.0, null));
+        assertThat(capital(acc)).as("lowering always passes").isEqualTo(80_000);
+
+        // the loss limit: raised at any time, never above the capital
+        admin.settings("asha", acc, settings(null, 8_000.0));
+        assertThat(jdbc.queryForObject("select daily_loss_limit from acct.broker_account where id = ?", Double.class, acc))
+                .isEqualTo(8_000);
+        assertThat(reason(() -> admin.settings("asha", acc, settings(null, 90_000.0)))).contains("at most the capital");
+        assertThat(reason(() -> admin.settings("asha", acc, settings(5_000.0, null))))
+                .contains("at most the capital (Rs 5,000); the loss limit is Rs 8,000 now: lower it too");
+        admin.settings("asha", acc, settings(5_000.0, 4_000.0));
+        assertThat(capital(acc)).isEqualTo(5_000);
+
+        // the platform admin (with the member's grant) is not bound by the broker's funds
+        grant(asha, "asha");
+        admin.settings("satya", acc, settings(900_000.0, null));
+        assertThat(capital(acc)).isEqualTo(900_000);
+    }
+
+    private static AccountAdminController.Settings settings(Double allocation, Double loss) {
+        return new AccountAdminController.Settings(allocation, null, loss, null, null, null, null, null);
+    }
+
+    private static double capital(long acc) {
+        return jdbc.queryForObject("select allocated_capital from acct.broker_account where id = ?", Double.class, acc);
     }
 
     @Test
