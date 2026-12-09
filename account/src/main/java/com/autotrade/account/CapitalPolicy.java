@@ -43,6 +43,17 @@ public final class CapitalPolicy {
      */
     public EntryDecision checkEntry(TradeMode mode, double equity, double premium, double openPremium, double todayNet,
                                     double brokerAvailableFunds, double dailyLossLimit) {
+        return checkEntry(mode, equity, premium, openPremium, todayNet, brokerAvailableFunds, dailyLossLimit, false);
+    }
+
+    /**
+     * The same; {@code brokerOnly} (a trader's manual buy, user 9 Dec 2026: "manual trading is always allowed by any
+     * trader account"): on a broker-routed mode (DRY_RUN, LIVE) the allocation's caps (premium per trade, premium open)
+     * do not apply, only the broker's real funds (and the day's loss); a PAPER account, whose money is its allocation,
+     * keeps them.
+     */
+    public EntryDecision checkEntry(TradeMode mode, double equity, double premium, double openPremium, double todayNet,
+                                    double brokerAvailableFunds, double dailyLossLimit, boolean brokerOnly) {
         if (!(premium > 0)) {
             return EntryDecision.refuse("NO_PREMIUM", "entry premium unknown or zero");
         }
@@ -54,13 +65,14 @@ public final class CapitalPolicy {
             return EntryDecision.refuse("DAILY_LOSS", "day net " + rupees(todayNet) + " at or beyond the loss limit -"
                     + rupees(lossLimit));
         }
+        boolean allocationCaps = !(brokerOnly && mode.needsBrokerFunds());
         double perTrade = equity * limits.maxPremiumPerTradePct() / 100;
-        if (premium > perTrade) {
+        if (allocationCaps && premium > perTrade) {
             return EntryDecision.refuse("PER_TRADE", "premium " + rupees(premium) + " over the per-trade cap "
                     + rupees(perTrade));
         }
         double free = equity * limits.maxOpenPremiumPct() / 100 - Math.max(0, openPremium);
-        if (premium > free) {
+        if (allocationCaps && premium > free) {
             return EntryDecision.refuse("CAPITAL", "premium " + rupees(premium) + " over free capital " + rupees(free));
         }
         if (mode.needsBrokerFunds()) {

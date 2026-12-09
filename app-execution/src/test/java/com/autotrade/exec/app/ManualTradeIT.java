@@ -26,8 +26,8 @@ import com.zaxxer.hikari.HikariDataSource;
 
 /**
  * The manual trade API (user, 9 Nov 2026): follower accounts only, each scoped to its tenant; a viewer reads but never
- * buys; a buy is confirmed with "BUY", a LIVE account's with "BUY LIVE"; EXIT with "EXIT"; a LIVE account whose risk file
- * does not list manual says so before anything is tried; the worker's refusal is a 409 with its reason.
+ * buys; a buy is confirmed with "BUY", a LIVE account's with "BUY LIVE"; EXIT with "EXIT"; a LIVE account's risk file need
+ * not list manual (user 9 Dec 2026: manual trading is always allowed); the worker's refusal is a 409 with its reason.
  */
 @Testcontainers(disabledWithoutDocker = true)
 class ManualTradeIT {
@@ -100,11 +100,12 @@ class ManualTradeIT {
     }
 
     @Test
-    void followerAccountsOnlyAndALiveRiskFileWithoutManualSaysSo() {
+    void followerAccountsOnlyAndALiveRiskFileWithoutManualStillBuys() {
         List<Map<String, Object>> mine = api.manualAccounts("kc-alice");
         assertThat(mine).extracting(m -> m.get("name")).containsExactly("ALICE-PAPER", "ALICE-KITE7", "ALICE-KITE8");
         assertThat(mine).filteredOn(m -> m.get("name").equals("ALICE-KITE7")).singleElement()
-                .satisfies(m -> assertThat((String) m.get("liveBlocked")).contains("does not list manual"));
+                .as("user 9 Dec 2026: manual is not one of the strategies chosen for LIVE; LIVE limits are enough")
+                .satisfies(m -> assertThat(m.get("liveBlocked")).isNull());
         assertThat(mine).filteredOn(m -> m.get("name").equals("ALICE-KITE8")).singleElement()
                 .satisfies(m -> assertThat(m.get("liveBlocked")).isNull());
         assertThat(mine).allSatisfy(m -> {

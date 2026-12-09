@@ -182,7 +182,8 @@ class ManualTradeController {
         if (a.tradeMode() == TradeMode.LIVE) {
             try {
                 // the follower's own LIVE gates (7 Dec 2026), so an enabled button is never a buy refused with
-                // LIVE_STRATEGY: the file's list, OFF, the account's effective list, the manual day loss
+                // LIVE_STRATEGY: the file's LIVE limits, OFF, the manual day loss (9 Dec 2026: not the account's chosen
+                // LIVE strategies, which choose the system's trades)
                 why = ManualOrders.liveRefusal(jdbc.getDataSource(), a, FollowerRisk.load(Path.of(a.riskFile())),
                         service.day());
             } catch (RuntimeException e) {
@@ -223,6 +224,7 @@ class ManualTradeController {
         out.put("riskPct", a.riskPct());
         out.put("capital", Math.round(a.capital()));
         out.put("sizing", a.sizing());
+        out.put("warnings", a.warnings());                    // user 9 Dec 2026: why the turn would refuse it, before the click
         out.put("stopPct", ManualOrders.STOP_PCT);
         out.put("targetDelta", ManualOrders.TARGET_DELTA);
         out.put("delta", finite(g.delta()));

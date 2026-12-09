@@ -74,6 +74,7 @@ class LiveIT {
     private static final String V23 = "../config/risk/follower-risk.v23.yaml";
     private static final String V24 = "../config/risk/follower-risk.v24.yaml";
     private static final String V28 = "../config/risk/follower-risk.v28.yaml";
+    private static final String V32 = "../config/risk/follower-risk.v32.yaml";
     /** The worker's broker rules (16 Nov 2026, A1): ZERODHA's last LIVE entry 15:10, square-off 15:20. */
     private static final BrokerRules RULES = BrokerRules.load(Path.of("..", "config", "brokers", "broker-rules.v1.yaml"));
     private static final int LOT = 65;
@@ -408,8 +409,18 @@ class LiveIT {
         }
         try (BrokerConnections registry = registry()) {
             enter(group, signalSession(group), "ma-cross", 2);
-            follower(registry, a).withClock(Clock.fixed(CLOCK.instant().plusSeconds(7), IST)).run(a, group, DAY);
+            FollowerSimulator restarted = follower(registry, a).withClock(Clock.fixed(CLOCK.instant().plusSeconds(7), IST));
+            restarted.run(a, group, DAY);
             assertThat(intentState(a)).isEqualTo("REJECTED_DAILY_LOSS");
+
+            // user 9 Dec 2026: capital and loss limit change at any time of the day, but raising them after the stop
+            // fired does not reopen entries that day (the day is rebuilt and the stop re-latched from its audit row)
+            jdbc.update("update acct.broker_account set daily_loss_limit = 50000, allocated_capital = allocated_capital * 2 "
+                    + "where id = ?", a.id());
+            BrokerAccount raised = new AccountStore(dataSource).byId(a.id()).orElseThrow();
+            enter(group, signalSession(group), "oi-burst-cross", 1);
+            restarted.withClock(Clock.fixed(CLOCK.instant().plusSeconds(8), IST)).run(raised, group, DAY);
+            assertThat(intentState(a)).as("a raised limit after the day's stop").isEqualTo("REJECTED_DAILY_LOSS");
         }
     }
 
@@ -672,6 +683,65 @@ class LiveIT {
                     + "broker_account_id = ? and strategy_id = 'wall-break-rider'", Double.class, a.id()))
                     .as("sold: the next signal takes the capital again").isGreaterThan(85_000);
         }
+    }
+
+    /**
+     * v32 (user 9 Dec 2026: "budget below 1 lac rupees should use the full capital and trade, honoring the stop loss
+     * limit, which ever strategy triggers first open that position"). Ravali's size: Rs 35,000 with the file's 22 % day
+     * limit (Rs 7,700): ma-cross's signal takes 97 % of the capital in whole lots (5 of 65 at ~100) with its broker stop
+     * fitted so a fill at its limit loses at most Rs 7,700, and oi-burst-cross's signal is refused while it is open.
+     * myzerodha's size: Rs 54,000 with its own Rs 3,500 limit: even a 10 % stop on 97 % would lose more, so the entry is
+     * sized down to what a 10 % stop keeps within Rs 3,500 (3 lots), never refused for want of one lot.
+     */
+    @Test
+    void aV32SmallAccountPutsTheFirstSignalOnItsFullCapitalWithinItsDayLimit() {
+        long group = group();
+        BrokerAccount ravali = account(group, true, V32, 0, "ma-cross", "oi-burst-cross");
+        jdbc.update("update acct.broker_account set allocated_capital = 35000 where id = ?", ravali.id());
+        new LiveStrategies(dataSource).choose(ravali.id(), FollowerRisk.load(Path.of(V32)),
+                List.of("ma-cross", "oi-burst-cross"));
+        ravali = new AccountStore(dataSource).byId(ravali.id()).orElseThrow();
+        long session = signalSession(group);
+        enterWithBudget(group, session, "ma-cross", 0, 10_000);
+        try (BrokerConnections registry = registry()) {
+            FollowerSimulator follower = follower(registry, ravali);
+            follower.run(ravali, group, DAY);
+            Map<String, Object> pos = jdbc.queryForMap("select quantity_open, average_entry, stop_pct from exec.position "
+                    + "where broker_account_id = ? and strategy_id = 'ma-cross'", ravali.id());
+            long quantity = ((Number) pos.get("quantity_open")).longValue();
+            double average = ((Number) pos.get("average_entry")).doubleValue();
+            double stop = ((Number) pos.get("stop_pct")).doubleValue();
+            assertThat(quantity * average).as("97 % of Rs 35,000, whole lots, not its per-strategy share")
+                    .isBetween(35_000 * 0.97 - LOT * average, 35_000 * 0.97);
+            assertThat(stop).isLessThan(25).isGreaterThanOrEqualTo(10);
+            assertThat(quantity * average * FollowerSimulator.lossShare(stop, 5)).as("within the 22 % day limit")
+                    .isLessThanOrEqualTo(7_700);
+
+            enterWithBudget(group, session, "oi-burst-cross", 1, 10_000);
+            follower.run(ravali, group, DAY);
+            assertThat(intentState(ravali)).as("the first signal holds the pool").isEqualTo("REJECTED_POOL_MAX_OPEN");
+        }
+
+        long group2 = group();
+        BrokerAccount myzerodha = account(group2, true, V32, 0, "ma-cross");
+        jdbc.update("update acct.broker_account set allocated_capital = 54000, daily_loss_limit = 3500 where id = ?",
+                myzerodha.id());
+        new LiveStrategies(dataSource).choose(myzerodha.id(), FollowerRisk.load(Path.of(V32)), List.of("ma-cross"));
+        myzerodha = new AccountStore(dataSource).byId(myzerodha.id()).orElseThrow();
+        enterWithBudget(group2, signalSession(group2), "ma-cross", 0, 10_000);
+        try (BrokerConnections registry = registry()) {
+            follower(registry, myzerodha).run(myzerodha, group2, DAY);
+        }
+        Map<String, Object> pos = jdbc.queryForMap("select quantity_open, average_entry, stop_pct from exec.position "
+                + "where broker_account_id = ? and strategy_id = 'ma-cross'", myzerodha.id());
+        long quantity = ((Number) pos.get("quantity_open")).longValue();
+        double average = ((Number) pos.get("average_entry")).doubleValue();
+        double stop = ((Number) pos.get("stop_pct")).doubleValue();
+        assertThat(quantity).as("sized down to the Rs 3,500 limit, at least one lot").isGreaterThanOrEqualTo(LOT);
+        assertThat(stop).as("the pool's 10 % floor").isEqualTo(10);
+        assertThat(quantity * average * FollowerSimulator.lossShare(stop, 5)).isLessThanOrEqualTo(3_500);
+        assertThat((quantity + LOT) * average * FollowerSimulator.lossShare(stop, 5)).as("no smaller than it needs")
+                .isGreaterThan(3_500);
     }
 
     /**

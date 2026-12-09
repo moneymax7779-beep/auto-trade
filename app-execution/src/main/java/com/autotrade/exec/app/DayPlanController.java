@@ -43,7 +43,8 @@ import com.autotrade.execution.LiveStrategies;
  *   <li>{@code POST /api/execution/accounts/{id}/day-plan}: whoever may act on the account (OWNER, ADMIN, TRADER,
  *       SUPPORT with a grant) sets today's capital, loss limit, LIVE and PAPER strategies. Within the ceilings
  *       (not for the platform admin); LIVE only from what the account may choose; from 09:15 IST on a trading day, once a
- *       plan exists for today, only tighter (lower capital or limit, fewer LIVE strategies). Applied through the account
+ *       plan exists for today, no new LIVE strategy or index. Capital and loss limit change at any time (user 9 Dec
+ *       2026), a capital raise only up to the broker's funds ({@link DayRules#brokerFunds}). Applied through the account
  *       settings and the LIVE strategy choice (the paper twin follows), recorded in {@code acct.account_day_plan},
  *       audited {@code DAY_PLAN}.</li>
  *   <li>{@code POST /api/execution/accounts/{id}/ceilings}: the platform admin's ceilings (full sign-in).</li>
@@ -117,14 +118,14 @@ class DayPlanController {
         return LocalDate.ofInstant(clock.instant(), IST);
     }
 
-    /** From 09:15 IST on a trading day: a plan already made today may only get tighter. */
+    /** From 09:15 IST on a trading day: a plan already made today adds no LIVE strategy or index. */
     boolean marketOpen() {
         return DayRules.marketOpen(tradingDays, clock);
     }
 
     /**
-     * Above the ceilings and the tighten-only rule: the platform admin signed in fully (review 30 Nov 2026: never from a
-     * Telegram link session, whose own limits are the point).
+     * Above the ceilings, the broker-funds check and the after-09:15 LIVE / index rule: the platform admin signed in
+     * fully (review 30 Nov 2026: never from a Telegram link session, whose own limits are the point).
      */
     private static boolean privileged(Access.User user) {
         return user.admin() && !user.viaLink();
@@ -261,6 +262,7 @@ class DayPlanController {
         m.put("canEdit", mayAct);
         m.put("canSwitchLive", user.manages(a.tenantId()));             // LIVE is the OWNER's (WorkspaceController.mode)
         m.put("canStop", user.emergency(a.tenantId()));
+        // LIVE strategies and indices only: capital and loss limit change at any time of the day (user 9 Dec 2026)
         m.put("tightenOnly", mayAct && open && plan != null && !privileged(user));
         return m;
     }
@@ -365,12 +367,16 @@ class DayPlanController {
         Long planId = tx.execute(t -> {
             new com.autotrade.execution.TradingDay(jdbc.getDataSource()).lock(a.tenantId());
             before[0] = plan(jdbc, id, today);
+            if (!privileged(user)) {
+                // user 9 Dec 2026: capital and loss limit change at any time of the day; a raise only up to what the
+                // broker holds for the account (no reading from today: allowed, entries are capped at order time)
+                Double current = jdbc.queryForObject("select allocated_capital from acct.broker_account where id = ?",
+                        Double.class, id);
+                String funds = DayRules.brokerFunds(jdbc, clock, id, current == null ? 0 : current, capital);
+                require(funds == null, funds);
+            }
             if (before[0] != null && marketOpen() && !privileged(user)) {
-                // from 09:15 only tighter (decision 5): loosening needs the platform admin
-                require(capital <= before[0].capital(), String.format("after 09:15 the capital can only go down (today's "
-                        + "plan: Rs %,.0f)", before[0].capital()));
-                require(loss <= before[0].dailyLossLimit(), String.format("after 09:15 the loss limit can only go down "
-                        + "(today's plan: Rs %,.0f)", before[0].dailyLossLimit()));
+                // from 09:15 no new LIVE strategy or index (decision 5): that needs the platform admin
                 Set<String> added = new TreeSet<>(live);
                 added.removeAll(before[0].live());
                 require(added.isEmpty(), "after 09:15 no strategy can be added to LIVE: " + added);

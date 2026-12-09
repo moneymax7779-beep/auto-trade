@@ -932,9 +932,10 @@ public final class FollowerSimulator {
     /**
      * A trader's manual buy (9 Nov 2026, {@link ManualOrders}): exactly the decision's {@code fixed_lots}, no budget
      * scaling, size step, liquidity share or replay ceiling; every check of {@link #check} still applies (kill switches,
-     * the LIVE strategy list and entry times, daily loss, positions, lots per underlying, capital, broker funds) and the
-     * order goes through the venue as any entry (marketable limit, what is unfilled after the timeout cancelled, then
-     * its broker stop).
+     * entry times, daily loss, positions, lots per underlying, broker funds) and the order goes through the venue as any
+     * entry (marketable limit, what is unfilled after the timeout cancelled, then its broker stop). User 9 Dec 2026: a
+     * manual buy on a broker-routed account is not held to the account's chosen LIVE strategies nor to the allocation's
+     * premium caps, only to the broker's real funds.
      */
     private String enterFixed(Day day, Pending p) {
         boolean resumable = venue.broker() && hasOrders(p.intentId(), "ENTRY");
@@ -1017,7 +1018,7 @@ public final class FollowerSimulator {
         double open = openPremium(day.account.id()), funds = funds(day.account, p.mode()), net = day.todayNet();
         while (fit > 1) {
             EntryDecision d = day.policy.checkEntry(TradeMode.valueOf(p.mode()), day.equity, fit * p.lotSize() * price, open,
-                    net, funds, day.dailyLossLimit);
+                    net, funds, day.dailyLossLimit, manual(p));
             if (d.approved() || "DAILY_LOSS".equals(d.code())) {
                 break;
             }
@@ -1212,6 +1213,11 @@ public final class FollowerSimulator {
     }
 
     /** The risk engine's checks in its order; null = approved, else the REJECTED_ outcome (intent updated). */
+    /** A trader's own manual buy (user 9 Dec 2026: always allowed, within the broker's money and the hard limits). */
+    private static boolean manual(Pending p) {
+        return ManualOrders.STRATEGY.equals(p.strategyId());
+    }
+
     private String check(Day day, Pending p, boolean add, int newPositions, long lots, double premium) {
         String killed = kills.engaged(day.account, p.strategyId(), p.instrumentKey());
         if (killed != null) {
@@ -1254,9 +1260,19 @@ public final class FollowerSimulator {
         }
         if (day.account.tradeMode() == TradeMode.LIVE || TradeMode.LIVE.name().equals(p.mode())) {
             // the owner's choice of LIVE strategies within the risk file's list (V32, user 9 Nov 2026)
-            List<String> live = liveStrategies.effective(day.account.id(), risk);
-            if (!live.contains(p.strategyId())) {
-                return reject(p, "LIVE_STRATEGY", p.strategyId() + " is not one of the account's LIVE strategies " + live);
+            // user 9 Dec 2026 ("manual trading is always allowed by any trader account"): a trader's manual buy is not
+            // one of the strategies chosen for LIVE; on a LIVE account it needs only the file's LIVE limits (the owner's
+            // OFF switch above still stops it)
+            if (manual(p)) {
+                if (risk.live() == null) {
+                    return reject(p, "LIVE_STRATEGY", "the risk file " + risk.version() + " has no LIVE limits");
+                }
+            } else {
+                List<String> live = liveStrategies.effective(day.account.id(), risk);
+                if (!live.contains(p.strategyId())) {
+                    return reject(p, "LIVE_STRATEGY", p.strategyId() + " is not one of the account's LIVE strategies "
+                            + live);
+                }
             }
         }
         if (venue.live()) {
@@ -1286,7 +1302,7 @@ public final class FollowerSimulator {
             return reject(p, combined.substring(0, combined.indexOf(':')), combined.substring(combined.indexOf(':') + 2));
         }
         EntryDecision capital = day.policy.checkEntry(TradeMode.valueOf(p.mode()), day.equity, premium,
-                openPremium(day.account.id()), day.todayNet(), funds(day.account, p.mode()), day.dailyLossLimit);
+                openPremium(day.account.id()), day.todayNet(), funds(day.account, p.mode()), day.dailyLossLimit, manual(p));
         if (!capital.approved() && capital.code().equals("DAILY_LOSS")) {
             day.dailyLossLatched = true;
             return reject(p, capital.code(), capital.reason());
@@ -1365,7 +1381,7 @@ public final class FollowerSimulator {
                 day.account.tradeMode().name());
         double inUse = ((Number) t.get("premium")).doubleValue();
         double allowed = ((Number) t.get("allocations")).doubleValue() * c.maxOpenPremiumPct() / 100;
-        if (inUse + premium > allowed) {
+        if (!manual(p) && inUse + premium > allowed) {               // a manual buy: the broker's funds, not allocations
             return String.format(java.util.Locale.ROOT, "COMBINED_PREMIUM: the tenant's broker accounts hold %.0f, + %.0f "
                     + "is over %.0f", inUse, premium, allowed);
         }

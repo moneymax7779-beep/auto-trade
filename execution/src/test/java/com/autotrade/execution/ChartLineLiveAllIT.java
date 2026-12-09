@@ -134,8 +134,9 @@ class ChartLineLiveAllIT {
         ChartLinePreview before = new ChartLinePreview(dataSource);
         assertThat(before.resolve("LIVE")).noneMatch(t -> "LIVE".equals(t.outcome()));
         Map<String, Object> otherBefore = row(otherFile), dryBefore = row(dry);
+        // user 9 Dec 2026: manual needs only the file's LIVE limits, not manual in its list (v23 has none listed)
         assertThat(ManualOrders.liveRefusal(dataSource, accounts.byId(zerodha).orElseThrow(),
-                FollowerRisk.load(java.nio.file.Path.of(RISK + "v23.yaml")), DAY)).contains("does not list manual");
+                FollowerRisk.load(java.nio.file.Path.of(RISK + "v23.yaml")), DAY)).isNull();
 
         flyway("74").migrate();
 
@@ -181,9 +182,8 @@ class ChartLineLiveAllIT {
         jdbc.update("update acct.broker_account set live_strategies = array['ma-cross'] where id = ?", member1);
         assertThat(preview.resolve("LIVE")).filteredOn(t -> t.accountId() == member1)
                 .extracting(ChartLinePreview.Target::outcome).containsExactly("NONE");
-        // ... and manual off it: the panel says so before the click
+        // ... and manual off it: user 9 Dec 2026, the trader's manual buy is not one of the strategies chosen for LIVE
         assertThat(ManualOrders.liveRefusal(dataSource, accounts.byId(member1).orElseThrow(),
-                FollowerRisk.load(java.nio.file.Path.of(RISK + "v30.yaml")), DAY))
-                .contains("manual is not one of this account's LIVE strategies");
+                FollowerRisk.load(java.nio.file.Path.of(RISK + "v30.yaml")), DAY)).isNull();
     }
 }

@@ -66,6 +66,8 @@ interface ManualQuote {
   riskPct: number;
   capital: number;
   sizing: string;
+  /** user 9 Dec 2026: why the account's own checks would refuse this buy as things stand (shown before the click) */
+  warnings?: string[];
   stopPct: number;
   targetDelta: number;
   delta: number | null;
@@ -142,7 +144,7 @@ export function useManualTradeShown() {
 }
 
 /** What the buttons do, said once (the line keeps it in the label's tooltip). */
-const HOW = "you pick CE or PE; the strike (delta ≈ 0.55, nearest expiry) and the lots (risk ≤ 2 % of capital) are chosen for you · 25 % broker stop · you exit";
+const HOW = "you pick CE or PE; the strike (delta ≈ 0.55, nearest expiry) and the lots (about 2 % of capital at the stop, at least one lot) are chosen for you · 25 % broker stop · you exit";
 
 /**
  * {@code index} fixes the index and makes the panel compact (the index page, 2 Dec 2026: buttons and the confirmation
@@ -364,6 +366,12 @@ function ManualAccountView({ accountId, index, compact, picker }: { accountId: n
       {confirm?.kind === "BUY" && confirm.mode === a.mode && (
         <div className={`space-y-2 rounded-md border px-3 py-2 text-sm ${live ? "border-down/60 bg-down/10" : "border-line bg-panel-2"}`}>
           <AutoChoice q={confirm.quote} account={a.name} mode={a.mode} broker={a.broker} live={live} how={line ? HOW : undefined} />
+          {(confirm.quote.warnings ?? []).length > 0 && (
+            // user 9 Dec 2026: what the account's own checks would refuse, said before the second click, not after it
+            <ul role="alert" className="space-y-1 rounded border border-down/60 bg-down/10 px-2 py-1 text-xs text-down">
+              {(confirm.quote.warnings ?? []).map((w) => <li key={w}>{w}</li>)}
+            </ul>
+          )}
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
             <span role="status" className={live ? "font-semibold text-down" : "font-semibold"}>
               {buy.isPending ? "Sending…" : <>Click <b>{armedText(confirm)}</b> again to {live ? "send this REAL order" : "buy it"}
