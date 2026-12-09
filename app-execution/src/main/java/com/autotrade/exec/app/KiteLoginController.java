@@ -2,7 +2,6 @@ package com.autotrade.exec.app;
 
 import java.net.URI;
 
-import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -57,11 +56,6 @@ class KiteLoginController {
     }
 
     private static ResponseEntity<String> html(String body) {
-        return ResponseEntity.ok().contentType(new MediaType("text", "html", java.nio.charset.StandardCharsets.UTF_8))
-                .header("Cache-Control", "no-store")
-                .body("<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" "
-                        + "content=\"width=device-width\"><title>auto-trade: Kite login</title></head>"
-                        + "<body style=\"font-family:sans-serif;max-width:40em;margin:2em auto;padding:0 1em\">" + body
-                        + "</body></html>");
+        return BrokerLoginPage.page("Kite", "", body);
     }
 }
