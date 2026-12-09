@@ -50,16 +50,37 @@ public final class Lab {
     }
 
     /**
-     * The expiry settlement from our own capture: mean of the expiry day's 15:00–15:29 IST index minute closes in
-     * md.index_tick (the lab's own rule), or null when that window was not captured.
+     * The exchange's final settlement price of an index expiry, or null while it is not known (audit D-01, 9 Dec 2026;
+     * the lab used the mean of the 15:00–15:29 index minutes, off by up to 146 NIFTY / 358 SENSEX points):
+     * <ol>
+     *   <li>a price recorded in lab.settlement ({@code --mode=lab-fsp}, from the exchange's bhavcopy) — always first;</li>
+     *   <li>expiries before 7 Dec 2026: the official closing price, which our capture records as the index's last print
+     *       (it holds from ~15:30 to 15:45; equal to the exchange close on every expiry checked). Read only from a print
+     *       at 15:35 or later, so a lab that ends its day at 15:31 waits for the next session instead of guessing;</li>
+     *   <li>from 7 Dec 2026 (CAS 2.0): nothing else — the settlement is the index from its constituents' 15:00–15:30
+     *       VWAP, published by the exchange, and the structure waits (SETTLEMENT_PENDING) until it is recorded.</li>
+     * </ol>
      */
     public static java.util.function.BiFunction<String, LocalDate, Double> settlementFrom(DataSource dataSource) {
         JdbcTemplate jdbc = new JdbcTemplate(dataSource);
-        return (und, day) -> jdbc.queryForObject("select avg(price) from (select distinct on (m) price from ("
-                + "select date_trunc('minute', recv_ts) m, recv_ts, price from md.index_tick where session_date = ? "
-                + "and underlying = ? and (recv_ts at time zone 'Asia/Kolkata')::time >= time '15:00' "
-                + "and (recv_ts at time zone 'Asia/Kolkata')::time < time '15:30') t order by m, recv_ts desc) x",
-                Double.class, day, und);
+        return (und, expiry) -> {
+            try {
+                List<Double> fsp = jdbc.queryForList("select price::float8 from lab.settlement where underlying = ? "
+                        + "and expiry = ?", Double.class, und, expiry);
+                if (!fsp.isEmpty()) {
+                    return fsp.getFirst();
+                }
+            } catch (org.springframework.dao.DataAccessException e) {
+                // no lab schema (a replay with Flyway off): the capture rule below still applies before CAS 2.0
+            }
+            if (!expiry.isBefore(LabEngine.CAS2)) {
+                return null;
+            }
+            List<Double> close = jdbc.queryForList("select price from md.index_tick where session_date = ? and "
+                    + "underlying = ? and price > 0 and (recv_ts at time zone 'Asia/Kolkata')::time between time '15:35' "
+                    + "and time '15:50' order by recv_ts desc limit 1", Double.class, expiry, und);
+            return close.isEmpty() ? null : close.getFirst();
+        };
     }
 
     /** Scorecard of one stored lab run. */
@@ -71,8 +92,7 @@ public final class Lab {
                 (rs, i) -> new LabReport.Row(rs.getString(1), rs.getString(2), rs.getString(3), rs.getString(4),
                         rs.getObject(5, LocalDate.class), rs.getDouble(6), rs.getDouble(7), rs.getDouble(8),
                         rs.getString(9), rs.getBoolean(10)), runId);
-        String scope = jdbc.queryForObject("select case kind when 'LIVE' then 'LIVE' else 'REPLAY:' || id end from lab.run "
-                + "where id = ?", String.class, runId);
+        String scope = jdbc.queryForObject("select kind || ':' || id from lab.run where id = ?", String.class, runId);
         Map<String, Map<String, Object>> guards = new LinkedHashMap<>();
         JdbcLabStore.readStates(jdbc, scope).forEach((k, v) -> {
             if (k.startsWith("guard:")) {

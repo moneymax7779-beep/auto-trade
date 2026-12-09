@@ -349,11 +349,15 @@ class SessionRunner implements ApplicationRunner {
                 exit(labReplay(from, to, first(args, "lab-file", labFile()), "memory".equals(first(args, "lab-store", "db"))));
             }
             case "lab-unpause" -> {
-                // the account holder un-pauses an arm the arm-kill paused (design 4.3): --arm=ID [--run=N, default LIVE]
+                // the account holder un-pauses an arm the arm-kill paused (design 4.3): --arm=ID [--run=N for a replay;
+                // default: the live run of the current lab file version, whose state is scoped LIVE:<run id>]
                 String arm = first(args, "arm", "");
                 String run = first(args, "run", "");
-                String scope = run.isBlank() ? "LIVE" : "REPLAY:" + run;
-                boolean done = !arm.isBlank() && com.autotrade.lab.JdbcLabStore.unpause(target, scope, arm);
+                String scope = run.isBlank()
+                        ? com.autotrade.lab.JdbcLabStore.liveScope(target,
+                                com.autotrade.lab.LabConfig.load(Path.of(first(args, "lab-file", labFile()))).file.contentHash())
+                        : "REPLAY:" + run;
+                boolean done = !arm.isBlank() && scope != null && com.autotrade.lab.JdbcLabStore.unpause(target, scope, arm);
                 log.info("lab-unpause {} ({}): {}", arm, scope, done ? "requested; it takes effect at the next session "
                         + "start (drawdown then measured from there)" : "no paused arm with that id in that scope");
                 exit(done ? 0 : 2);
@@ -367,6 +371,23 @@ class SessionRunner implements ApplicationRunner {
                 log.info("lab-settle {} @ {}: {}", id, price, done ? "set; settled at the next session start"
                         : "no open lab structure with that id (or no valid --price)");
                 exit(done ? 0 : 2);
+            }
+            case "lab-fsp" -> {
+                // the exchange's final settlement price of an index expiry (F&O bhavcopy): --und=NIFTY --expiry=YYYY-MM-DD
+                // --price=P [--source=text]. Required from 7 Dec 2026 (CAS 2.0); lab structures waiting for it settle
+                // at the next session start (or the next lab-replay over that expiry)
+                String und = first(args, "und", "");
+                String expiry = first(args, "expiry", "");
+                double price = Double.parseDouble(first(args, "price", "NaN"));
+                if (und.isBlank() || expiry.isBlank() || !Double.isFinite(price) || price <= 0) {
+                    log.error("lab-fsp needs --und, --expiry and a positive --price");
+                    exit(2);
+                    return;
+                }
+                com.autotrade.lab.JdbcLabStore.recordSettlement(target, und, LocalDate.parse(expiry), price,
+                        first(args, "source", "bhavcopy, entered by hand"));
+                log.info("lab-fsp {} {} = {}: recorded", und, expiry, price);
+                exit(0);
             }
             case "lab-report" -> {
                 long run = Long.parseLong(first(args, "run", "0"));
@@ -1226,13 +1247,19 @@ class SessionRunner implements ApplicationRunner {
             com.autotrade.lab.LabConfig cfg = com.autotrade.lab.LabConfig.load(Path.of(labFile()));
             labDb = labPool();               // its own 2 connections: the lab never takes one from PAPER-1's pool
             javax.sql.DataSource db = labDb != null ? labDb : target;
+            int orphaned = com.autotrade.lab.JdbcLabStore.openUnderOtherLiveVersions(db, cfg.file.contentHash());
+            if (orphaned > 0) {
+                // audit D-12: a new version would leave them unmanaged and outside its pool; the session runs, the lab not
+                log.error("lab {} not started: {} structure(s) still open under another lab file version. Set "
+                        + "autotrade.lab.file back to that version until they are closed or settled (lab.structure where "
+                        + "closed_at is null)", session, orphaned);
+                if (labDb != null) {
+                    labDb.close();
+                }
+                return null;
+            }
             com.autotrade.lab.JdbcLabStore store = new com.autotrade.lab.JdbcLabStore(db, true, session,
                     cfg.file.sourceName(), cfg.file.contentHash(), CodeVersion.current());
-            int orphaned = store.openInOtherLiveRuns();
-            if (orphaned > 0) {
-                log.warn("lab {}: {} structure(s) still open in a LIVE lab run under another lab file version; they are "
-                        + "no longer managed (see lab.structure where closed_at is null)", session, orphaned);
-            }
             com.autotrade.lab.Lab lab = new com.autotrade.lab.Lab(cfg, exchangeFile, store,
                     com.autotrade.lab.Lab.fiiFrom(db), true);
             lab.engine.settlementSource(com.autotrade.lab.Lab.settlementFrom(db));

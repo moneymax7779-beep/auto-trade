@@ -37,6 +37,7 @@ public final class Structure {
         double exitPx = Double.NaN;
         double entryCost;
         double exitCost;
+        boolean hedge;                                    // an A3 hedge: kept out of the credit the exits compare with
 
         public Leg(Kind kind, LocalDate expiry, int strike, OptionType type, int sign) {
             this.kind = kind;
@@ -60,6 +61,16 @@ public final class Structure {
 
         public double exitPx() {
             return exitPx;
+        }
+
+        /** Marks this leg as an A3 delta hedge (its premium is not part of the credit the stop and target use). */
+        public Leg asHedge() {
+            hedge = true;
+            return this;
+        }
+
+        public boolean hedge() {
+            return hedge;
         }
 
         public boolean open() {
@@ -159,12 +170,14 @@ public final class Structure {
 
     /**
      * The credit the stop and take-profit compare against: the open option legs' entry credit plus what closed option
-     * legs (an adjustment) realised. Equal to {@link #creditPts()} until a leg is rolled.
+     * legs (an adjustment) realised. Equal to {@link #creditPts()} until a leg is rolled. A3 hedge legs are left out
+     * (audit D-06, 9 Dec 2026): a hedge's debit is not a smaller credit, it is its own position, valued in
+     * {@link #optionPnlPts}.
      */
     public double creditForExits() {
         double c = 0;
         for (Leg l : legs) {
-            if (l.kind != Kind.OPTION) {
+            if (l.kind != Kind.OPTION || l.hedge) {
                 continue;
             }
             c += l.open() ? -l.sign * l.entryPx : l.sign * (l.exitPx - l.entryPx);
@@ -188,22 +201,115 @@ public final class Structure {
         return v;
     }
 
-    /** Open profit in rupees if everything closed now at executable prices, before exit costs; NaN if not markable. */
+    /**
+     * Profit per unit of all option legs, hedges included, if they closed now: realised on closed legs, the executable
+     * price (or its estimate, {@link #closePx}) on open ones. Without a hedge this is {@code creditForExits() −
+     * optionValueToClose()}, so "value ≥ m × credit" is the same rule as "profit ≤ −(m − 1) × credit". NaN when not
+     * markable.
+     */
+    public double optionPnlPts(MarketState.Und u, Instant now) {
+        if (!marketLive(u, now)) {
+            return Double.NaN;
+        }
+        double p = 0;
+        for (Leg l : legs) {
+            if (l.kind != Kind.OPTION) {
+                continue;
+            }
+            if (!l.open()) {
+                p += l.sign * (l.exitPx - l.entryPx);
+                continue;
+            }
+            double px = closePx(l, u, now);
+            if (Double.isNaN(px)) {
+                return Double.NaN;
+            }
+            p += l.sign * (px - l.entryPx);
+        }
+        return p;
+    }
+
+    /**
+     * Open profit in rupees if everything closed now at executable prices (estimates for option legs without a fresh
+     * quote, {@link #closePx}), before exit costs; NaN if not markable: no fresh option quote at all (the market is not
+     * live for this structure, e.g. before the session's first tick) or a futures leg without a fresh quote.
+     */
     public double openPnl(MarketState.Und u, Instant now) {
+        if (!marketLive(u, now)) {
+            return Double.NaN;
+        }
         double p = 0;
         for (Leg l : legs) {
             if (!l.open()) {
                 p += l.sign * (l.exitPx - l.entryPx) * qty();
                 continue;
             }
-            MarketState.Quote q = fresh(l.quote(u), now);
-            if (q == null) {
+            double px = closePx(l, u, now);
+            if (Double.isNaN(px)) {
                 return Double.NaN;
             }
-            double px = l.sign > 0 ? q.bid() : q.ask();
             p += l.sign * (px - l.entryPx) * qty();
         }
         return p;
+    }
+
+    /**
+     * The price an open leg closes at now: the bid (long) or ask (short) when fresh. Without a fresh quote (the
+     * capture's ±20-strike band follows the index, so a far wing drops out exactly when the market runs; audit D-03,
+     * 9 Dec 2026) an option leg is estimated so that exits are never blind:
+     * <ul>
+     *   <li>long: its intrinsic value on the index (≥ 0) — a lower bound of what it sells for, so the structure looks
+     *       no better than it is;</li>
+     *   <li>short: the larger of its intrinsic value and its last ask seen this session — an estimate.</li>
+     * </ul>
+     * Futures legs are never estimated. NaN when nothing can be said (no index price).
+     */
+    double closePx(Leg l, MarketState.Und u, Instant now) {
+        MarketState.Quote q = fresh(l.quote(u), now);
+        if (q != null) {
+            return l.sign > 0 ? q.bid() : q.ask();
+        }
+        if (l.kind != Kind.OPTION || Double.isNaN(u.spot())) {
+            return Double.NaN;
+        }
+        double intr = intrinsic(l, u.spot());
+        if (l.sign > 0) {
+            return intr;
+        }
+        MarketState.Quote stale = l.quote(u);
+        return stale == null ? intr : Math.max(intr, stale.ask());
+    }
+
+    /** True when this leg has no fresh quote and is an out-of-the-money long option (worth ≈ 0: may be left at 0). */
+    boolean unquotedOtmLong(Leg l, MarketState.Und u, Instant now) {
+        return l.open() && l.kind == Kind.OPTION && l.sign > 0 && fresh(l.quote(u), now) == null
+                && !Double.isNaN(u.spot()) && intrinsic(l, u.spot()) == 0;
+    }
+
+    static double intrinsic(Leg l, double spot) {
+        return Math.max(0, l.type == OptionType.CE ? spot - l.strike : l.strike - spot);
+    }
+
+    /** At least one open option leg has a fresh quote (estimates are used only while the market is live for it). */
+    private boolean marketLive(MarketState.Und u, Instant now) {
+        boolean anyOption = false;
+        for (Leg l : legs) {
+            if (l.open() && l.kind == Kind.OPTION) {
+                anyOption = true;
+                if (fresh(l.quote(u), now) != null) {
+                    return true;
+                }
+            }
+        }
+        if (anyOption) {
+            return false;
+        }
+        for (Leg l : legs) {                               // a futures-only structure: its own fresh quote decides
+            if (l.open() && fresh(l.quote(u), now) == null) {
+                return false;
+            }
+        }
+        return true;
     }
 
     public double costs() {

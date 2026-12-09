@@ -236,3 +236,25 @@ The fat jar ships V79, so a live start of this branch on the Mac would apply V79
 **Regression gate after the fixes:** PAPER-1's 48-day buying replay on `autotrade-trading-core:paper-lab-local2`
 (jar c348b190, all fixes except the report split and the deferred-close log throttle, both lab-only and inert with the
 lab off) is identical to the Phase 1 baseline on all 48 days: ₹98,70,807 both (`.local/lab-regress2/`).
+
+## 7. Quantitative audit fixes, 9 Dec 2026 night (audit: `2026-12-09-phase3-quant-audit.md`)
+
+The account holder approved fixing five lab defects. These are code changes only: no arm's rule, label or parameter
+changed, and `lab.v1.yaml` is untouched.
+
+| Audit ID | Defect | Fix |
+|---|---|---|
+| D-01 | Expiries settled on the mean of the 15:00–15:29 index minutes (off by up to 146 NIFTY / 358 SENSEX points) | `Lab.settlementFrom` returns the exchange's final settlement price: a price recorded in the new `lab.settlement` table (`--mode=lab-fsp`) first; for expiries before 7 Dec 2026, the official close, which is the index's last print in `md.index_tick` (read from a print at 15:35 or later); from 7 Dec (CAS 2.0) nothing else. Without a price a structure stays open as `SETTLEMENT_PENDING`: logged once, retried every session start, never guessed. While pending it holds no arm or pool slot, and no pool kill acts on it. The 15:30 "settlement capture" and the averaged proxy are gone. |
+| D-03 | One unquoted leg (a far wing out of the ±20-strike band) made every exit rule blind | Marks and exits use estimates for option legs without a fresh quote, but only while at least one leg of the structure is fresh. A long is valued at its intrinsic value (≥ 0), a lower bound. A short is valued at the larger of its intrinsic value and its last ask this session. A close leaves an unquoted out-of-the-money long at 0 (`LEG_LEFT_AT_ZERO`). It never fills a short without a quote (`CLOSE_DEFERRED`), so no leg is ever naked. |
+| D-05 | Live restart: the pool's day start used stale marks (closing marks were never persisted) | `endDay` writes every open structure after the day's marks (`meta.lastMark`), so a restarted engine starts the day from yesterday's closing marks. |
+| D-06 | An A3 hedge's premium shrank the credit the stop compares against | Hedge legs carry a `hedge` flag (persisted) and are left out of `creditForExits`. SL/TP are evaluated on the option legs' profit including the hedge: profit ≤ −(m−1)·credit, profit ≥ tp·credit. Without a hedge this is exactly the registered rule (`OptionSellArmTest`). The hedge leg is found by its flag, not by name. |
+| D-12 | Live state was saved under one shared "LIVE" scope | State is scoped `LIVE:<run id>`. The live lab refuses to start (the session still runs) while structures of another lab file version are open. `lab-unpause` finds the live run of the current file version. |
+
+V79 gained `lab.settlement`. V79 has never been applied to any database, so no new migration number was used. Main's
+next free number stays V80.
+
+Tests added: the official price settles and the last half hour's average is ignored; a missing price waits, takes no
+slot and settles once recorded; a feed stop before the day end settles at the next session start; a lost wing at 0 lets
+the stop fire; an unquoted short is never filled; hedge premium kept out of the credit; profit-form rule ≡ registered
+rule; restart day start from persisted marks; run-scoped state and orphan count; settlement source against real tables
+(official close before CAS 2.0, recorded price after, a recorded price always wins).

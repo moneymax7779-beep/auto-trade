@@ -106,23 +106,131 @@ class LabEngineTest {
     }
 
     @Test
-    void anUnstoppedFlySettlesAtIntrinsicOnTheMeanOfTheLastHalfHour() {
+    void anUnstoppedFlySettlesAtIntrinsicOnTheOfficialSettlementPrice() {
         LabSink.Memory sink = new LabSink.Memory();
         LabEngine e = engine(config(FLY), sink);
+        e.settlementSource((u, d) -> u.equals("NIFTY") && d.equals(EXPIRY) ? 26150.0 : null);
         e.accept(index(ENTRY, "09:59:30", 26010));
         flyQuotes(e, ENTRY, "09:59:40", 150, 151, 140, 141, 20, 21, 19, 20);
         e.accept(index(ENTRY, "10:00:05", 26012));
         Structure s = sink.structures.getFirst();
         e.accept(index(ENTRY, "15:31:00", 26000));             // day end: held overnight
 
-        for (int m = 0; m < 30; m++) {
-            e.accept(index(EXPIRY, String.format("15:%02d:30", m), m < 15 ? 26100 : 26200));
+        for (int m = 0; m < 30; m++) {                          // a last half hour averaging 26,250: not the settlement
+            e.accept(index(EXPIRY, String.format("15:%02d:30", m), m < 15 ? 26200 : 26300));
         }
-        e.accept(index(EXPIRY, "15:31:05", 26200));
+        e.accept(index(EXPIRY, "15:31:05", 26300));
         assertThat(s.reason()).isEqualTo("EXPIRY");
-        // settlement 26150: short CE pays 150, the rest expire worthless; credit 249
+        // official 26150: short CE pays 150, the rest expire worthless; credit 249
         assertThat(s.gross()).isCloseTo((249 - 150) * 65.0, within(1e-6));
         assertThat((double) s.meta().get("settlement")).isCloseTo(26150, within(1e-9));
+        assertThat(String.valueOf(s.meta().get("settlementSource"))).isEqualTo("exchange final settlement price");
+    }
+
+    @Test
+    void withoutAnOfficialPriceAnExpiredFlyWaitsTakesNoSlotAndSettlesWhenThePriceIsRecorded() {
+        LabSink.Memory sink = new LabSink.Memory();
+        LabEngine e = engine(config(FLY), sink);
+        e.accept(index(ENTRY, "09:59:30", 26010));
+        flyQuotes(e, ENTRY, "09:59:40", 150, 151, 140, 141, 20, 21, 19, 20);
+        e.accept(index(ENTRY, "10:00:05", 26012));
+        Structure s = sink.structures.getFirst();
+        e.accept(index(ENTRY, "15:31:00", 26000));
+        e.accept(index(EXPIRY, "15:20:00", 26150));
+        e.accept(index(EXPIRY, "15:31:05", 26150));             // day end, no official price: never guessed
+        assertThat(s.isOpen()).isTrue();
+        assertThat(s.meta()).containsEntry("settlementPending", true);
+        assertThat(sink.events).filteredOn(x -> x.contains("SETTLEMENT_PENDING") && x.contains("lab-fsp")).hasSize(1);
+
+        LocalDate next = EXPIRY.plusDays(1);
+        e.accept(index(next, "09:15:30", 26000));               // next session, still no price: still waiting
+        assertThat(s.isOpen()).isTrue();
+        assertThat(e.pending(s)).isTrue();                     // so no arm or pool slot is held by it
+        assertThat(sink.events).filteredOn(x -> x.contains("SETTLEMENT_PENDING")).hasSize(1);
+
+        e.settlementSource((u, d) -> d.equals(EXPIRY) ? 26150.0 : null);   // the bhavcopy price was recorded
+        e.accept(index(next, "15:31:00", 26000));
+        e.accept(index(next.plusDays(1), "09:15:30", 26000));
+        assertThat(s.reason()).isEqualTo("EXPIRY");
+        assertThat(s.gross()).isCloseTo((249 - 150) * 65.0, within(1e-6));
+        assertThat(s.meta()).doesNotContainKey("settlementPending");
+    }
+
+    @Test
+    void aWingTheCaptureBandLostIsValuedAtZeroSoTheStopStillFires() {
+        LabSink.Memory sink = new LabSink.Memory();
+        LabEngine e = engine(config(FLY), sink);
+        e.accept(index(ENTRY, "09:59:30", 26010));
+        flyQuotes(e, ENTRY, "09:59:40", 150, 151, 140, 141, 20, 21, 19, 20);
+        e.accept(index(ENTRY, "10:00:05", 26012));
+        Structure s = sink.structures.getFirst();
+        e.accept(index(ENTRY, "15:31:00", 26000));
+
+        // next session the index has run to 26,450: the 25500 PE wing is out of the band (no quote at all today)
+        LocalDate d2 = ENTRY.plusDays(1);
+        e.accept(index(d2, "11:00:10", 26450));
+        e.accept(opt(d2, "11:00:20", 26000, OptionType.CE, 469, 470));
+        e.accept(opt(d2, "11:00:20", 26000, OptionType.PE, 1, 2));
+        e.accept(opt(d2, "11:00:20", 26500, OptionType.CE, 90, 91));
+        e.accept(index(d2, "11:01:05", 26450));
+        // cost to close 470 + 2 − 90 − 0 = 382 ≥ 1.5 × 249 = 373.5; before the fix the missing wing hid the stop
+        assertThat(s.reason()).isEqualTo("SL");
+        Leg wing = s.legs().get(3);
+        assertThat(wing.strike).isEqualTo(25500);
+        assertThat(wing.exitPx()).isZero();
+        assertThat(s.gross()).isCloseTo((249 - 382) * 65.0, within(1e-6));
+        assertThat(sink.events).anyMatch(x -> x.contains("LEG_LEFT_AT_ZERO") && x.contains("25500PE"));
+    }
+
+    @Test
+    void aShortWithoutAQuoteIsNeverLeftOrFilled() {
+        LabSink.Memory sink = new LabSink.Memory();
+        LabEngine e = engine(config(FLY), sink);
+        e.accept(index(ENTRY, "09:59:30", 26010));
+        flyQuotes(e, ENTRY, "09:59:40", 150, 151, 140, 141, 20, 21, 19, 20);
+        e.accept(index(ENTRY, "10:00:05", 26012));
+        Structure s = sink.structures.getFirst();
+        e.accept(index(ENTRY, "15:31:00", 26000));
+
+        LocalDate d2 = ENTRY.plusDays(1);                      // 26000 CE (short) unquoted, deep in the money
+        e.accept(index(d2, "11:00:10", 26480));
+        e.accept(opt(d2, "11:00:20", 26000, OptionType.PE, 1, 2));
+        e.accept(opt(d2, "11:00:20", 26500, OptionType.CE, 60, 61));
+        e.accept(index(d2, "11:01:05", 26480));
+        // estimated cost to close ≥ intrinsic 480 + 2 − 60 = 422 → the stop is due, but a short is never filled blind
+        assertThat(s.isOpen()).isTrue();
+        assertThat(s.legs()).allMatch(l -> Double.isNaN(l.exitPx()));
+        assertThat(sink.events).anyMatch(x -> x.contains("CLOSE_DEFERRED") && x.contains("26000CE"));
+    }
+
+    @Test
+    void aHedgesPremiumIsNotPartOfTheCreditTheExitsUse() {
+        // fly credit 249; an A3 hedge bought at 150 (the ATM call). Before the fix the base credit became 99, so the
+        // 1.5x stop sat at a profit of −49.5 instead of −124.5 and fired the minute after hedging
+        Structure s = new Structure("fly", Structure.Label.COMPARISON, "NIFTY", EXPIRY, 65, 1);
+        double[] entry = {150, 140, 21, 20};
+        int[][] legs = {{26000, -1}, {26000, -1}, {26500, +1}, {25500, +1}};
+        OptionType[] types = {OptionType.CE, OptionType.PE, OptionType.CE, OptionType.PE};
+        for (int i = 0; i < 4; i++) {
+            Leg l = Leg.option(EXPIRY, legs[i][0], types[i], legs[i][1]);
+            l.entryPx = entry[i];
+            s.legs().add(l);
+        }
+        Leg hedge = Leg.option(EXPIRY, 26200, OptionType.CE, +1).asHedge();
+        hedge.entryPx = 150;
+        s.legs().add(hedge);
+        assertThat(s.creditForExits()).isCloseTo(249, within(1e-9));
+
+        MarketState m = new MarketState();
+        m.newSession(ENTRY);
+        m.accept(index(ENTRY, "11:00:00", 26200));
+        m.accept(opt(ENTRY, "11:00:05", 26000, OptionType.CE, 289, 290));
+        m.accept(opt(ENTRY, "11:00:05", 26000, OptionType.PE, 39, 40));
+        m.accept(opt(ENTRY, "11:00:05", 26500, OptionType.CE, 60, 61));
+        m.accept(opt(ENTRY, "11:00:05", 25500, OptionType.PE, 5, 6));
+        m.accept(opt(ENTRY, "11:00:05", 26200, OptionType.CE, 150, 151));
+        // options without the hedge: 249 − (290 + 40 − 60 − 5) = −16; the hedge: 150 − 150 = 0
+        assertThat(s.optionPnlPts(m.und("NIFTY"), at(ENTRY, "11:00:30"))).isCloseTo(-16, within(1e-9));
     }
 
     @Test
@@ -230,7 +338,7 @@ class LabEngineTest {
     }
 
     @Test
-    void aMidDayStopSettlesNothingButTheThreeThirtySettlementIsKept() {
+    void aFeedThatStopsBeforeTheDayEndOnExpiryDaySettlesAtTheNextSessionStart() {
         LabSink.Memory sink = new LabSink.Memory();
         LabEngine e = engine(config(FLY), sink);
         e.accept(index(ENTRY, "09:59:30", 26010));
@@ -243,11 +351,15 @@ class LabEngineTest {
 
         LabEngine late = engine(config(FLY), sink);
         late.open().add(s);
-        for (int m = 0; m < 30; m++) {
-            late.accept(index(EXPIRY, String.format("15:%02d:30", m), 26150));
-        }
-        late.accept(index(EXPIRY, "15:30:10", 26300));              // minute 15:30 runs: settlement 26150 kept
-        late.finish(false);                                         // the feed stops before 15:31
+        late.accept(index(EXPIRY, "15:20:30", 26300));
+        late.accept(index(EXPIRY, "15:30:10", 26300));
+        late.finish(false);                                         // the feed stops before 15:31: nothing settled
+        assertThat(s.isOpen()).isTrue();
+
+        LabEngine nextDay = engine(config(FLY), sink);
+        nextDay.settlementSource((u, d) -> d.equals(EXPIRY) ? 26150.0 : null);
+        nextDay.open().add(s);
+        nextDay.accept(index(EXPIRY.plusDays(1), "09:15:30", 26000));
         assertThat(s.reason()).isEqualTo("EXPIRY");
         assertThat(s.gross()).isCloseTo((249 - 150) * 65.0, within(1e-6));
     }
@@ -320,6 +432,7 @@ class LabEngineTest {
         LabConfig cfg = config(FLY);
         PoolGuard pool = cfg.pool();
         LabEngine e = new LabEngine(new LabCalendar(Set.of(), Set.of()), cfg.arms, cfg.guards, pool, sink, d -> null, false);
+        e.settlementSource((u, d) -> d.equals(EXPIRY) ? settle : null);
         e.accept(index(ENTRY, "09:59:30", 26010));
         flyQuotes(e, ENTRY, "09:59:40", 150, 151, 140, 141, 20, 21, 19, 20);
         e.accept(index(ENTRY, "10:00:05", 26012));
@@ -367,7 +480,7 @@ class LabEngineTest {
     }
 
     @Test
-    void anExpiryTheLabMissedSettlesFromOurOwnCapture() {
+    void anExpiryTheLabMissedSettlesAtTheNextSessionStart() {
         LabSink.Memory sink = new LabSink.Memory();
         LabEngine e = engine(config(FLY), sink);
         e.settlementSource((u, d) -> u.equals("NIFTY") && d.equals(EXPIRY) ? 26150.0 : null);
@@ -379,7 +492,7 @@ class LabEngineTest {
         Structure s = sink.structures.getFirst();
         assertThat(s.reason()).isEqualTo("EXPIRY");
         assertThat(s.gross()).isCloseTo((249 - 150) * 65.0, within(1e-6));
-        assertThat(String.valueOf(s.meta().get("settlement"))).contains("own capture");
+        assertThat(String.valueOf(s.meta().get("settlementSource"))).isEqualTo("exchange final settlement price");
     }
 
     @Test

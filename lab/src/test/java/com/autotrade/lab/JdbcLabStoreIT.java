@@ -68,6 +68,7 @@ class JdbcLabStoreIT {
         assertThat(second.runId()).isEqualTo(first.runId());
         LabEngine day1b = new LabEngine(new LabCalendar(Set.of(), Set.of()), cfg2.arms, cfg2.guards, cfg2.pool(), second,
                 d -> null, true);
+        day1b.settlementSource((u, d) -> d.equals(EXPIRY) ? 26150.0 : null);
         assertThat(day1b.open()).hasSize(1);
         Structure s = day1b.open().getFirst();
         assertThat(s.book()).isEqualTo(Structure.Book.PAPER_SELL);
@@ -125,5 +126,81 @@ class JdbcLabStoreIT {
         assertThat(back.paused()).isTrue();
         assertThat(jdbc.queryForObject("select count(*) from lab.state where scope = ? and key = 'unpause:fly'",
                 Integer.class, scope)).isEqualTo(1);
+    }
+
+    @Test
+    void aLiveRestartStartsTheDayFromYesterdaysClosingMarks() {
+        // audit D-05: the closing mark must reach the database, or the restarted pool starts the day from −entry costs
+        LabEngineTest t = new LabEngineTest();
+        LabConfig cfg = t.config(FLY);
+        JdbcLabStore store = new JdbcLabStore(dataSource, true, ENTRY, "lab.v1.yaml", "sha256:d05", "it");
+        LabEngine day1 = new LabEngine(new LabCalendar(Set.of(), Set.of()), cfg.arms, cfg.guards, cfg.pool(), store,
+                d -> null, true);
+        day1.accept(t.index(ENTRY, "09:59:30", 26010));
+        t.flyQuotes(day1, ENTRY, "09:59:40", 150, 151, 140, 141, 20, 21, 19, 20);
+        day1.accept(t.index(ENTRY, "10:00:05", 26012));
+        // the close: cost to close 400 + 5 − 110 − 1 = 294 vs a 249 credit → −45 points, −₹2,925 before costs
+        t.flyQuotes(day1, ENTRY, "15:29:40", 399, 400, 4, 5, 110, 111, 1, 2);
+        day1.accept(t.index(ENTRY, "15:30:10", 26300));
+        day1.accept(t.index(ENTRY, "15:31:00", 26300));             // day end
+        day1.finish(false);
+
+        LabConfig cfg2 = t.config(FLY);
+        PoolGuard pool2 = cfg2.pool();
+        JdbcLabStore again = new JdbcLabStore(dataSource, true, ENTRY, "lab.v1.yaml", "sha256:d05", "it");
+        LabEngine day2 = new LabEngine(new LabCalendar(Set.of(), Set.of()), cfg2.arms, cfg2.guards, pool2, again,
+                d -> null, true);                                    // a new process: no quotes at all
+        Structure s = day2.open().getFirst();
+        double lastMark = ((Number) s.meta().get("lastMark")).doubleValue();
+        assertThat(lastMark).isLessThan(-2_925);                    // −2,925 and the entry costs
+        day2.accept(t.index(ENTRY.plusDays(1), "09:15:30", 26300));
+        double sellStart = ((Number) ((Map<?, ?>) pool2.state().get("engineDayStart")).get("SELL")).doubleValue();
+        assertThat(sellStart).isCloseTo(lastMark, within(0.01));
+        day2.finish(false);
+    }
+
+    @Test
+    void liveStateBelongsToItsRunAndAnotherVersionsOpenStructuresAreCounted() {
+        // audit D-12: a new lab file version gets its own pool, guards and arm memory, and sees the old run's open ones
+        JdbcLabStore a = new JdbcLabStore(dataSource, true, ENTRY, "lab.v1.yaml", "sha256:ver-a", "it");
+        JdbcLabStore b = new JdbcLabStore(dataSource, true, ENTRY, "lab.v2.yaml", "sha256:ver-b", "it");
+        assertThat(a.scope()).isEqualTo("LIVE:" + a.runId());
+        assertThat(b.scope()).isNotEqualTo(a.scope());
+        a.saveState("pool", Map.of("realized", -12_345));
+        assertThat(b.loadState("pool")).isEmpty();
+        assertThat(JdbcLabStore.liveScope(dataSource, "sha256:ver-a")).isEqualTo(a.scope());
+        assertThat(JdbcLabStore.liveScope(dataSource, "sha256:never")).isNull();
+
+        int before = JdbcLabStore.openUnderOtherLiveVersions(dataSource, "sha256:ver-b");
+        jdbc().update("insert into lab.structure (run_id, arm, label, book, underlying, expiry, lot, lots, opened_at, legs) "
+                + "values (?, 'fly', 'CANDIDATE', 'PAPER_SELL', 'NIFTY', ?, 65, 1, now(), '[]')", a.runId(), EXPIRY);
+        assertThat(JdbcLabStore.openUnderOtherLiveVersions(dataSource, "sha256:ver-b")).isEqualTo(before + 1);
+        assertThat(JdbcLabStore.openUnderOtherLiveVersions(dataSource, "sha256:ver-a"))
+                .isEqualTo(JdbcLabStore.openUnderOtherLiveVersions(dataSource, "sha256:ver-b") - 1);
+    }
+
+    @Test
+    void theSettlementIsTheOfficialCloseBeforeCas2AndTheRecordedPriceFromIt() {
+        // audit D-01: never the mean of the last half hour
+        JdbcTemplate jdbc = jdbc();
+        LocalDate before = LocalDate.of(2026, 12, 1), unseen = LocalDate.of(2026, 11, 24), cas2 = LocalDate.of(2026, 12, 8);
+        String insert = "insert into md.index_tick (manifest_id, session_date, underlying, recv_ts, src_seq, price) "
+                + "values (0, ?, 'NIFTY', (?::date + ?::time) at time zone 'Asia/Kolkata', 1, ?)";
+        jdbc.update(insert, before, before, "15:20:00", 25950.0);
+        jdbc.update(insert, before, before, "15:30:20", 25893.25);
+        jdbc.update(insert, before, before, "15:36:00", 25893.25);
+        jdbc.update(insert, before, before, "15:44:59", 25893.25);
+        jdbc.update(insert, unseen, unseen, "15:30:20", 25500.0);          // the day's capture ended before 15:35
+        jdbc.update(insert, cas2, cas2, "15:44:59", 25935.35);             // the CAS close: not the settlement
+        java.util.function.BiFunction<String, LocalDate, Double> fsp = Lab.settlementFrom(dataSource);
+
+        assertThat(fsp.apply("NIFTY", before)).isEqualTo(25893.25);
+        assertThat(fsp.apply("NIFTY", unseen)).isNull();
+        assertThat(fsp.apply("NIFTY", cas2)).isNull();
+        JdbcLabStore.recordSettlement(dataSource, "NIFTY", cas2, 25929.4, "test");
+        assertThat(fsp.apply("NIFTY", cas2)).isEqualTo(25929.4);
+        JdbcLabStore.recordSettlement(dataSource, "NIFTY", unseen, 25510.0, "test");   // a recorded price always wins
+        assertThat(fsp.apply("NIFTY", unseen)).isEqualTo(25510.0);
+        assertThat(fsp.apply("SENSEX", before)).isNull();
     }
 }

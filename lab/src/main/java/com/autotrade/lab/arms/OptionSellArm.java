@@ -186,23 +186,17 @@ public final class OptionSellArm implements Arm {
     }
 
     void manage(LabContext ctx, MarketState.Und u, Structure s) {
+        // marks: fresh bid/ask, or the conservative estimate of a leg the capture band lost (Structure.closePx, D-03)
         double pnl = s.openPnl(u, ctx.now());
-        double credit = s.creditForExits();
-        double val = s.optionValueToClose(u, ctx.now());
         boolean expiryDay = ctx.session().equals(s.expiry);
         if (!Double.isNaN(pnl) && pnl - s.costs() <= -ctx.perTradeCap()) {
             ctx.close(s, "A1_CAP");
             return;
         }
-        if (!Double.isNaN(val)) {
-            if (p.stopMult() != null && val >= p.stopMult() * credit) {
-                ctx.close(s, "SL");
-                return;
-            }
-            if (p.takeProfitPct() != null && val <= (1 - p.takeProfitPct() / 100) * credit) {
-                ctx.close(s, "TP");
-                return;
-            }
+        String exit = exitReason(s.optionPnlPts(u, ctx.now()), s.creditForExits(), p.stopMult(), p.takeProfitPct());
+        if (exit != null) {
+            ctx.close(s, exit);
+            return;
         }
         if (expiryDay && p.closeBy() != null && !ctx.time().isBefore(p.closeBy())) {
             ctx.close(s, "TIME");
@@ -239,6 +233,25 @@ public final class OptionSellArm implements Arm {
         if (p.hedge()) {
             hedge(ctx, u, s);
         }
+    }
+
+    /**
+     * Stop and target on the option legs' profit per unit ({@code pnlPts}, hedges included) against the base credit
+     * ({@code credit}: entry credit + realised credit of rolled legs, hedges excluded). Without a hedge this is exactly
+     * the registered rule "cost to close ≥ m × credit" / "≤ (1 − tp) × credit"; with one, a hedge's premium no longer
+     * shrinks the stop's room (audit D-06, 9 Dec 2026). Null: neither.
+     */
+    static String exitReason(double pnlPts, double credit, Double stopMult, Double takeProfitPct) {
+        if (Double.isNaN(pnlPts)) {
+            return null;
+        }
+        if (stopMult != null && pnlPts <= -(stopMult - 1) * credit) {
+            return "SL";
+        }
+        if (takeProfitPct != null && pnlPts >= takeProfitPct / 100 * credit) {
+            return "TP";
+        }
+        return null;
     }
 
     /** A2 for condors: when the index reaches a short strike, move the untested spread to the same offset from spot, once. */
@@ -302,10 +315,9 @@ public final class OptionSellArm implements Arm {
      * (a futures hedge on a fly does not: design 4.3, review 9 Dec). Not evaluated when any leg's delta is missing.
      */
     void hedge(LabContext ctx, MarketState.Und u, Structure s) {
-        Object tag = s.meta().get("hedgeLeg");
         Leg hedge = null;
         for (Leg l : s.legs()) {
-            if (l.open() && tag != null && tag.equals(l.toString())) {
+            if (l.open() && l.hedge()) {                 // by its flag: "+26500CE" can also be the fly's own wing
                 hedge = l;
             }
         }
@@ -323,7 +335,8 @@ public final class OptionSellArm implements Arm {
         }
         double optDelta = total - hedgeDelta;
         if (hedge == null && Math.abs(optDelta) >= 0.75 * s.qty()) {
-            Leg h = Leg.option(s.expiry, round(u.spot(), step(s.und)), optDelta < 0 ? OptionType.CE : OptionType.PE, +1);
+            Leg h = Leg.option(s.expiry, round(u.spot(), step(s.und)), optDelta < 0 ? OptionType.CE : OptionType.PE, +1)
+                    .asHedge();
             if (ctx.addLeg(s, h, "A3_HEDGE")) {
                 s.meta().put("hedgeLeg", h.toString());
             }

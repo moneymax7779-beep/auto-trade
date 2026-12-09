@@ -56,11 +56,24 @@ create table lab.event (
 create index lab_event_run_at on lab.event (run_id, at);
 
 -- Arm memory, arm-guard and pool-guard state that must survive a restart of the live lab (key: mem:<arm>,
--- guard:<arm>, pool). An arm is un-paused only by the account holder (an edit of its guard row, logged).
+-- guard:<arm>, pool). An arm is un-paused only by the account holder (a request row unpause:<arm>, applied at the next
+-- session start).
 create table lab.state (
-    scope      text        not null,        -- LIVE, or REPLAY:<run id>
+    scope      text        not null,        -- LIVE:<run id> or REPLAY:<run id>: the run its structures belong to
     key        text        not null,
     state      jsonb       not null,
     updated_at timestamptz not null default now(),
     primary key (scope, key)
+);
+
+-- The exchange's final settlement price of an index expiry (F&O bhavcopy), entered with --mode=lab-fsp. Required from
+-- 7 Dec 2026 (CAS 2.0: the index from its constituents' 15:00-15:30 VWAP); before that the lab reads the official close
+-- from md.index_tick. A lab structure never settles on a guessed price: it waits (SETTLEMENT_PENDING).
+create table lab.settlement (
+    underlying text          not null,
+    expiry     date          not null,
+    price      numeric(12, 2) not null check (price > 0),
+    source     text          not null,
+    entered_at timestamptz   not null default now(),
+    primary key (underlying, expiry)
 );

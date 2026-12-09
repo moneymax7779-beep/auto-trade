@@ -17,7 +17,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
-/** The lab's own tables (V79: lab.run, lab.structure, lab.event, lab.state). */
+/** The lab's own tables (V79: lab.run, lab.structure, lab.event, lab.state, lab.settlement). */
 public final class JdbcLabStore implements LabSink {
 
     private static final JsonMapper JSON = JsonMapper.builder().build();
@@ -32,7 +32,9 @@ public final class JdbcLabStore implements LabSink {
 
     /**
      * {@code live}: reuses the newest LIVE run with the same config hash (so open structures and guard state carry from
-     * day to day); otherwise a new REPLAY run.
+     * day to day); otherwise a new REPLAY run. State (pool, guards, arm memory) is scoped to the run, LIVE:&lt;id&gt; or
+     * REPLAY:&lt;id&gt;, like the structures it belongs to (audit D-12, 9 Dec 2026: one shared "LIVE" scope carried a pool
+     * and guards over to a new lab file version while its open structures stayed behind in the old run).
      */
     public JdbcLabStore(DataSource dataSource, boolean live, LocalDate first, String configFile, String configHash,
                         String codeVersion) {
@@ -60,7 +62,7 @@ public final class JdbcLabStore implements LabSink {
             }, key);
             runId = key.getKey().longValue();
         }
-        scope = live ? "LIVE" : "REPLAY:" + runId;
+        scope = (live ? "LIVE:" : "REPLAY:") + runId;
     }
 
     public long runId() {
@@ -137,11 +139,39 @@ public final class JdbcLabStore implements LabSink {
         return rows.isEmpty() ? Map.of() : JSON.readValue(rows.getFirst(), MAP);
     }
 
-    /** Open structures in LIVE runs other than this one (a lab file change leaves them unmanaged). */
-    public int openInOtherLiveRuns() {
-        Integer n = jdbc.queryForObject("select count(*) from lab.structure s join lab.run r on r.id = s.run_id "
-                + "where r.kind = 'LIVE' and r.id <> ? and s.closed_at is null", Integer.class, runId);
+    public String scope() {
+        return scope;
+    }
+
+    /**
+     * Open structures in LIVE runs of another lab file version. The live lab does not start while there are any: they
+     * would be unmanaged (no stop, no settlement) and missing from the new run's pool. Point autotrade.lab.file back to
+     * the version that opened them until they are closed or settled.
+     */
+    public static int openUnderOtherLiveVersions(DataSource dataSource, String configHash) {
+        Integer n = new JdbcTemplate(dataSource).queryForObject("select count(*) from lab.structure s join lab.run r "
+                + "on r.id = s.run_id where r.kind = 'LIVE' and r.config_hash <> ? and s.closed_at is null",
+                Integer.class, configHash);
         return n == null ? 0 : n;
+    }
+
+    /** The state scope of the newest LIVE run of a lab file version (LIVE:&lt;id&gt;), or null when it never ran live. */
+    public static String liveScope(DataSource dataSource, String configHash) {
+        List<Long> ids = new JdbcTemplate(dataSource).queryForList("select id from lab.run where kind = 'LIVE' and "
+                + "config_hash = ? order by id desc limit 1", Long.class, configHash);
+        return ids.isEmpty() ? null : "LIVE:" + ids.getFirst();
+    }
+
+    /**
+     * Records the exchange's final settlement price of an expiry (NSE/BSE F&amp;O bhavcopy). Required for every expiry
+     * from 7 Dec 2026 (CAS 2.0: the index from its constituents' 15:00–15:30 VWAP, which no capture of ours
+     * reproduces); before that the lab reads the official close from our own capture. Applied at the next session
+     * start to every structure of that index and expiry still waiting for it.
+     */
+    public static void recordSettlement(DataSource dataSource, String und, LocalDate expiry, double price, String source) {
+        new JdbcTemplate(dataSource).update("insert into lab.settlement (underlying, expiry, price, source) values (?, ?, ?, ?) "
+                + "on conflict (underlying, expiry) do update set price = excluded.price, source = excluded.source, "
+                + "entered_at = now()", und, expiry, price, source);
     }
 
     /**
@@ -164,9 +194,8 @@ public final class JdbcLabStore implements LabSink {
     }
 
     /**
-     * A settlement price for an expired structure the lab could not settle (it missed the expiry day's close and our
-     * capture has no 15:00-15:29 index minutes). Applied at the next session start. Returns false when no open
-     * structure has that id.
+     * A settlement price for one expired structure the lab could not settle (no official settlement price recorded
+     * for its index and expiry). Applied at the next session start. Returns false when no open structure has that id.
      */
     public static boolean settleByHand(DataSource dataSource, long id, double price) {
         return new JdbcTemplate(dataSource).update("update lab.structure set meta = meta || jsonb_build_object("
@@ -201,6 +230,7 @@ public final class JdbcLabStore implements LabSink {
                 leg.exitPx = num(l.get("exitPx"));
                 leg.entryCost = zero(l.get("entryCost"));
                 leg.exitCost = zero(l.get("exitCost"));
+                leg.hedge = Boolean.TRUE.equals(l.get("hedge"));
                 s.legs.add(leg);
             }
             s.adjustments.addAll(JSON.readValue(rs.getString("adjustments"), new TypeReference<List<String>>() { }));
@@ -232,6 +262,9 @@ public final class JdbcLabStore implements LabSink {
             m.put("exitPx", Double.isNaN(l.exitPx) ? null : l.exitPx);
             m.put("entryCost", round(l.entryCost));
             m.put("exitCost", round(l.exitCost));
+            if (l.hedge) {
+                m.put("hedge", true);
+            }
             out.add(m);
         }
         return out;

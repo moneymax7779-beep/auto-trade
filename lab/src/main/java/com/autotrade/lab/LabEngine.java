@@ -20,9 +20,9 @@ import java.util.function.Function;
 
 /**
  * The PAPER strategy lab (Phase 3 design, 9 Dec 2026). Consumes the session feed on its own thread, evaluates every arm
- * once a minute (09:16–15:30), fills legs at the bid/ask of the captured book, settles expiring options at intrinsic
- * (settlement proxy: mean of the 15:00–15:29 index minute closes), and applies the arm and pool guards. It never sends an
- * order to any broker.
+ * once a minute (09:16–15:30), fills legs at the bid/ask of the captured book, settles expiring options at intrinsic on
+ * the exchange's final settlement price ({@link Lab#settlementFrom}; a structure waits as SETTLEMENT_PENDING until that
+ * price is known), and applies the arm and pool guards. It never sends an order to any broker.
  */
 public final class LabEngine implements Consumer<MarketEvent> {
 
@@ -30,6 +30,9 @@ public final class LabEngine implements Consumer<MarketEvent> {
     static final LocalTime FIRST = LocalTime.of(9, 16);
     static final LocalTime LAST = LocalTime.of(15, 30);
     static final LocalTime DAY_END = LocalTime.of(15, 31);
+    /** CAS 2.0 (SEBI, effective 7 Dec 2026): from this expiry the settlement is the index from its constituents'
+     *  15:00–15:30 VWAP, published by the exchange; before it, the official closing price. */
+    public static final LocalDate CAS2 = LocalDate.of(2026, 12, 7);
 
     private final MarketState state = new MarketState();
     private final LabCalendar calendar;
@@ -40,7 +43,7 @@ public final class LabEngine implements Consumer<MarketEvent> {
     private final LabSink sink;
     private final Function<LocalDate, Double> fiiOi;
     private final java.util.Set<String> deferredLogged = new java.util.HashSet<>();
-    /** (underlying, expiry) → mean of that day's 15:00–15:29 index minute closes from our own capture, or null. */
+    /** (underlying, expiry) → the exchange's final settlement price, or null while it is not known. */
     private java.util.function.BiFunction<String, LocalDate, Double> settlementSource = (u, d) -> null;
     private final double perTradeCap;
     private final List<Structure> open = new ArrayList<>();
@@ -143,55 +146,12 @@ public final class LabEngine implements Consumer<MarketEvent> {
 
     private void startDay(LocalDate d, Instant t) {
         now = t;
-        // an expiry the lab never saw (no capture that day): settle at intrinsic on the last index price it had, flagged
+        // expiries not settled yet: the lab missed the expiry day, ended it before the official price was known, or the
+        // CAS 2.0 settlement price was recorded since (lab-fsp); without a price they keep waiting, never guessed
         for (Structure s : new ArrayList<>(open)) {
-            boolean expired = s.legs.stream().anyMatch(l -> l.open() && l.kind == Structure.Kind.OPTION
-                    && l.expiry.isBefore(d));
-            if (!expired) {
-                continue;
+            if (s.legs.stream().anyMatch(l -> l.open() && l.kind == Structure.Kind.OPTION && l.expiry.isBefore(d))) {
+                trySettle(s);
             }
-            Object captured = s.meta.get("settlement15:30");
-            Object manual = s.meta.get("settlementManual");
-            Double stored = null;
-            if (!(captured instanceof Number) && !(manual instanceof Number)) {
-                try {
-                    stored = settlementSource.apply(s.und, s.expiry);
-                } catch (RuntimeException ex) {
-                    log.warn("lab settlement lookup {} {} failed: {}", s.und, s.expiry, ex.toString());
-                }
-            }
-            String how;
-            double sp;
-            if (captured instanceof Number n) {
-                sp = n.doubleValue();
-                how = "captured at 15:30";
-            } else if (manual instanceof Number n) {
-                sp = n.doubleValue();
-                how = "set by hand (lab-settle)";
-            } else if (stored != null) {
-                sp = stored;
-                how = "own capture 15:00-15:29";
-            } else {
-                sp = state.und(s.und).spot();
-                how = "UNSEEN, last index";
-            }
-            if (Double.isNaN(sp)) {
-                sink.event(t, s.arm, s.und, "SETTLE_FAILED", Map.of("id", s.id, "why",
-                        "expired " + s.expiry + " with no settlement and no index price: run --mode=lab-settle --id="
-                                + s.id + " --price=<settlement>"));
-                continue;
-            }
-            for (Structure.Leg l : s.legs) {
-                if (l.open() && l.kind == Structure.Kind.OPTION) {
-                    double intr = Math.max(0, l.type == OptionType.CE ? sp - l.strike : l.strike - sp);
-                    l.exitPx = intr;
-                    l.exitCost = l.sign > 0 && intr > 0 ? LabCosts.exercise(intr, s.qty()) : 0;
-                } else if (l.open()) {
-                    l.exitPx = l.entryPx;                 // a hedge on an unseen day: flat at entry (no price), flagged
-                }
-            }
-            s.meta.put("settlement", how + ": " + sp);
-            finishClose(s, how.startsWith("UNSEEN") ? "EXPIRY_UNSEEN" : "EXPIRY");
         }
         refreshPoolMarks();                                   // a settlement above moved its P&L into realised
         applyUnpauseRequests(t);
@@ -275,19 +235,8 @@ public final class LabEngine implements Consumer<MarketEvent> {
             dirty = true;
         }
         for (Structure s : new ArrayList<>(open)) {           // every minute until flat (a stale quote defers a close)
-            if (account(s) && pool.mustBeFlat(PoolGuard.engine(s))) {
+            if (account(s) && !pending(s) && pool.mustBeFlat(PoolGuard.engine(s))) {
                 ctx.close(s, "POOL_KILL");
-            }
-        }
-        if (minute.equals(LAST)) {                            // 15:30: the 15:00-15:29 closes are in; keep the settlement
-            for (Structure s : open) {
-                boolean expiring = s.legs.stream().anyMatch(l -> l.open() && l.kind == Structure.Kind.OPTION
-                        && l.expiry.equals(session));
-                double sp = settlement(state.und(s.und));
-                if (expiring && !Double.isNaN(sp) && !settlementApprox(state.und(s.und))) {
-                    s.meta.put("settlement15:30", Math.round(sp * 100) / 100.0);
-                    sink.updated(s);
-                }
             }
         }
         for (Arm a : arms) {
@@ -328,40 +277,12 @@ public final class LabEngine implements Consumer<MarketEvent> {
 
     private void endDay() {
         endOfDay = true;
-        Map<String, Double> settle = new HashMap<>();
         for (Structure s : new ArrayList<>(open)) {
             MarketState.Und u = state.und(s.und);
             boolean expiring = s.legs.stream().anyMatch(l -> l.open() && l.kind == Structure.Kind.OPTION
                     && l.expiry.equals(session));
             if (expiring) {
-                Object captured = s.meta.get("settlement15:30");
-                double sp = captured instanceof Number n ? n.doubleValue() : settle.computeIfAbsent(s.und, k -> settlement(u));
-                if (Double.isNaN(sp)) {
-                    sink.event(now, s.arm, s.und, "SETTLE_FAILED", Map.of("why", "no index price today"));
-                    continue;
-                }
-                boolean approx = !(captured instanceof Number) && settlementApprox(u);
-                for (Structure.Leg l : s.legs) {
-                    if (!l.open()) {
-                        continue;
-                    }
-                    if (l.kind == Structure.Kind.OPTION) {
-                        double intr = Math.max(0, l.type == OptionType.CE ? sp - l.strike : l.strike - sp);
-                        l.exitPx = intr;
-                        l.exitCost = l.sign > 0 && intr > 0 ? LabCosts.exercise(intr, s.qty()) : 0;
-                    } else if (!fillClose(s, l, u, true)) {
-                        l.exitPx = sp;                       // no quote for the hedge: closed at the settlement
-                        l.exitCost = LabCosts.future(s.und, sp, s.qty(), l.sign > 0);
-                    }
-                }
-                s.meta.put("settlement", Math.round(sp * 100) / 100.0);
-                if (approx) {
-                    // no 15:00-15:29 minutes (the capture ended early): the last index price stands in, flagged
-                    s.meta.put("settlementApprox", true);
-                    sink.event(now, s.arm, s.und, "SETTLE_APPROX", Map.of("id", s.id, "price", sp,
-                            "why", "no 15:00-15:29 index minutes; last index price used"));
-                }
-                finishClose(s, approx ? "EXPIRY_APPROX" : "EXPIRY");
+                trySettle(s);                                 // or SETTLEMENT_PENDING until the official price is known
             } else if (!armSelling(s) && !Boolean.TRUE.equals(s.meta.get("overnight"))) {
                 ctx.close(s, "DAY_END");
             } else {
@@ -369,6 +290,11 @@ public final class LabEngine implements Consumer<MarketEvent> {
             }
         }
         refreshPoolMarks();                                   // after the day's closes and settlements
+        for (Structure s : open) {
+            // persists each structure's closing mark (meta.lastMark): a live lab restarts as a new engine with no
+            // quotes, and its pool's day start must use these marks, not −entry costs (audit D-05, 9 Dec 2026)
+            sink.updated(s);
+        }
         for (Arm a : arms) {
             for (String u : a.underlyings()) {
                 try {
@@ -388,9 +314,18 @@ public final class LabEngine implements Consumer<MarketEvent> {
     private void settleExpiringFutures(Structure s, MarketState.Und u) {
         for (Structure.Leg l : s.legs) {
             if (l.open() && l.kind == Structure.Kind.FUTURE && !l.expiry.isAfter(session)) {
-                double sp = settlement(u);
+                Double official = null;
+                try {
+                    official = settlementSource.apply(s.und, l.expiry);
+                } catch (RuntimeException ex) {
+                    log.warn("lab settlement lookup {} {} failed: {}", s.und, l.expiry, ex.toString());
+                }
+                double sp = official != null ? official : u.spot();     // the last index price only as a flagged stand-in
                 if (Double.isNaN(sp)) {
                     continue;
+                }
+                if (official == null) {
+                    s.meta.put("futureSettlementApprox", true);
                 }
                 l.exitPx = sp;
                 l.exitCost = 0;
@@ -405,29 +340,71 @@ public final class LabEngine implements Consumer<MarketEvent> {
         }
     }
 
-    /** True when the 15:00–15:29 window has no minute and {@link #settlement} falls back to the last price. */
-    static boolean settlementApprox(MarketState.Und u) {
-        return u.spotMinutes().subMap(LocalTime.of(15, 0), true, LocalTime.of(15, 29), true).isEmpty();
-    }
-
     private boolean armSelling(Structure s) {
         Arm a = armById.get(s.arm);
         return a == null || a.selling();
     }
 
-    /** Mean of the 15:00–15:29 index minute closes (the CAS 2.0 settlement is the 15:00–15:30 VWAP); else the last price. */
-    static double settlement(MarketState.Und u) {
-        double sum = 0;
-        int n = 0;
-        for (Map.Entry<LocalTime, Double> e : u.spotMinutes().subMap(LocalTime.of(15, 0), true,
-                LocalTime.of(15, 29), true).entrySet()) {
-            sum += e.getValue();
-            n++;
+    /**
+     * Settles an expired option structure at intrinsic on the official settlement price ({@link Lab#settlementFrom}, or
+     * a price set by hand for this structure with lab-settle). Without one it stays open as SETTLEMENT_PENDING (logged
+     * once): its loss is fixed, so it takes no arm or pool slot ({@link #pending}), and it is retried at every session
+     * start. Returns true when settled.
+     */
+    private boolean trySettle(Structure s) {
+        Double sp = null;
+        String how;
+        if (s.meta.get("settlementManual") instanceof Number n) {
+            sp = n.doubleValue();
+            how = "set by hand (lab-settle)";
+        } else {
+            try {
+                sp = settlementSource.apply(s.und, s.expiry);
+            } catch (RuntimeException ex) {
+                log.warn("lab settlement lookup {} {} failed: {}", s.und, s.expiry, ex.toString());
+            }
+            how = s.expiry.isBefore(CAS2) ? "official close (own capture)" : "exchange final settlement price";
         }
-        if (n > 0) {
-            return sum / n;
+        if (sp == null || !(sp > 0)) {
+            if (!Boolean.TRUE.equals(s.meta.get("settlementPending"))) {
+                s.meta.put("settlementPending", true);
+                sink.updated(s);
+                sink.event(now, s.arm, s.und, "SETTLEMENT_PENDING", Map.of("id", s.id, "expiry", s.expiry.toString(),
+                        "why", s.expiry.isBefore(CAS2)
+                                ? "no official close in the capture yet (read from a print at 15:35 or later)"
+                                : "CAS 2.0: record the exchange's final settlement price with --mode=lab-fsp --und="
+                                        + s.und + " --expiry=" + s.expiry + " --price=<FSP>"));
+                dirty = true;
+            }
+            return false;
         }
-        return u.spot();
+        for (Structure.Leg l : s.legs) {
+            if (!l.open()) {
+                continue;
+            }
+            if (l.kind == Structure.Kind.OPTION) {
+                double intr = Structure.intrinsic(l, sp);
+                l.exitPx = intr;
+                l.exitCost = l.sign > 0 && intr > 0 ? LabCosts.exercise(intr, s.qty()) : 0;
+            } else {
+                l.exitPx = sp;                                // a futures leg settles on the same index price
+                l.exitCost = 0;
+            }
+        }
+        s.meta.remove("settlementPending");
+        s.meta.put("settlement", Math.round(sp * 100) / 100.0);
+        s.meta.put("settlementSource", how);
+        finishClose(s, "EXPIRY");
+        return true;
+    }
+
+    /** An expired structure waiting for its settlement price: no stop, no slot, no pool kill can act on it. */
+    boolean pending(Structure s) {
+        if (Boolean.TRUE.equals(s.meta.get("settlementPending"))) {
+            return true;
+        }
+        return session != null && s.legs.stream().anyMatch(l -> l.open() && l.kind == Structure.Kind.OPTION
+                && l.expiry.isBefore(session));
     }
 
     /** Max loss and margin of an adjusted option structure, on its open legs (the pool's margin reads these). */
@@ -574,7 +551,7 @@ public final class LabEngine implements Consumer<MarketEvent> {
         public List<Structure> openStructures(String arm, String und) {
             List<Structure> out = new ArrayList<>();
             for (Structure s : open) {
-                if (s.arm.equals(arm) && s.und.equals(und)) {
+                if (s.arm.equals(arm) && s.und.equals(und) && !pending(s)) {
                     out.add(s);
                 }
             }
@@ -636,8 +613,10 @@ public final class LabEngine implements Consumer<MarketEvent> {
                 double openPnl = 0;
                 for (Structure o : open) {
                     if (account(o)) {
-                        account.add(o);
                         openPnl += mark(o);                   // same marks as the minute check (last mark, net of costs)
+                        if (!pending(o)) {
+                            account.add(o);                   // an expired fly awaiting its price takes no slot or margin
+                        }
                     }
                 }
                 String refuse = pool.refuse(s, maxLossRs, marginRs, account, openPnl);
@@ -666,7 +645,15 @@ public final class LabEngine implements Consumer<MarketEvent> {
         @Override
         public boolean close(Structure s, String reason) {
             MarketState.Und u = state.und(s.und);
+            List<Structure.Leg> leftAtZero = new ArrayList<>();
             for (Structure.Leg l : s.legs) {
+                if (l.open() && Structure.fresh(l.quote(u), now) == null && !(endOfDay && l.quote(u) != null)
+                        && s.unquotedOtmLong(l, u, now)) {
+                    // a far wing the capture band lost: out of the money, so worth about 0; left at 0 (we give up its
+                    // last few paise) instead of blocking the stop (audit D-03, 9 Dec 2026). Never a short: no naked leg
+                    leftAtZero.add(l);
+                    continue;
+                }
                 if (l.open() && Structure.fresh(l.quote(u), now) == null && !(endOfDay && l.quote(u) != null)) {
                     // retried every minute; logged once a day per structure and reason (a wing outside the capture
                     // band can defer a close all day: 1,405 identical events in the 9 Dec replay)
@@ -678,7 +665,16 @@ public final class LabEngine implements Consumer<MarketEvent> {
                 }
             }
             for (Structure.Leg l : s.legs) {
-                if (l.open()) {
+                if (!l.open()) {
+                    continue;
+                }
+                if (leftAtZero.contains(l)) {
+                    l.exitPx = 0;
+                    l.exitCost = 0;
+                    s.adjustments.add(now + " " + reason + " left " + l + " at 0 (no quote, out of the money)");
+                    sink.event(now, s.arm, s.und, "LEG_LEFT_AT_ZERO", Map.of("id", s.id, "leg", l.toString(),
+                            "reason", reason));
+                } else {
                     fillClose(s, l, u, endOfDay);
                 }
             }
