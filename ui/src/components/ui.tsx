@@ -155,8 +155,10 @@ export function ConfirmButton({ label, confirmLabel, onConfirm, tone = "danger",
   );
 }
 
-export function Table<T>({ rows, columns, empty = "Nothing yet.", rowStyle, before, hidden, baseline = false, onRowClick }: {
+export function Table<T>({ rows, columns, empty = "Nothing yet.", rowStyle, before, hidden, baseline = false, onRowClick, rowKey }: {
   rows: T[];
+  /** Optional: a stable key per row (a position's id), so a row's state (an exit in flight) stays with its row. */
+  rowKey?: (row: T, i: number) => string | number;
   /**
    * width: the column's width (CSS, e.g. "5rem"). Tables that give the same widths line up with each other; a column
    * without one takes the room left over, and every column still grows to fit its content.
@@ -195,7 +197,7 @@ export function Table<T>({ rows, columns, empty = "Nothing yet.", rowStyle, befo
           {rows.map((row, i) => {
             const heading = before?.(row, i);
             return (
-              <Fragment key={i}>
+              <Fragment key={rowKey ? rowKey(row, i) : i}>
                 {heading != null && heading !== false && (
                   <tr><td colSpan={columns.length} className="px-2 pb-1 pt-4">{heading}</td></tr>
                 )}

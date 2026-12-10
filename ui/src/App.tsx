@@ -54,6 +54,7 @@ const NotificationsScreen = page(() => import("./mobile/NotificationsScreen"), "
 const AdminPositionsPage = page(() => import("./pages/AdminPositionsPage"), "AdminPositionsPage");
 const DeskPage = page(() => import("./pages/DeskPage"), "DeskPage");
 const NewsPage = page(() => import("./pages/NewsPage"), "NewsPage");
+const TraderOverviewPage = page(() => import("./pages/TraderOverviewPage"), "TraderOverviewPage");
 
 /** Below the md breakpoint "/" opens the phone's Home instead of the desktop's first page. */
 const phone = () => typeof window !== "undefined" && window.matchMedia?.("(max-width: 767px)").matches;
@@ -71,6 +72,7 @@ const NAV: readonly NavItem[] = [
   ["/accounts", "Accounts"],          // live execution: accounts, kill switches, flatten (feature/live-execution)
   ["/household", "Family"],           // trader workspaces (7 Nov 2026): every member's day at a glance, members
   ["/news", "News"],                  // news awareness (2 Dec 2026): events, unusual moves, the feed; never a signal
+  ["/overview", "Accounts overview"], // the trader's Overview (10 Dec 2026), over the operator's own trading accounts
   ["/config", "Config"],
 ];
 
@@ -81,6 +83,7 @@ const NAV: readonly NavItem[] = [
  * workspaces, 7 Nov 2026: Today's broker and PAPER/LIVE switch, their brokers and logins, settings, their accounts).
  */
 const MEMBER_NAV: readonly NavItem[] = [
+  ["/overview", "Overview"],          // the trader's Overview (10 Dec 2026): own accounts' money, risk, signals vs you
   ["/index/NIFTY", "NIFTY"],          // the index charts, read-only: the chart and the trades only (10 Nov 2026)
   ["/index/SENSEX", "SENSEX"],
   ["/index/BANKNIFTY", "BANKNIFTY"],
@@ -266,7 +269,8 @@ export function App() {
         <Suspense fallback={<p className="text-sm text-muted">Loading…</p>}>
         {member ? (
           <Routes>
-            <Route path="/" element={<Navigate to={phone() ? "/home" : "/index/NIFTY"} replace />} />
+            <Route path="/" element={<Navigate to={phone() ? "/home" : "/overview"} replace />} />
+            <Route path="/overview" element={<TraderOverviewPage />} />
             <Route path="/home" element={<HomeScreen />} />
             <Route path="/positions" element={<PositionsScreen />} />
             <Route path="/ledger" element={<LedgerScreen />} />
@@ -291,6 +295,7 @@ export function App() {
           <Route path="/strategies" element={<StrategiesScreen />} />
           <Route path="/notifications" element={<NotificationsScreen />} />
           <Route path="/live" element={<LivePage />} />
+          <Route path="/overview" element={<TraderOverviewPage />} />
           <Route path="/index/:underlying" element={<IndexPage />} />
           <Route path="/sessions" element={<SessionsPage />} />
           <Route path="/sessions/:id" element={<SessionDetailPage />} />

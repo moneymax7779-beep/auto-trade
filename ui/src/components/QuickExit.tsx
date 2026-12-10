@@ -132,11 +132,13 @@ export function QuickExitButtons({ accountId, positionId, symbol, quantity, lotS
     setBusy(null);
     setView(v);
     client.invalidateQueries({ queryKey: ["live-book", accountId] });
+    client.invalidateQueries({ queryKey: ["trader-overview"] });
     if (answer?.exitId && (answer.state === "SENT" || answer.state === "QUEUED")) {
       void followExit(answer.exitId, (next) => {
         if (!alive.current) return;
         setView(next);
         client.invalidateQueries({ queryKey: ["live-book", accountId] });
+        client.invalidateQueries({ queryKey: ["trader-overview"] });
       }, () => !alive.current);
     }
   };
