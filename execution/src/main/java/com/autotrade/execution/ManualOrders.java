@@ -43,6 +43,8 @@ import com.autotrade.account.TradeMode;
  */
 public final class ManualOrders {
 
+    private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(ManualOrders.class);
+
     /** The strategy id of manual orders (P&amp;L, reconciliation and the LIVE risk file's strategy list read it). */
     public static final String STRATEGY = "manual";
     public static final int LOTS = 1;
@@ -259,16 +261,109 @@ public final class ManualOrders {
      * loss stop), shown before the click.
      */
     public record AutoPick(Pick pick, Map<Long, Greeks> greeks, int lots, double riskPerLot, double riskBudget,
-                           double riskPct, double capital, String sizing, List<String> warnings) {
+                           double riskPct, double capital, String sizing, List<String> warnings, Plan plan,
+                           Double lossRoom) {
 
         public Greeks chosenGreeks() {
             return greeks.getOrDefault(pick.chosen().token(), Greeks.NONE);
         }
     }
 
+    /**
+     * The trader's index lines for a buy (user 10 Dec 2026: "build 1, 2 and 6"): the stop (required) and the target
+     * (null: none) as index prices. The position is sold when the index reaches either (the execution worker's index-stop
+     * and spot-exit watchers, PAPER and LIVE alike); a wider broker stop rests under them for when the worker or the feed
+     * is down.
+     */
+    public record IndexLines(double stop, Double target) {
+    }
+
+    /** Who the index lines of a manual buy are set by (the stop and spot-exit tables' set_by). */
+    public static final String LINES_ACTOR = "manual-lines";
+
+    /**
+     * How a buy's stop works and what it risks, per lot, for the card and the journal. {@code mode} PREMIUM: the broker
+     * stop {@code brokerStopPct} % below the price paid is the stop ({@code stopPoints}: about how far the index must
+     * move against the position to reach it, by the delta); INDEX: the trader's index stop (and target) lines are, the
+     * broker stop a safety net under them. {@code lossPerLot}: the planned loss at the stop (INDEX: the index line's move
+     * times the delta plus the spread paid; PREMIUM: the broker stop filled at its limit), what the size is budgeted on;
+     * {@code worstPerLot}: the loss if only the broker stop acts, what the account's stop-risk room is checked against;
+     * {@code rewardPerLot}: the gain at the target line by the delta less the spread (null: no target).
+     */
+    public record Plan(String mode, double brokerStopPct, Double indexStop, Double indexTarget, double stopPoints,
+                       Double targetPoints, double lossPerLot, double worstPerLot, Double rewardPerLot) {
+
+        /** The reward at the target over the loss at the stop; null without a target. */
+        public Double rewardRisk() {
+            return rewardPerLot == null || !(lossPerLot > 0) ? null : rewardPerLot / lossPerLot;
+        }
+
+        public boolean index() {
+            return "INDEX".equals(mode);
+        }
+    }
+
+    /**
+     * The trader's lines checked against the index now, rounded to two decimals; IllegalArgumentException with the
+     * reason when they cannot be used: a CE's stop must be below the index (a PE's above) by at least twice the noise
+     * buffer ({@link ChartLines#defaultBuffer}), a target beyond the index by more than the buffer, neither more than
+     * {@link SpotTargets#MAX_AWAY} from it (a typo).
+     */
+    static IndexLines checkLines(String underlying, String side, double spot, IndexLines l) {
+        double buffer = ChartLines.defaultBuffer(underlying), d = "PE".equals(side) ? -1 : 1;
+        Double stop = SpotTargets.level(l.stop());
+        if (stop == null) {
+            throw new IllegalArgumentException("the index stop: an index price above 0");
+        }
+        if (d * (spot - stop) < 2 * buffer) {
+            throw new IllegalArgumentException(String.format(java.util.Locale.ROOT, "a %s's index stop must be %s the "
+                    + "index (%.2f) by at least %.0f points; %.2f is not", side, d > 0 ? "below" : "above", spot, 2 * buffer,
+                    stop));
+        }
+        if (Math.abs(stop / spot - 1) > SpotTargets.MAX_AWAY) {
+            throw new IllegalArgumentException(String.format(java.util.Locale.ROOT, "the index stop %.2f is more than %d %% "
+                    + "from %s (%.2f): check the level", stop, Math.round(SpotTargets.MAX_AWAY * 100), underlying, spot));
+        }
+        Double target = l.target() == null ? null : SpotTargets.level(l.target());
+        if (l.target() != null && target == null) {
+            throw new IllegalArgumentException("the index target: an index price above 0, or none");
+        }
+        if (target != null) {
+            if (d * (target - spot) <= buffer) {
+                throw new IllegalArgumentException(String.format(java.util.Locale.ROOT, "a %s's index target must be %s the "
+                        + "index (%.2f) by more than %.0f points; %.2f is not", side, d > 0 ? "above" : "below", spot,
+                        buffer, target));
+            }
+            if (Math.abs(target / spot - 1) > SpotTargets.MAX_AWAY) {
+                throw new IllegalArgumentException(String.format(java.util.Locale.ROOT, "the index target %.2f is more than "
+                        + "%d %% from %s (%.2f): check the level", target, Math.round(SpotTargets.MAX_AWAY * 100),
+                        underlying, spot));
+            }
+        }
+        return new IndexLines(stop, target);
+    }
+
+    /**
+     * The broker stop that rests under an index stop, as a percentage below the price paid (as {@link
+     * ChartLines#safetyStopPct}, with the contract's own move to the line): where the option should be when the index
+     * reaches the stop line ({@code ask} less {@code lossPerUnit}), less a further 15 %; never closer than 15 % nor
+     * wider than 60 %. It fires only if the index stop did not act first.
+     */
+    static double backstopPct(double ask, double lossPerUnit) {
+        if (!(ask > 0)) {
+            return 60;
+        }
+        double atStop = ask - lossPerUnit;
+        if (!(atStop > 0)) {
+            return 60;
+        }
+        double pct = 100 * (1 - 0.85 * atStop / ask);
+        return Math.round(Math.max(15, Math.min(60, pct)) * 10) / 10.0;
+    }
+
     /** The automatic choice for the account now; IllegalArgumentException when nothing can be bought. */
     public AutoPick autoPick(BrokerAccount account, String underlying, String side, LocalDate day) {
-        return autoPick(account, underlying, side, day, null);
+        return autoPick(account, underlying, side, day, (String) null, (IndexLines) null);
     }
 
     /**
@@ -280,6 +375,21 @@ public final class ManualOrders {
 
     /** As above; {@code confirmed} (nullable): kept when still buyable and within {@link #KEEP_CONFIRMED_GAP} of the best. */
     AutoPick autoPick(BrokerAccount account, String underlying, String side, LocalDate day, String confirmed) {
+        return autoPick(account, underlying, side, day, confirmed, null);
+    }
+
+    /** The automatic choice with the trader's index lines ({@code lines} null: the 25 % premium stop, as before). */
+    public AutoPick autoPick(BrokerAccount account, String underlying, String side, LocalDate day, IndexLines lines) {
+        return autoPick(account, underlying, side, day, null, lines);
+    }
+
+    /**
+     * As above. With {@code lines} (user 10 Dec 2026) the size is budgeted on the loss at the index stop (its move by the
+     * contract's delta, plus the spread paid), and the broker stop under it ({@link #backstopPct}) is what the account's
+     * stop-risk room is checked against; without them, the 25 % broker stop is both.
+     */
+    AutoPick autoPick(BrokerAccount account, String underlying, String side, LocalDate day, String confirmed,
+                      IndexLines lines) {
         String u = checkUnderlying(underlying);
         String s = checkSide(side);
         Map<Long, String> held = held(account.id());
@@ -331,7 +441,27 @@ public final class ManualOrders {
         }
         double lotCost = best.ask() * best.lotSize();
         double offset = risk == null || risk.orders() == null ? 5 : risk.orders().stopLimitOffsetPct();
-        double riskPerLot = lotCost * stopShare(STOP_PCT, offset);          // the stop-limit fills up to 5 % below
+        Greeks chosen = greeks.getOrDefault(best.token(), Greeks.NONE);
+        double absDelta = Double.isFinite(chosen.delta()) && Math.abs(chosen.delta()) > 0 ? Math.abs(chosen.delta())
+                : TARGET_DELTA;
+        double spreadPaid = Math.max(0, best.ask() - best.bid());          // bought at the ask, sold at the bid
+        double brokerStop = STOP_PCT;
+        double riskPerLot;                                                  // the planned loss a lot: what the size budgets
+        double worstPerLot;                                                 // the broker stop's: what the room checks
+        double lossPerUnit = Double.NaN;
+        IndexLines checked = lines == null ? null : checkLines(u, s, wide.spot(), lines);
+        double dir = call ? 1 : -1;
+        if (checked == null) {
+            riskPerLot = lotCost * stopShare(STOP_PCT, offset);             // the stop-limit fills up to 5 % below
+            worstPerLot = riskPerLot;
+        } else {
+            double move = dir * (wide.spot() - checked.stop()) + ChartLines.defaultBuffer(u);   // fired a buffer past
+            lossPerUnit = absDelta * move + spreadPaid;
+            riskPerLot = lossPerUnit * best.lotSize();
+            brokerStop = backstopPct(best.ask(), lossPerUnit);
+            worstPerLot = lotCost * stopShare(brokerStop, offset);
+            sizing = sizing.replace("at the stop", "at the index stop");
+        }
         double budget = riskPct / 100 * capital;
         // user 9 Dec 2026: on a broker-routed account the cash is the broker's (its funds as last read today, less the
         // file's buffer), not the allocation; with no reading the account's turn checks the broker's funds itself
@@ -353,31 +483,40 @@ public final class ManualOrders {
             sizing += String.format(" (one lot risks %.0f, over the %.0f budget: one lot, the least)", riskPerLot, budget);
         }
         List<String> warnings = new ArrayList<>();
+        Double lossRoom = null;                                        // what is left of the day's stop-risk room
         if (risk != null) {
             StopRoom room = stopRoom(account, risk, capital, day);
             if (room != null) {
-                long fit = riskPerLot > 0 ? (long) Math.floor(room.room() / riskPerLot) : lots;
+                lossRoom = Math.max(0, room.room());
+                long fit = worstPerLot > 0 ? (long) Math.floor(room.room() / worstPerLot) : lots;
                 if (fit >= 1 && fit < lots) {
                     // the account's turn takes fewer lots rather than none ("up to"): the quote says so first
                     sizing += String.format(" (%d lot(s): what the stop-risk room of %.0f allows)", fit, room.room());
                     lots = (int) fit;
-                } else if (fit < 1 && fittedStop(lotCost, offset, room.room(), fittedStopFloor(risk)) > 0) {
-                    // user 9 Dec 2026: one lot with a tighter broker stop instead of a refusal; said before the click
-                    double stop = fittedStop(lotCost, offset, room.room(), fittedStopFloor(risk));
+                } else if (fit < 1 && fittedStop(lotCost, offset, room.room(), floorFor(risk, lossPerUnit, best.ask())) > 0) {
+                    // user 9 Dec 2026: one lot with a tighter broker stop instead of a refusal; said before the click.
+                    // With index lines (10 Dec 2026) never tighter than where the option is at the index stop
+                    double stop = fittedStop(lotCost, offset, room.room(), floorFor(risk, lossPerUnit, best.ask()));
+                    if (checked != null) {
+                        brokerStop = Math.min(brokerStop, stop);
+                        worstPerLot = lotCost * stopShare(brokerStop, offset);
+                    }
                     lots = 1;
                     warnings.add(String.format("one lot only, with its broker stop at about %.1f %% instead of %.0f %%: "
                             + "at %.0f %% one lot risks Rs %,.0f, but only Rs %,.0f of the Rs %,.0f day loss limit is left "
                             + "(open positions' stops Rs %,.0f, lost today Rs %,.0f). Raise the loss limit to at least "
-                            + "Rs %,.0f (Accounts page or today's plan) for the full stop", stop, STOP_PCT, STOP_PCT,
-                            riskPerLot, Math.max(0, room.room()), room.limit(), room.openStops(), room.lostToday(),
-                            Math.ceil((room.limit() + (riskPerLot - room.room()) / (risk.maxStopRiskPct() / 100)) / 100)
-                                    * 100));
+                            + "Rs %,.0f (Accounts page or today's plan) for the full stop", stop,
+                            plannedStop(checked, lossPerUnit, best.ask()), plannedStop(checked, lossPerUnit, best.ask()),
+                            fullWorst(lotCost, offset, checked, lossPerUnit, best.ask()), Math.max(0, room.room()), room.limit(), room.openStops(), room.lostToday(),
+                            Math.ceil((room.limit() + (fullWorst(lotCost, offset, checked, lossPerUnit, best.ask())
+                                    - room.room()) / (risk.maxStopRiskPct() / 100)) / 100) * 100));
                 } else if (fit < 1) {
-                    double need = room.limit() + (riskPerLot - room.room()) / (risk.maxStopRiskPct() / 100);
+                    double need = room.limit() + (worstPerLot - room.room()) / (risk.maxStopRiskPct() / 100);
                     warnings.add(String.format("one lot risks Rs %,.0f at the %.0f %% broker stop, but only Rs %,.0f of "
                             + "the Rs %,.0f day loss limit is left (open positions' stops Rs %,.0f, lost today Rs %,.0f), "
-                            + "not enough even with the broker stop at " + fittedStopFloor(risk) + " %%: this buy would be refused. Raise the loss limit to at least Rs %,.0f (Accounts page or "
-                            + "today's plan) to take it", riskPerLot, STOP_PCT, Math.max(0, room.room()), room.limit(),
+                            + "not enough even with the broker stop at " + floorFor(risk, lossPerUnit, best.ask())
+                            + " %%: this buy would be refused. Raise the loss limit to at least Rs %,.0f (Accounts page or "
+                            + "today's plan) to take it", worstPerLot, brokerStop, Math.max(0, room.room()), room.limit(),
                             room.openStops(), room.lostToday(), Math.ceil(need / 100) * 100));
                 }
             }
@@ -386,7 +525,46 @@ public final class ManualOrders {
             warnings.add("the day's loss stop fired on this account earlier today: no new buy today (exits still work)");
         }
         Pick pick = new Pick(wide.underlying(), wide.side(), wide.spot(), wide.spotAt(), best, wide.candidates());
-        return new AutoPick(pick, greeks, lots, riskPerLot, budget, riskPct, capital, sizing, List.copyOf(warnings));
+        Plan plan;
+        if (checked == null) {
+            // about how far the index must move against the position for the 25 % stop, by the delta (10 Dec 2026: the
+            // card says it, so a premium stop can be compared with the trader's own lines)
+            plan = new Plan("PREMIUM", STOP_PCT, null, null,
+                    Math.round(STOP_PCT / 100 * best.ask() / absDelta * 10) / 10.0, null, riskPerLot, worstPerLot, null);
+        } else {
+            Double targetPts = checked.target() == null ? null
+                    : Math.round(dir * (checked.target() - wide.spot()) * 100) / 100.0;
+            Double reward = targetPts == null ? null : (absDelta * targetPts - spreadPaid) * best.lotSize();
+            plan = new Plan("INDEX", brokerStop, checked.stop(), checked.target(),
+                    Math.round(dir * (wide.spot() - checked.stop()) * 100) / 100.0, targetPts, riskPerLot, worstPerLot,
+                    reward);
+        }
+        return new AutoPick(pick, greeks, lots, riskPerLot, budget, riskPct, capital, sizing, List.copyOf(warnings), plan,
+                lossRoom);
+    }
+
+    /** The tightest broker stop a buy is fitted to: the file's floor, with index lines never inside the line's own move. */
+    static double floorFor(FollowerRisk risk, double lossPerUnit, double ask) {
+        return Math.max(fittedStopFloor(risk), lineFloor(lossPerUnit, ask));
+    }
+
+    /**
+     * The tightest broker stop under an index stop (10 Dec 2026): the premium the option is expected to lose by the time
+     * the index reaches the line, as a percentage of the ask rounded up to half a percent (at most 60); 0 without lines.
+     * A broker stop fitted tighter would sell before the trader's line.
+     */
+    static double lineFloor(double lossPerUnit, double ask) {
+        return Double.isFinite(lossPerUnit) && ask > 0 ? Math.min(60, Math.ceil(200 * lossPerUnit / ask) / 2) : 0;
+    }
+
+    /** The broker stop a buy plans before any fitting: 25 % (premium) or the backstop under the index line. */
+    private static double plannedStop(IndexLines checked, double lossPerUnit, double ask) {
+        return checked == null ? STOP_PCT : backstopPct(ask, lossPerUnit);
+    }
+
+    /** What one lot loses at the planned (unfitted) broker stop. */
+    private static double fullWorst(double lotCost, double offset, IndexLines checked, double lossPerUnit, double ask) {
+        return lotCost * stopShare(checked == null ? STOP_PCT : backstopPct(ask, lossPerUnit), offset);
     }
 
     /**
@@ -525,12 +703,109 @@ public final class ManualOrders {
      */
     public Placed buyAuto(BrokerAccount account, long copyGroupId, String underlying, String side, String expectedSymbol,
                           int confirmedLots, String actor, LocalDate day) {
-        AutoPick auto = autoPick(account, underlying, side, day, expectedSymbol);
+        return buyAuto(account, copyGroupId, underlying, side, expectedSymbol, confirmedLots, actor, day, null);
+    }
+
+    /**
+     * As above with the trader's index lines (user 10 Dec 2026; null: the 25 % premium stop): the decision carries them
+     * (index_stop, index_target) and the broker stop under them ({@link Plan#brokerStopPct}); the account's turn gives
+     * the filled position its index stop and spot exit ({@link FollowerSimulator}). Each buy is written to the journal
+     * ({@link ManualJournal}) after it commits; a journal failure is logged and never undoes the buy.
+     */
+    public Placed buyAuto(BrokerAccount account, long copyGroupId, String underlying, String side, String expectedSymbol,
+                          int confirmedLots, String actor, LocalDate day, IndexLines lines) {
+        AutoPick auto = autoPick(account, underlying, side, day, expectedSymbol, lines);
         int lots = Math.max(1, Math.min(confirmedLots, auto.lots()));
         String s = side == null ? "" : side.trim().toUpperCase(java.util.Locale.ROOT);
-        return buy(account, copyGroupId, underlying, side, expectedSymbol, actor, day, lots, STOP_PCT,
+        Plan plan = auto.plan();
+        Map<String, Double> extra = new LinkedHashMap<>();
+        String linesNote = "";
+        if (plan.index()) {
+            extra.put("index_stop", plan.indexStop());
+            linesNote = ", index stop " + plan.indexStop();
+            if (plan.indexTarget() != null) {
+                extra.put("index_target", plan.indexTarget());
+                linesNote += ", target " + plan.indexTarget();
+            }
+            linesNote += ", broker stop " + plan.brokerStopPct() + " %";
+            // the account's turn never fits the broker stop inside the index line (FollowerSimulator.enterFixed)
+            extra.put("min_stop_pct", lineFloor(plan.lossPerLot() / auto.pick().chosen().lotSize(),
+                    auto.pick().chosen().ask()));
+        }
+        Placed placed = buy(account, copyGroupId, underlying, side, expectedSymbol, actor, day, lots, plan.brokerStopPct(),
                 "manual BUY " + s + " (auto: delta " + round(Math.abs(auto.chosenGreeks().delta())) + ", " + lots
-                        + " lot(s)) by " + actor, "MANUAL:" + account.id() + ":" + UUID.randomUUID(), auto.pick());
+                        + " lot(s)" + linesNote + ") by " + actor, "MANUAL:" + account.id() + ":" + UUID.randomUUID(),
+                auto.pick(), extra);
+        try {
+            new ManualJournal(dataSource).record(account, placed, auto, lots, actor, day, clock.instant());
+        } catch (RuntimeException e) {
+            log.warn("account {} ({}): manual buy {} not written to the journal: {}", account.id(), account.displayName(),
+                    placed.intentId(), e.toString());
+        }
+        return placed;
+    }
+
+    /**
+     * Moves (or sets) the index stop of the account's open manual position {@code positionId} to {@code level} (user 10 Dec
+     * 2026: the stop line of a manual buy is dragged on the chart like a line order's): refused when the index is already
+     * at or beyond it (that is Exit now), when it is more than {@link SpotTargets#MAX_AWAY} from the index, when no recent
+     * index price is known, or while the stop is selling. A stop may move past the entry (a trail). Returns the stop.
+     */
+    public SpotTargets.View moveIndexStop(BrokerAccount account, long positionId, double level, String actor) {
+        Map<String, Object> pos = jdbc.queryForList("select underlying, option_side, symbol from exec.position where id = ? and "
+                + "broker_account_id = ? and strategy_id = ? and status = 'OPEN' and quantity_open > 0", positionId,
+                account.id(), STRATEGY).stream().findFirst().orElseThrow(() -> new IllegalArgumentException("no open manual "
+                        + "position " + positionId + " on " + account.displayName()));
+        String u = (String) pos.get("underlying"), side = (String) pos.get("option_side");
+        Double rounded = SpotTargets.level(level);
+        if (rounded == null) {
+            throw new IllegalArgumentException("the index stop: an index price above 0");
+        }
+        SpotTargets stops = SpotTargets.stops(dataSource);
+        SpotTargets.Spot spot = stops.latest(u);
+        if (spot == null || spot.ageSeconds() > SpotTargets.STALE.toSeconds()) {
+            throw new IllegalArgumentException("no recent " + u + " price: the stop cannot be checked or watched; nothing moved");
+        }
+        SpotTargets.Direction against = "CE".equals(side) ? SpotTargets.Direction.DOWN : SpotTargets.Direction.UP;
+        if (SpotTargets.reached(against, spot.price(), rounded)) {
+            throw new IllegalArgumentException(String.format(java.util.Locale.ROOT, "%s is %.2f now, already %s %.2f: that "
+                    + "stop would sell at once; use Exit", u, spot.price(), against == SpotTargets.Direction.DOWN
+                    ? "at or below" : "at or above", rounded));
+        }
+        if (Math.abs(rounded / spot.price() - 1) > SpotTargets.MAX_AWAY) {
+            throw new IllegalArgumentException(String.format(java.util.Locale.ROOT, "%.2f is more than %d %% from %s (%.2f): "
+                    + "check the level", rounded, Math.round(SpotTargets.MAX_AWAY * 100), u, spot.price()));
+        }
+        java.util.Optional<SpotTargets.View> before = stops.view(positionId);
+        // set_by stays the manual lines' (the sale is named as a manual buy's stop); who moved it is in the audit
+        if (!stops.setStop(account.id(), positionId, u, side, rounded, null, LINES_ACTOR)) {
+            throw new IllegalArgumentException("the index stop is selling this position now: wait for the sale");
+        }
+        kills.audit(account, actor, "MANUAL_INDEX_STOP", Map.of("position", positionId, "symbol", pos.get("symbol"),
+                "level", rounded, "was", before.map(v -> (Object) v.level()).orElse("none"), "spot", spot.price()));
+        return stops.view(positionId).orElseThrow();
+    }
+
+    /**
+     * The open manual positions of {@code accounts} on {@code underlying} with their index stop and target (the
+     * chart draws them, 10 Dec 2026). Only stops and targets still at work are given.
+     */
+    public List<Map<String, Object>> openLines(List<Long> accounts, String underlying) {
+        if (accounts.isEmpty()) {
+            return List.of();
+        }
+        String in = String.join(",", java.util.Collections.nCopies(accounts.size(), "?"));
+        List<Object> args = new ArrayList<>(accounts);
+        args.add(0, STRATEGY);
+        args.add(1, checkUnderlying(underlying));
+        return jdbc.queryForList("select p.id \"positionId\", p.broker_account_id \"accountId\", a.display_name account, "
+                + "a.trade_mode mode, p.symbol, p.option_side side, p.quantity_open quantity, p.average_entry entry, "
+                + "s.spot_level::float8 stop, s.status \"stopStatus\", t.spot_level::float8 target, t.status \"targetStatus\" "
+                + "from exec.position p join acct.broker_account a on a.id = p.broker_account_id "
+                + "left join exec.position_spot_stop s on s.position_id = p.id and s.status in ('WAITING', 'FIRING', 'SELLING') "
+                + "left join exec.position_spot_target t on t.position_id = p.id and t.status in ('WAITING', 'FIRING', 'SELLING') "
+                + "where p.strategy_id = ? and p.underlying = ? and p.status = 'OPEN' and p.quantity_open > 0 "
+                + "and p.broker_account_id in (" + in + ") order by p.id", args.toArray());
     }
 
     /** The strike nearest {@code spot} (the lower one on a tie) and one either side of it, ascending. */
@@ -638,13 +913,16 @@ public final class ManualOrders {
     public Placed buy(BrokerAccount account, long copyGroupId, String underlying, String side, String expectedSymbol,
                       String actor, LocalDate day, int lots, double stopPct, String reason, String idempotencyKey) {
         return buy(account, copyGroupId, underlying, side, expectedSymbol, actor, day, lots, stopPct, reason, idempotencyKey,
-                null);
+                null, Map.of());
     }
 
-    /** As above; {@code chosen} (non-null): the automatic choice's pick ({@link #buyAuto}), not the spread's. */
+    /**
+     * As above; {@code chosen} (non-null): the automatic choice's pick ({@link #buyAuto}), not the spread's; {@code extra}:
+     * more of the decision's context (the index lines).
+     */
     private Placed buy(BrokerAccount account, long copyGroupId, String underlying, String side, String expectedSymbol,
                        String actor, LocalDate day, int lots, double stopPct, String reason, String idempotencyKey,
-                       Pick chosen) {
+                       Pick chosen, Map<String, Double> extra) {
         if (lots < 1 || lots > MAX_LOTS) {
             throw new IllegalArgumentException("lots: 1 to " + MAX_LOTS);
         }
@@ -702,6 +980,7 @@ public final class ManualOrders {
         if (chosen != null) {
             context.put("lots_up_to", 1.0);           // the one-click buy: fewer lots when the stop-risk room is less
         }
+        context.putAll(extra);
         long[] ids = transactions.execute(tx -> {
             // review 9 Nov 2026: two clicks (two tabs) both passed the checks above and wrote two buys; one account's buys
             // are written one at a time and checked again under the lock

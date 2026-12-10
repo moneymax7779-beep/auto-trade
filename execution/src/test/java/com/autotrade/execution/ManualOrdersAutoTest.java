@@ -78,4 +78,72 @@ class ManualOrdersAutoTest {
                 .isNull();
         assertThat(ManualOrders.keepConfirmed(cs2, g, best, "A")).as("the best itself: nothing to keep").isNull();
     }
+
+    // ------------------------------------------------------------------ the trader's index lines (10 Dec 2026)
+
+    @Test
+    void theBrokerStopUnderAnIndexStopIsWhereTheOptionIsAtTheLineLessFifteenPercentWithin15To60() {
+        assertThat(ManualOrders.backstopPct(100, 20)).as("80 at the line: 68 = 32 % below").isEqualTo(32.0);
+        assertThat(ManualOrders.backstopPct(100, 2)).isEqualTo(16.7);
+        assertThat(ManualOrders.backstopPct(100, 0)).as("never closer than 15 %").isEqualTo(15.0);
+        assertThat(ManualOrders.backstopPct(100, 80)).as("never wider than 60 %").isEqualTo(60.0);
+        assertThat(ManualOrders.backstopPct(100, 120)).as("the line is beyond the premium").isEqualTo(60.0);
+        assertThat(ManualOrders.backstopPct(0, 5)).as("no price").isEqualTo(60.0);
+        for (double loss = 0; loss <= 100; loss += 0.7) {
+            assertThat(ManualOrders.backstopPct(100, loss)).as("the backstop is never inside the line: loss %.1f", loss)
+                    .isGreaterThanOrEqualTo(Math.min(60, loss));
+        }
+    }
+
+    @Test
+    void theLineFloorIsTheLinesPremiumLossRoundedUpToHalfAPercent() {
+        assertThat(ManualOrders.lineFloor(20, 100)).isEqualTo(20.0);
+        assertThat(ManualOrders.lineFloor(20.3, 100)).isEqualTo(20.5);
+        assertThat(ManualOrders.lineFloor(90, 100)).isEqualTo(60.0);
+        assertThat(ManualOrders.lineFloor(Double.NaN, 100)).as("no lines: no floor of its own").isZero();
+        for (double loss = 0.5; loss <= 100; loss += 0.7) {
+            assertThat(ManualOrders.backstopPct(100, loss)).as("the planned backstop is never under its own floor")
+                    .isGreaterThanOrEqualTo(Math.min(ManualOrders.lineFloor(loss, 100), 60) - 0.5);
+        }
+    }
+
+    @Test
+    void indexLinesMustBeOnTheRightSideAndFarEnoughFromTheIndex() {
+        double spot = 23_140;
+        ManualOrders.IndexLines ok = ManualOrders.checkLines("NIFTY", "CE", spot, new ManualOrders.IndexLines(23_110.004,
+                23_200.0));
+        assertThat(ok.stop()).as("rounded to paise").isEqualTo(23_110.0);
+        assertThat(ok.target()).isEqualTo(23_200.0);
+        assertThat(ManualOrders.checkLines("NIFTY", "CE", spot, new ManualOrders.IndexLines(23_136, null)).target())
+                .as("no target is fine; 4 points = twice the NIFTY buffer").isNull();
+        assertThat(ManualOrders.checkLines("NIFTY", "PE", spot, new ManualOrders.IndexLines(23_170, 23_100.0)).stop())
+                .isEqualTo(23_170.0);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> ManualOrders.checkLines("NIFTY", "CE", spot,
+                new ManualOrders.IndexLines(23_137, null))).hasMessageContaining("below the index").hasMessageContaining("4");
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> ManualOrders.checkLines("NIFTY", "CE", spot,
+                new ManualOrders.IndexLines(23_150, null))).as("a CE's stop above the index").hasMessageContaining("below");
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> ManualOrders.checkLines("NIFTY", "PE", spot,
+                new ManualOrders.IndexLines(23_120, null))).hasMessageContaining("above the index");
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> ManualOrders.checkLines("NIFTY", "CE", spot,
+                new ManualOrders.IndexLines(23_100, 23_142.0))).as("a target within the buffer")
+                .hasMessageContaining("target must be above");
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> ManualOrders.checkLines("NIFTY", "PE", spot,
+                new ManualOrders.IndexLines(23_170, 23_150.0))).hasMessageContaining("target must be below");
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> ManualOrders.checkLines("NIFTY", "CE", spot,
+                new ManualOrders.IndexLines(2_310, null))).as("a typo").hasMessageContaining("more than 10 %");
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> ManualOrders.checkLines("NIFTY", "CE", spot,
+                new ManualOrders.IndexLines(23_100, 0.0))).hasMessageContaining("target: an index price above 0");
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> ManualOrders.checkLines("SENSEX", "CE", 76_000,
+                new ManualOrders.IndexLines(75_990, null))).as("SENSEX: 12 points").hasMessageContaining("12");
+    }
+
+    @Test
+    void thePlansRewardRiskIsTheRewardOverTheLossAndNoneWithoutATarget() {
+        var withTarget = new ManualOrders.Plan("INDEX", 32, 23_110.0, 23_200.0, 30, 60.0, 1_000, 2_000, 2_000.0);
+        assertThat(withTarget.rewardRisk()).isEqualTo(2.0);
+        assertThat(withTarget.index()).isTrue();
+        var premium = new ManualOrders.Plan("PREMIUM", 25, null, null, 40, null, 1_500, 1_500, null);
+        assertThat(premium.rewardRisk()).isNull();
+        assertThat(premium.index()).isFalse();
+    }
 }

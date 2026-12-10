@@ -37,7 +37,7 @@ export function oiWindows(props: TapeProps): FloatWindow[] {
 }
 
 /**
- * The line orders (bottom-left, under the tape) and the manual buy (bottom-right, under the ladder), each only when
+ * The line orders (bottom-left, under the tape) and the manual buy (beside them, clear of the price scale), each only when
  * given. A replay's desk is its controls with its chart orders (one window, titled for the replay).
  */
 export function tradeWindows(underlying: string, desk: ReactNode | null, manual: ReactNode | null, replay: boolean): FloatWindow[] {
@@ -50,7 +50,13 @@ export function tradeWindows(underlying: string, desk: ReactNode | null, manual:
   }
   if (manual) {
     out.push({ id: "manual-buy", title: `${underlying} · manual buy`, label: "buy", help: "the manual Buy CE / PE and Exit as a floating window",
-      defaults: (vw, vh) => { const w = Math.min(480, Math.round(vw * 0.28)), h = Math.min(300, Math.round(vh * 0.33)); return { x: vw - w - 120, y: vh - h - 30, w, h }; },
+      // 10 Dec 2026 (user: the window covered the price scale and the level tags): beside the line orders, ending at
+      // least 240 px short of the right edge, where the scale and the tags are; taller for the one-line card and its lines
+      defaults: (vw, vh) => {
+        const x = Math.round(vw * 0.19) + Math.min(640, Math.round(vw * 0.4)) + 12;
+        const w = Math.max(360, Math.min(520, vw - x - 240)), h = Math.min(380, Math.round(vh * 0.42));
+        return { x: Math.max(8, Math.min(x, vw - w - 240)), y: vh - h - 30, w, h };
+      },
       content: manual });
   }
   return out;

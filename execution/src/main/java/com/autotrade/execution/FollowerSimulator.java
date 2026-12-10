@@ -143,10 +143,13 @@ public final class FollowerSimulator {
         this.liveStrategies = new LiveStrategies(dataSource);
         this.indices = new AccountIndices(dataSource);
         this.spotStops = SpotTargets.stops(dataSource);
+        this.spotTargets = new SpotTargets(dataSource);
     }
 
     /** V60: chart lines' index stops on this side (written when a chart-line entry fills, moved by RESTOP). */
     private final SpotTargets spotStops;
+    /** V56: the spot exits; a manual buy with index lines gets its target line here when it fills (10 Dec 2026). */
+    private final SpotTargets spotTargets;
 
     private String workerId;                     // set by an execution worker: claim intents before running them
     private Long leaseEpoch;                     // the worker's lease epoch, recorded on every order (fencing)
@@ -1022,6 +1025,10 @@ public final class FollowerSimulator {
      * the position meanwhile, and it never undoes the entry.
      */
     private void lineStop(Day day, Pending p, long positionId, String positionSide) {
+        if (manual(p) && p.indexStop() > 0) {
+            manualLines(day, p, positionId, positionSide);
+            return;
+        }
         if (!ChartLineStore.STRATEGY.equals(p.strategyId()) || !(p.indexStop() > 0)) {
             return;
         }
@@ -1031,6 +1038,57 @@ public final class FollowerSimulator {
         } catch (RuntimeException e) {
             log.warn("account {} ({}): the chart line's index stop of position {} not written: {}", day.account.id(),
                     day.account.displayName(), positionId, e.toString());
+        }
+    }
+
+    /**
+     * User 10 Dec 2026 ("build 1, 2 and 6"): a manual buy placed with index lines (the decision's index_stop and
+     * index_target, {@link ManualOrders#buyAuto}) gets them when it fills: the stop on the index-stop watcher (V60, sold
+     * when the index reaches it against the position, exit reason SPOT_STOP) and the target as the position's spot exit
+     * (V56, SPOT_TARGET). Both run in the execution worker on PAPER and LIVE alike; the broker stop (the decision's
+     * stop_pct) stays under them for when the worker or the feed is down. A failure is logged: the broker stop still
+     * protects the position, and it never undoes the entry.
+     */
+    /**
+     * The tightest broker stop a manual buy is fitted to: {@link ManualOrders#fittedStopFloor}, and with index lines
+     * (10 Dec 2026) never inside the index stop's premium equivalent (the decision's min_stop_pct), so that the broker
+     * stop does not sell before the trader's line.
+     */
+    private double manualStopFloor(Pending p) {
+        double floor = ManualOrders.fittedStopFloor(risk);
+        if (p.indexStop() > 0) {
+            Double line = jdbc.queryForList("select (d.context->>'min_stop_pct')::float8 from exec.trade_intent i join "
+                    + "exec.trade_batch b on b.id = i.trade_batch_id join exec.signal_decision d on d.id = "
+                    + "b.signal_decision_id where i.id = ?", Double.class, p.intentId()).stream()
+                    .filter(java.util.Objects::nonNull).findFirst().orElse(null);
+            if (line != null && line > floor) {
+                floor = line;
+            }
+        }
+        return floor;
+    }
+
+    private void manualLines(Day day, Pending p, long positionId, String positionSide) {
+        try {
+            spotStops.setStop(day.account.id(), positionId, p.underlying(), positionSide, p.indexStop(), null,
+                    ManualOrders.LINES_ACTOR);
+        } catch (RuntimeException e) {
+            log.warn("account {} ({}): the manual buy's index stop of position {} not written: {}", day.account.id(),
+                    day.account.displayName(), positionId, e.toString());
+        }
+        Double target = jdbc.queryForList("select (d.context->>'index_target')::float8 from exec.trade_intent i join "
+                + "exec.trade_batch b on b.id = i.trade_batch_id join exec.signal_decision d on d.id = b.signal_decision_id "
+                + "where i.id = ?", Double.class, p.intentId()).stream().filter(java.util.Objects::nonNull).findFirst()
+                .orElse(null);
+        if (target == null || !(target > 0)) {
+            return;
+        }
+        try {
+            spotTargets.set(day.account, positionId, target, ManualOrders.LINES_ACTOR);
+        } catch (RuntimeException e) {
+            // e.g. the index already at the target by the fill: the trader's Exit and the stops still work
+            log.warn("account {} ({}): the manual buy's index target {} of position {} not set: {}", day.account.id(),
+                    day.account.displayName(), target, positionId, e.getMessage());
         }
     }
 
@@ -1062,8 +1120,9 @@ public final class FollowerSimulator {
             long one = p.lotSize();
             double room = stopRiskRoom(day) - charge(day.date, p.underlying(), Side.BUY, price, one)
                     - charge(day.date, p.underlying(), Side.SELL, price, one);
+            double floor = manualStopFloor(p);
             PoolStop fitted = fitPoolStop(1, p.lotSize(), price, p.stopPct(), risk.orders().defaultStopPct(),
-                    risk.orders().stopLimitOffsetPct(), room, ManualOrders.fittedStopFloor(risk));
+                    risk.orders().stopLimitOffsetPct(), room, floor);
             if (fitted.lots() >= 1) {
                 log.info("account {} ({}): manual buy {} {} -> 1 lot, broker stop {} -> {} % (the day's loss room {} "
                         + "after charges)", day.account.id(), day.account.displayName(), p.symbol(), lots,
@@ -1072,8 +1131,8 @@ public final class FollowerSimulator {
                 fit = 1;
                 entryStop = fitted.stopPct();
             } else {
-                return reject(p, "STOP_RISK", stopRiskReason(day, p, price, ManualOrders.fittedStopFloor(risk))
-                        + " (even with the broker stop at " + ManualOrders.fittedStopFloor(risk) + " %)");
+                return reject(p, "STOP_RISK", stopRiskReason(day, p, price, floor)
+                        + " (even with the broker stop at " + floor + " %)");
             }
         }
         if (fit < lots && p.lotsUpTo() && fit >= 1) {

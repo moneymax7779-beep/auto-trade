@@ -111,7 +111,9 @@ class ManualOrdersIT {
         config.setJdbcUrl(postgres.getJdbcUrl());
         config.setUsername(postgres.getUsername());
         config.setPassword(postgres.getPassword());
-        config.setMaximumPoolSize(8);
+        // 16 (10 Dec 2026): the "*" worker loops serve every account the earlier tests left; 8 ran dry once the index-line
+        // tests added theirs
+        config.setMaximumPoolSize(16);
         dataSource = new HikariDataSource(config);
         Flyway.configure().dataSource(dataSource).locations("classpath:db/migration").load().migrate();
         jdbc = new JdbcTemplate(dataSource);
@@ -841,5 +843,193 @@ class ManualOrdersIT {
         manual().buy(s.account(), s.group(), "NIFTY", "CE", best("CE"), "kc", DAY);
         assertThatThrownBy(() -> manual().buy(s.account(), s.group(), "NIFTY", "PE", best("PE"), "kc", DAY))
                 .hasMessageContaining("still working");
+    }
+
+    // ------------------------------------------------------------- the trader's index lines (user 10 Dec 2026)
+
+    private static final ManualOrders.IndexLines LINES = new ManualOrders.IndexLines(SPOT - 30, SPOT + 60);
+
+    private FollowerSimulator paper(BrokerAccount a) {
+        return new FollowerSimulator(dataSource, costs, FollowerRisk.load(Path.of(a.riskFile())), 1e9).withBrokerRules(RULES)
+                .withClock(MORNING);
+    }
+
+    private static Map<String, Object> context(long decisionId) {
+        return jdbc.queryForMap("select (context->>'index_stop')::float8 index_stop, (context->>'index_target')::float8 "
+                + "index_target, (context->>'stop_pct')::float8 stop_pct, (context->>'min_stop_pct')::float8 min_stop_pct "
+                + "from exec.signal_decision where id = ?", decisionId);
+    }
+
+    /**
+     * Build 2 (user 10 Dec 2026): with the trader's index stop and target lines the buy is sized on the loss at the line
+     * (its move past the noise buffer times the contract's delta, plus the spread paid), the broker stop rests wider
+     * under it, and the filled position gets the line as its index stop (sold when the index falls to it) and the target
+     * as its spot exit; the journal (build 1) keeps what was seen at the click.
+     */
+    @Test
+    void aBuyWithIndexLinesIsSizedOnTheLineAndItsPositionGetsTheIndexStopAndTarget() throws Exception {
+        Setup s = setup(BrokerType.PAPER, TradeMode.PAPER, V3);
+        ManualOrders.AutoPick premium = manual().autoPick(s.account(), "NIFTY", "CE", DAY);
+        assertThat(premium.plan().mode()).as("no lines: the 25 % premium stop, as before").isEqualTo("PREMIUM");
+        assertThat(premium.plan().brokerStopPct()).isEqualTo(ManualOrders.STOP_PCT);
+
+        ManualOrders.AutoPick auto = manual().autoPick(s.account(), "NIFTY", "CE", DAY, LINES);
+        ManualOrders.Candidate c = auto.pick().chosen();
+        double delta = Math.abs(auto.chosenGreeks().delta());
+        double perUnit = delta * (30 + 2) + (c.ask() - c.bid());
+        ManualOrders.Plan plan = auto.plan();
+        assertThat(plan.mode()).isEqualTo("INDEX");
+        assertThat(plan.indexStop()).isEqualTo(SPOT - 30);
+        assertThat(plan.indexTarget()).isEqualTo(SPOT + 60);
+        assertThat(plan.stopPoints()).isEqualTo(30.0);
+        assertThat(plan.targetPoints()).isEqualTo(60.0);
+        assertThat(plan.lossPerLot()).isCloseTo(perUnit * LOT, org.assertj.core.data.Offset.offset(1e-6));
+        assertThat(auto.riskPerLot()).as("the size budgets the line's loss").isEqualTo(plan.lossPerLot());
+        assertThat(plan.brokerStopPct()).isEqualTo(ManualOrders.backstopPct(c.ask(), perUnit))
+                .isGreaterThan(100 * perUnit / c.ask());
+        assertThat(plan.rewardRisk()).isCloseTo((delta * 60 - (c.ask() - c.bid())) / perUnit,
+                org.assertj.core.data.Offset.offset(1e-9));
+        assertThat(auto.lots()).as("a closer stop than 25 %% of the premium: at least as many lots")
+                .isGreaterThanOrEqualTo(premium.lots());
+        assertThat(auto.lots() * auto.riskPerLot()).isLessThanOrEqualTo(auto.riskBudget());
+
+        ManualOrders.Placed placed = manual().buyAuto(s.account(), s.group(), "NIFTY", "CE", c.symbol(), auto.lots(), "kc",
+                DAY, LINES);
+        assertThat(context(placed.decisionId())).containsEntry("index_stop", SPOT - 30)
+                .containsEntry("index_target", SPOT + 60).containsEntry("stop_pct", plan.brokerStopPct())
+                .containsEntry("min_stop_pct", ManualOrders.lineFloor(perUnit, c.ask()));
+        assertThat(jdbc.queryForObject("select reason from exec.signal_decision where id = ?", String.class,
+                placed.decisionId())).contains("index stop " + (SPOT - 30)).contains("target " + (SPOT + 60));
+        Map<String, Object> j = jdbc.queryForMap("select * from exec.manual_journal where trade_intent_id = ?",
+                placed.intentId());
+        assertThat(j).containsEntry("stop_mode", "INDEX").containsEntry("index_stop", SPOT - 30)
+                .containsEntry("symbol", c.symbol()).containsEntry("lots", auto.lots()).containsEntry("spot", SPOT)
+                .containsEntry("ask", c.ask()).containsEntry("broker_stop_pct", plan.brokerStopPct());
+        assertThat(((Number) j.get("loss_at_stop")).doubleValue()).isCloseTo(auto.lots() * plan.lossPerLot(),
+                org.assertj.core.data.Offset.offset(1e-6));
+
+        paper(s.account()).run(s.account(), s.group(), DAY);
+        assertThat(intentState(placed.intentId())).isEqualTo("EXECUTED");
+        long position = ((Number) position(s.account()).get("id")).longValue();
+        assertThat(jdbc.queryForMap("select direction, spot_level::float8 level, status, set_by from exec.position_spot_stop "
+                + "where position_id = ?", position)).containsEntry("direction", "DOWN").containsEntry("level", SPOT - 30)
+                .containsEntry("status", "WAITING").containsEntry("set_by", ManualOrders.LINES_ACTOR);
+        assertThat(jdbc.queryForMap("select direction, spot_level::float8 level, status from exec.position_spot_target where "
+                + "position_id = ?", position)).containsEntry("direction", "UP").containsEntry("level", SPOT + 60)
+                .containsEntry("status", "WAITING");
+        assertThat(((Number) jdbc.queryForObject("select stop_pct from exec.position where id = ?", Double.class, position))
+                .doubleValue()).as("the broker stop under the lines").isEqualTo(plan.brokerStopPct());
+    }
+
+    /** A buy without lines writes its journal row too (PREMIUM), and gets no index stop or target. */
+    @Test
+    void aBuyWithoutLinesIsJournalledAsAPremiumStopAndGetsNoIndexLines() throws Exception {
+        Setup s = setup(BrokerType.PAPER, TradeMode.PAPER, V3);
+        ManualOrders.AutoPick auto = manual().autoPick(s.account(), "NIFTY", "CE", DAY);
+        ManualOrders.Placed placed = manual().buyAuto(s.account(), s.group(), "NIFTY", "CE", auto.pick().chosen().symbol(),
+                auto.lots(), "kc", DAY);
+        assertThat(context(placed.decisionId())).containsEntry("index_stop", null).containsEntry("stop_pct", 25.0);
+        assertThat(jdbc.queryForMap("select stop_mode, index_stop, broker_stop_pct from exec.manual_journal where "
+                + "trade_intent_id = ?", placed.intentId())).containsEntry("stop_mode", "PREMIUM")
+                .containsEntry("index_stop", null).containsEntry("broker_stop_pct", 25.0);
+        paper(s.account()).run(s.account(), s.group(), DAY);
+        long position = ((Number) position(s.account()).get("id")).longValue();
+        assertThat(jdbc.queryForObject("select count(*) from exec.position_spot_stop where position_id = ?", Long.class,
+                position)).isZero();
+        assertThat(jdbc.queryForObject("select count(*) from exec.position_spot_target where position_id = ?", Long.class,
+                position)).isZero();
+    }
+
+    @Test
+    void linesOnTheWrongSideOrATargetWithoutAStopAreRefusedBeforeAnythingIsWritten() {
+        Setup s = setup(BrokerType.PAPER, TradeMode.PAPER, V3);
+        assertThatThrownBy(() -> manual().autoPick(s.account(), "NIFTY", "CE", DAY,
+                new ManualOrders.IndexLines(SPOT + 10, null))).hasMessageContaining("below the index");
+        assertThatThrownBy(() -> manual().buyAuto(s.account(), s.group(), "NIFTY", "PE", best("PE"), 1, "kc", DAY,
+                new ManualOrders.IndexLines(SPOT - 10, null))).hasMessageContaining("above the index");
+        assertThat(jdbc.queryForObject("select count(*) from exec.trade_intent where broker_account_id = ?", Long.class,
+                s.account().id())).isZero();
+    }
+
+    /** The account's turn never fits the broker stop inside the index line: a buy the room cannot hold there is refused. */
+    @Test
+    void theAccountsTurnNeverFitsTheBrokerStopInsideTheIndexLine() throws Exception {
+        Setup s = setup(BrokerType.PAPER, TradeMode.PAPER, "../config/risk/follower-risk.v14.yaml");
+        ManualOrders.AutoPick premium = manual().autoPick(s.account(), "NIFTY", "CE", DAY);
+        // room for one lot at about a 15 % stop: a premium buy is fitted there (9 Dec), a far line's buy is not
+        jdbc.update("update acct.broker_account set daily_loss_limit = ? where id = ?", 0.6 * premium.riskPerLot(),
+                s.account().id());
+        ManualOrders.IndexLines far = new ManualOrders.IndexLines(SPOT - 60, null);
+        ManualOrders.AutoPick auto = manual().autoPick(s.account(), "NIFTY", "CE", DAY, far);
+        assertThat(auto.warnings()).as("said before the click").anySatisfy(w -> assertThat(w).contains("would be refused"));
+        ManualOrders.Placed placed = manual().buyAuto(s.account(), s.group(), "NIFTY", "CE", auto.pick().chosen().symbol(),
+                auto.lots(), "kc", DAY, far);
+        double floor = (Double) context(placed.decisionId()).get("min_stop_pct");
+        assertThat(floor).isGreaterThan(ManualOrders.MIN_FITTED_STOP_PCT);
+        paper(s.account()).run(s.account(), s.group(), DAY);
+        assertThat(intentState(placed.intentId())).isEqualTo("REJECTED_STOP_RISK");
+        assertThat(jdbc.queryForObject("select reject_reason from exec.trade_intent where id = ?", String.class,
+                placed.intentId())).contains("even with the broker stop at " + floor + " %");
+    }
+
+    /** Build 1: the journal adds the fill, the best and worst move while held, the net and the net in R. */
+    @Test
+    void theJournalMeasuresWhatHappenedAfterTheClick() throws Exception {
+        Setup s = setup(BrokerType.PAPER, TradeMode.PAPER, V3);
+        ManualOrders.AutoPick auto = manual().autoPick(s.account(), "NIFTY", "CE", DAY, LINES);
+        ManualOrders.Candidate c = auto.pick().chosen();
+        ManualOrders.Placed placed = manual().buyAuto(s.account(), s.group(), "NIFTY", "CE", c.symbol(), 1, "kc", DAY,
+                LINES);
+        paper(s.account()).run(s.account(), s.group(), DAY);
+        Map<String, Object> pos = jdbc.queryForMap("select id, opened_at, average_entry from exec.position where "
+                + "entry_trade_intent_id = ?", placed.intentId());
+        Instant opened = ((Timestamp) pos.get("opened_at")).toInstant();
+        double entry = ((Number) pos.get("average_entry")).doubleValue();
+        spot(opened.plusSeconds(10), SPOT + 25);
+        spot(opened.plusSeconds(20), SPOT - 10);
+        quote(c.strike(), "CE", opened.plusSeconds(10), entry + 12, entry + 12.2);
+        quote(c.strike(), "CE", opened.plusSeconds(20), entry - 6, entry - 5.8);
+        jdbc.update("update exec.position set status = 'CLOSED', quantity_open = 0, closed_at = opened_at + interval "
+                + "'60 seconds', exit_reason = 'SPOT_STOP', realised_gross = ?, charges = 50 where id = ?", -6.0 * LOT,
+                pos.get("id"));
+        Map<String, Object> report = new ManualJournal(dataSource).report(s.account().id(), DAY, DAY);
+        @SuppressWarnings("unchecked")
+        Map<String, Object> t = ((List<Map<String, Object>>) report.get("trades")).getFirst();
+        assertThat(t).containsEntry("stopMode", "INDEX").containsEntry("filled", (long) LOT)
+                .containsEntry("bestIndexMove", 25.0).containsEntry("worstIndexMove", -10.0)
+                .containsEntry("exitReason", "SPOT_STOP").containsEntry("net", Math.round(-6.0 * LOT - 50))
+                .containsEntry("heldMinutes", 1.0);
+        assertThat(((Number) t.get("bestPremium")).longValue()).isEqualTo(Math.round(12.0 * LOT));
+        double planned = auto.plan().lossPerLot();
+        assertThat((Double) t.get("r")).isEqualTo(Math.round((-6.0 * LOT - 50) / planned * 100) / 100.0);
+        @SuppressWarnings("unchecked")
+        Map<String, Object> summary = (Map<String, Object>) report.get("summary");
+        assertThat(summary).containsEntry("buys", 1).containsEntry("closed", 1).containsEntry("winRate", 0.0);
+        assertThat(summary.get("byStopMode")).asString().contains("INDEX");
+    }
+
+    /** An open manual position's index stop can be dragged; never to where it would sell at once. */
+    @Test
+    void anOpenManualPositionsIndexStopMovesButNotPastTheIndex() throws Exception {
+        Setup s = setup(BrokerType.PAPER, TradeMode.PAPER, V3);
+        ManualOrders.AutoPick auto = manual().autoPick(s.account(), "NIFTY", "CE", DAY, LINES);
+        ManualOrders.Placed placed = manual().buyAuto(s.account(), s.group(), "NIFTY", "CE", auto.pick().chosen().symbol(),
+                1, "kc", DAY, LINES);
+        paper(s.account()).run(s.account(), s.group(), DAY);
+        long position = ((Number) position(s.account()).get("id")).longValue();
+        spot(Instant.now(), SPOT);                                      // a fresh index price: the move is checked on it
+        SpotTargets.View v = manual().moveIndexStop(s.account(), position, SPOT - 12, "kc-trader");
+        assertThat(v.level()).isEqualTo(SPOT - 12);
+        assertThat(jdbc.queryForObject("select set_by from exec.position_spot_stop where position_id = ?", String.class,
+                position)).isEqualTo(ManualOrders.LINES_ACTOR);
+        assertThat(jdbc.queryForList("select action from exec.audit_log where broker_account_id = ?", String.class,
+                s.account().id())).contains("MANUAL_INDEX_STOP");
+        assertThatThrownBy(() -> manual().moveIndexStop(s.account(), position, SPOT + 1, "kc-trader"))
+                .hasMessageContaining("would sell at once");
+        assertThatThrownBy(() -> manual().moveIndexStop(s.account(), position + 999, SPOT - 12, "kc-trader"))
+                .hasMessageContaining("no open manual position");
+        assertThat(manual().openLines(List.of(s.account().id()), "NIFTY")).singleElement()
+                .satisfies(r -> assertThat(r).containsEntry("stop", SPOT - 12).containsEntry("target", SPOT + 60));
+        assertThat(placed.intentId()).isPositive();
     }
 }
