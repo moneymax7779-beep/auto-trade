@@ -124,12 +124,29 @@ esac
 # just loaded (frozen rules; equity on a Rs 20 L paper account). 3c. A-209 (user 2026-10-24): live mac trades of the day,
 # read from GCP (read-only), split by the previous session's India VIX close. Trackers are copied into $HOME_DIR/trackers
 # by install.sh (launchd jobs cannot read ~/Desktop). Neither ever counts as a sync problem.
+# Trackers OFF from 3 Dec 2026 (user: "make it permanent, no trackers, unless asked"): the sync loads the own capture
+# and zt only. AUTOTRADE_TRACKERS=on runs every tracker below for one sync (e.g. AUTOTRADE_TRACKERS=on daily-sync.sh DAY own).
+if [ "${AUTOTRADE_TRACKERS:-off}" != on ]; then
+  case ",$PARTS," in *,own,*) log "trackers off (user 3 Dec 2026); AUTOTRADE_TRACKERS=on runs them";; esac
+else
 case ",$PARTS," in *,own,*)
+  # Trackers run $NPAR at a time (user 2 Dec 2026: the sync took 20-26 h, 9.6 h of it trackers one after another).
+  # Jobs that depend on each other stay one job: A-308 then A-317 (reads A-308's row), A-470 then A-475 (both SHADOW-1).
+  NPAR=${SYNC_TRACKERS_PARALLEL:-3}
+  throttle() { while [ "$(jobs -rp | wc -l | tr -d " ")" -ge "$NPAR" ]; do sleep 5; done; }
   TR="$HOME_DIR/trackers"; PY="env PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin A197_OUT=$HOME_DIR/a197 A209_OUT=$HOME_DIR/a209 /usr/bin/python3"
+  # 3l/3m. A-470 (obc/wbr shadows) and A-475 (sbr v5/v13/v22 shadows) REMOVED 2 Dec 2026 (user: "no need to run them";
+  # ~2 h a night). Their records stay in shadows-a470/ and shadows-sbr/; the block is in daily-sync.sh.bak-2026-12-02-parallel.
+  # REMOVED 2 Dec 2026 (user: "stop A-327, A-554 and the old mac ones"): A-327 (wbr v2/v3/v6/v9/v19), A-554 (entry OI
+  # flow; read point reached), A-308 + A-317 (mac-v9/v14 vs v1), A-345 (mac-v40 vs v34), A-484 (mac-v49 vs v34). Records
+  # stay in their folders; the blocks are in daily-sync.sh.bak-2026-12-02-parallel.
+  throttle; {
   if [ -f "$TR/2026-10-24-weekly-strangle-ticks.py" ]; then
     $PY "$TR/2026-10-24-weekly-strangle-ticks.py" forward > "$OUT/a197-forward.txt" 2>&1 \
       && log "A-197 forward: $(tail -1 "$OUT/a197-forward.txt")" || log "A-197 forward tracker failed (see $OUT/a197-forward.txt)"
   fi
+  } &
+  throttle; {
   if [ -f "$TR/2026-10-24-mac-vix-forward.py" ]; then
     gcloud compute ssh zt-autotrade $G --command="sudo docker exec autotrade-postgres psql -U autotrade -d autotrade -X -At -F, -c \"select s.session_date, s.id, p.underlying, p.option_side, to_char(p.opened_at at time zone 'Asia/Kolkata','HH24:MI'), p.net, p.average_cost * p.quantity from trade.position p join trade.session s on s.id = p.session_id where s.session_date = '$DAY' and s.mode = 'PAPER_LIVE' and s.account = 'PAPER-1' and p.strategy_id = 'ma-cross' and p.quantity > 0\"" 2>>"$OUT/errors.txt" > "$OUT/a209-mac.csv"
     RC=$?
@@ -140,73 +157,19 @@ case ",$PARTS," in *,own,*)
         && log "$(tail -1 "$OUT/a209-forward.txt")" || log "A-209 mac/VIX tracker failed (see $OUT/a209-forward.txt)"
     fi
   fi
+  } &
   # 3d. A-243 (user 2026-10-26): A-242's S1 retest-bounce (calls + put mirror) on the own capture just loaded, frozen rules,
   # with the previous session's closing-squeeze flag and the own-expiry flag; read once at 40 trades.
+  throttle; {
   if [ -f "$TR/2026-10-26-closing-squeeze-forward.py" ]; then
     env A243_OUT="$HOME_DIR/a243" PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin /usr/bin/python3 \
       "$TR/2026-10-26-closing-squeeze-forward.py" "$DAY" > "$OUT/a243-forward.txt" 2>&1 \
       && log "$(tail -1 "$OUT/a243-forward.txt")" || log "A-243 S1 forward tracker failed (see $OUT/a243-forward.txt)"
   fi
-  # 3e. A-308 (user 2026-11-03): mac-v9 (fresh-extreme momentum cross, frozen image a307-local) vs mac-v1, each replayed
-  # alone on the own capture just loaded (Rs 5 L, risk v17); read once at 20 sessions. Skipped when the own capture did not
-  # load cleanly (the day is not recorded).
-  if [ -f "$TR/2026-11-03-a308-mac-forward.sh" ]; then
-    if [ "$PROBLEMS" -eq 0 ]; then
-      env A308_OUT="$HOME_DIR/a308" PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin /bin/bash \
-        "$TR/2026-11-03-a308-mac-forward.sh" "$DAY" > "$OUT/a308-forward.txt" 2>&1 \
-        && log "$(tail -1 "$OUT/a308-forward.txt")" || log "A-308 forward tracker failed (see $OUT/a308-forward.txt)"
-    else
-      log "A-308 forward skipped: the own capture of $DAY did not load cleanly ($PROBLEMS problem(s)); the day is not recorded"
-    fi
-  fi
-  # 3f. A-317 (user 2026-11-04): mac-v14 (skip crosses > 0.758 ATR on the wrong side of VWAP, image a317-local) vs mac-v1
-  # (A-308's row for the day), days from 5 Nov; read once at 20 sessions. Same clean-load condition as 3e.
-  if [ -f "$TR/2026-11-04-a317-mac-vwap-forward.sh" ]; then
-    if [ "$PROBLEMS" -eq 0 ]; then
-      env A317_OUT="$HOME_DIR/a317" A308_OUT="$HOME_DIR/a308" PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin /bin/bash \
-        "$TR/2026-11-04-a317-mac-vwap-forward.sh" "$DAY" > "$OUT/a317-forward.txt" 2>&1 \
-        && log "$(tail -1 "$OUT/a317-forward.txt")" || log "A-317 forward tracker failed (see $OUT/a317-forward.txt)"
-    else
-      log "A-317 forward skipped: the own capture of $DAY did not load cleanly ($PROBLEMS problem(s)); the day is not recorded"
-    fi
-  fi
-  # 3g. A-327 (user 2026-11-06): wbr-v3 vs wbr-v2 (control), each replayed alone on the own capture just loaded (image
-  # wbr3b-local, config frozen in a327/config), days from 9 Nov; read once at 20 expiry days. Same clean-load condition as 3e.
-  if [ -f "$TR/2026-11-06-a327-wbr-forward.sh" ]; then
-    if [ "$PROBLEMS" -eq 0 ]; then
-      env A327_OUT="$HOME_DIR/a327" PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin /bin/bash \
-        "$TR/2026-11-06-a327-wbr-forward.sh" "$DAY" > "$OUT/a327-forward.txt" 2>&1 \
-        && log "$(tail -1 "$OUT/a327-forward.txt")" || log "A-327 forward tracker failed (see $OUT/a327-forward.txt)"
-    else
-      log "A-327 forward skipped: the own capture of $DAY did not load cleanly ($PROBLEMS problem(s)); the day is not recorded"
-    fi
-  fi
-  # 3h. A-345 (user 2026-11-07: "add v40 live and v34 as shadow and deploy in local" -> nightly Mac replay): mac-v40 vs
-  # mac-v34, each alone on the own capture just loaded (image mac40-a345, config frozen in a345/config), days from 9 Nov;
-  # read once at 20 sessions. Same clean-load condition as 3e.
-  if [ -f "$TR/2026-11-07-a345-mac-v40-forward.sh" ]; then
-    if [ "$PROBLEMS" -eq 0 ]; then
-      env A345_OUT="$HOME_DIR/a345" PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin /bin/bash \
-        "$TR/2026-11-07-a345-mac-v40-forward.sh" "$DAY" > "$OUT/a345-forward.txt" 2>&1 \
-        && log "$(tail -1 "$OUT/a345-forward.txt")" || log "A-345 forward tracker failed (see $OUT/a345-forward.txt)"
-    else
-      log "A-345 forward skipped: the own capture of $DAY did not load cleanly ($PROBLEMS problem(s)); the day is not recorded"
-    fi
-  fi
-  # 3n. A-484 (user 2026-11-18: "yes add the v34+VWAP arm"): mac-v49 (= mac-v34 + A-317's VWAP-side rule) vs mac-v34,
-  # each alone on the own capture just loaded (image mac49-a484-frozen, config frozen in a484/config, risk v44, features
-  # v15), days from 19 Nov; read once at 20 sessions. Same clean-load condition as 3e.
-  if [ -f "$TR/2026-11-18-a484-mac-v49-forward.sh" ]; then
-    if [ "$PROBLEMS" -eq 0 ]; then
-      env A484_OUT="$HOME_DIR/a484" PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin /bin/bash \
-        "$TR/2026-11-18-a484-mac-v49-forward.sh" "$DAY" > "$OUT/a484-forward.txt" 2>&1 \
-        && log "$(tail -1 "$OUT/a484-forward.txt")" || log "A-484 forward tracker failed (see $OUT/a484-forward.txt)"
-    else
-      log "A-484 forward skipped: the own capture of $DAY did not load cleanly ($PROBLEMS problem(s)); the day is not recorded"
-    fi
-  fi
+  } &
   # 3h. A-344 (user 2026-11-07: "i want this to run in shadow"): order-flow absorption reversal, frozen study rules, on the
   # NIFTY / SENSEX futures ticks just loaded; days from 9 Nov; read once at 20 confirmed trades. Same clean-load condition as 3e.
+  throttle; {
   if [ -f "$TR/2026-11-07-absorption-reversal-forward.py" ]; then
     if [ "$PROBLEMS" -eq 0 ]; then
       env A344_OUT="$HOME_DIR/a344" PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin /usr/bin/python3 -I \
@@ -216,9 +179,11 @@ case ",$PARTS," in *,own,*)
       log "A-344 forward skipped: the own capture of $DAY did not load cleanly ($PROBLEMS problem(s)); the day is not recorded"
     fi
   fi
+  } &
   # 3i. A-346 (user 2026-11-08: "hook the A-346 tracker into daily-sync"): the live set of five (ecr-v11, etr-v1, mac-v34,
   # obc-v13, wbr-v13 last) vs the four without wbr-v13, one shared-capital session each on the own capture just loaded
   # (image wbr13-a346, config frozen in a346/config), days from 9 Nov; read once at 20 expiry days. Same clean-load condition as 3e.
+  throttle; {
   if [ -f "$TR/2026-11-08-a346-liveset-wbr13-forward.sh" ]; then
     if [ "$PROBLEMS" -eq 0 ]; then
       env A346_OUT="$HOME_DIR/a346" PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin /bin/bash \
@@ -228,10 +193,12 @@ case ",$PARTS," in *,own,*)
       log "A-346 forward skipped: the own capture of $DAY did not load cleanly ($PROBLEMS problem(s)); the day is not recorded"
     fi
   fi
+  } &
   # 3j. The shadow list (user 2026-11-11: "shadow list should run locally not on GCP"): every strategy file of
   # $HOME_DIR/shadows/files.txt replayed in shadow on the own capture just loaded (image in shadows/image, config frozen
   # in shadows/config), days from 12 Nov. Same clean-load condition as 3e.
   # OFF from 12 Nov 2026 (user: "Turn it off"); AUTOTRADE_SHADOWS=on runs it again for one sync.
+  throttle; {
   if [ "${AUTOTRADE_SHADOWS:-off}" != on ]; then
     log "shadow list off (user 12 Nov 2026); AUTOTRADE_SHADOWS=on runs it"
   elif [ -f "$TR/2026-11-11-shadow-list-local.sh" ]; then
@@ -243,16 +210,20 @@ case ",$PARTS," in *,own,*)
       log "shadow list skipped: the own capture of $DAY did not load cleanly ($PROBLEMS problem(s)); run it by hand after a reload"
     fi
   fi
+  } &
   # 3k. A-378 (user 2026-11-12: "Set up paper test"): PAPER-40 vs PAPER-40-RVOL on GCP, read-only, into a378/.
+  throttle; {
   if [ -f "$TR/2026-11-12-a378-paper-forward.sh" ] && [[ ! "$DAY" < "2026-11-13" ]]; then
     env A378_OUT="$HOME_DIR/a378" ACC="$ACC" PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin /bin/bash \
       "$TR/2026-11-12-a378-paper-forward.sh" "$DAY" > "$OUT/a378-forward.txt" 2>&1 \
       && log "$(tail -1 "$OUT/a378-forward.txt")" || log "A-378 tracker failed: $(tail -1 "$OUT/a378-forward.txt")"
   fi
+  } &
   # 3o. A-548 (user 2026-11-22: "yes set up and do replay"): mco-v1 (ma-cross-open, A-537) and mco-v2 (A-546 gap skip), each
   # alone on the own capture just loaded (image mco-a548-frozen, config frozen in a548/config, risk v44, features v15,
   # NIFTY + SENSEX, shared replay queue + cache), days from 23 Nov; read once at 20 sessions with an mco trade. Same
   # clean-load condition as 3e.
+  throttle; {
   if [ -f "$TR/2026-11-22-a548-mco-forward.sh" ]; then
     if [ "$PROBLEMS" -eq 0 ]; then
       env A548_OUT="$HOME_DIR/a548" PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin /bin/bash \
@@ -262,22 +233,12 @@ case ",$PARTS," in *,own,*)
       log "A-548 forward skipped: the own capture of $DAY did not load cleanly ($PROBLEMS problem(s)); the day is not recorded"
     fi
   fi
-  # 3p. A-554 (user 2026-11-22: "log the 15-min OI flow at every entry from Monday"): every PAPER-1 live entry of the day,
-  # read from GCP read-only, with the 15/30-min ATM +-3 OI flow at entry computed from the own capture just loaded, into
-  # a554/entries.csv; days from 23 Nov; read once at 30 entries with known flow. Same clean-load condition as 3e.
-  if [ -f "$TR/2026-11-22-a554-entry-oi-flow.sh" ] && [[ ! "$DAY" < "2026-11-23" ]]; then
-    if [ "$PROBLEMS" -eq 0 ]; then
-      env A554_OUT="$HOME_DIR/a554" ACC="$ACC" PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin /bin/bash \
-        "$TR/2026-11-22-a554-entry-oi-flow.sh" "$DAY" > "$OUT/a554-entries.txt" 2>&1 \
-        && log "$(tail -1 "$OUT/a554-entries.txt")" || log "A-554 entry OI tracker failed: $(tail -1 "$OUT/a554-entries.txt")"
-    else
-      log "A-554 skipped: the own capture of $DAY did not load cleanly ($PROBLEMS problem(s)); the day is not recorded"
-    fi
-  fi
+  } &
   # 3q. A-557 (user 2026-11-22: "set up the ₹60K limit as a forward PAPER shadow"): the A-532 P set replayed twice on the
   # own capture just loaded: C = risk v44mc (account limit), L = v44mcol12 (etr own Rs 60K limit, exempt from the account
   # limit); image a555-frozen, config frozen in a555/config; days from 23 Nov; read once at 8 changed days or 60 days.
   # Same clean-load condition as 3e.
+  throttle; {
   if [ -f "$TR/2026-11-22-a555-etr-limit-forward.sh" ] && [[ ! "$DAY" < "2026-11-23" ]]; then
     if [ "$PROBLEMS" -eq 0 ]; then
       env A555_OUT="$HOME_DIR/a555" PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin /bin/bash \
@@ -287,31 +248,56 @@ case ",$PARTS," in *,own,*)
       log "A-557 forward skipped: the own capture of $DAY did not load cleanly ($PROBLEMS problem(s)); the day is not recorded"
     fi
   fi
-  # 3l. A-470 forward (user 2026-11-16: "add obc-v28 and wbr-v29 as shadows on the Mac"): obc-v28 / wbr-v29 and their
-  # live versions obc-v13 / wbr-v13 in shadow on the day just loaded (image in shadows-a470/image: sbr28-a471 from 17 Nov 02:20, config frozen in shadows-a470/config; + obc-v31),
-  # days from 17 Nov. Runs even while the main shadow list (3j) is off. Same clean-load condition as 3e.
-  if [ -f "$TR/2026-11-11-shadow-list-local.sh" ] && [[ ! "$DAY" < "2026-11-17" ]]; then
+  } &
+  # 3r. A-654 (user 2026-11-26: "yes, set up the mac-v53 PAPER shadow"): the deployed live set (LFH) vs the same with
+  # mac-v34 replaced by mac-v53 (4 ATR minimum target), one shared-capital session each on the own capture just loaded
+  # (image a654-frozen, config frozen in a654/config, risk v64, features v15), days from 26 Nov; read once at 10 days where
+  # the ma-cross trades differ or 40 forward days. Same clean-load condition as 3e.
+  throttle; {
+  if [ -f "$TR/2026-11-26-a654-mac-v53-forward.sh" ] && [[ ! "$DAY" < "2026-11-26" ]]; then
     if [ "$PROBLEMS" -eq 0 ]; then
-      env SHADOWS_OUT="$HOME_DIR/shadows-a470" SHADOWS_FROM=2026-11-17 PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin /bin/bash \
-        "$TR/2026-11-11-shadow-list-local.sh" "$DAY" > "$OUT/a470-shadows.txt" 2>&1 \
-        && log "A-470 $(tail -1 "$OUT/a470-shadows.txt")" || log "A-470 shadows failed or partly failed: $(tail -1 "$OUT/a470-shadows.txt")"
+      env A654_OUT="$HOME_DIR/a654" PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin /bin/bash \
+        "$TR/2026-11-26-a654-mac-v53-forward.sh" "$DAY" > "$OUT/a654-forward.txt" 2>&1 \
+        && log "$(tail -1 "$OUT/a654-forward.txt")" || log "A-654 forward tracker failed (see $OUT/a654-forward.txt)"
     else
-      log "A-470 shadows skipped: the own capture of $DAY did not load cleanly ($PROBLEMS problem(s)); run it by hand after a reload"
+      log "A-654 forward skipped: the own capture of $DAY did not load cleanly ($PROBLEMS problem(s)); the day is not recorded"
     fi
   fi
-  # 3m. A-475 forward (user 2026-11-17: "add v22, v13, v5 as shadows on the Mac"): session-break-retest v5 / v13 / v22 alone
-  # in shadow on the day just loaded (image and config in shadows-sbr, features v15 via SHADOWS_ARGS), days from 17 Nov.
-  if [ -f "$TR/2026-11-11-shadow-list-local.sh" ] && [[ ! "$DAY" < "2026-11-17" ]]; then
+  } &
+  # 3s. A-706 (user 2026-11-28: "set up orc-v2 as a separate PAPER forward test"): orc-v2 alone on its own Rs 5 L (after
+  # A-705: it fails inside the shared live set), one session on the own capture just loaded (image orc-a706-frozen, config
+  # frozen in a706/config, risk v69, features v15), days from 30 Nov; read once at 30 orc trades or 40 forward days.
+  # Same clean-load condition as 3e.
+  throttle; {
+  if [ -f "$TR/2026-11-28-a706-orc-forward.sh" ] && [[ ! "$DAY" < "2026-11-30" ]]; then
     if [ "$PROBLEMS" -eq 0 ]; then
-      env SHADOWS_OUT="$HOME_DIR/shadows-sbr" SHADOWS_FROM=2026-11-17 \
-        SHADOWS_ARGS="--autotrade.trading.features-file=config/features/features.v15.yaml" \
-        PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin /bin/bash \
-        "$TR/2026-11-11-shadow-list-local.sh" "$DAY" > "$OUT/a475-sbr-shadows.txt" 2>&1 \
-        && log "A-475 $(tail -1 "$OUT/a475-sbr-shadows.txt")" || log "A-475 sbr shadows failed or partly failed: $(tail -1 "$OUT/a475-sbr-shadows.txt")"
+      env A706_OUT="$HOME_DIR/a706" PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin /bin/bash \
+        "$TR/2026-11-28-a706-orc-forward.sh" "$DAY" > "$OUT/a706-forward.txt" 2>&1 \
+        && log "$(tail -1 "$OUT/a706-forward.txt")" || log "A-706 forward tracker failed (see $OUT/a706-forward.txt)"
     else
-      log "A-475 sbr shadows skipped: the own capture of $DAY did not load cleanly ($PROBLEMS problem(s)); run it by hand after a reload"
+      log "A-706 forward skipped: the own capture of $DAY did not load cleanly ($PROBLEMS problem(s)); the day is not recorded"
     fi
   fi
+  } &
+  wait   # every tracker job of this section
+  log "trackers done ($NPAR at a time)"
+esac
+fi
+
+# 10 Dec 2026 A-863 (user: "yes set up the two shadow versions"): the PAPER-1 live set replayed three times on the own
+# capture just loaded: C (control), F1 (entry gate range_pos::0.613) and F4 (move60:0.041:0.142), image a863-gate, config
+# frozen in a863/config, days from 10 Dec; read once at 25 forward days. Runs even with trackers off (the user asked for
+# this one); ~3 replays. Same clean-load condition as 3e; a failure is logged and not counted as a sync problem.
+case ",$PARTS," in *,own,*)
+  if [ -f "$HOME_DIR/trackers/2026-12-10-a863-entry-gate-forward.sh" ] && [[ ! "$DAY" < "2026-12-10" ]]; then
+    if [ "$PROBLEMS" -eq 0 ]; then
+      env A863_OUT="$HOME_DIR/a863" PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin /bin/bash \
+        "$HOME_DIR/trackers/2026-12-10-a863-entry-gate-forward.sh" "$DAY" > "$OUT/a863-forward.txt" 2>&1 \
+        && log "$(tail -1 "$OUT/a863-forward.txt")" || log "A-863 forward tracker failed: $(tail -1 "$OUT/a863-forward.txt")"
+    else
+      log "A-863 forward skipped: the own capture of $DAY did not load cleanly ($PROBLEMS problem(s)); run it by hand after a reload"
+    fi
+  fi;;
 esac
 
 # 4. zt-tiger-v2's capture -> zt_archive
@@ -319,7 +305,77 @@ case ",$PARTS," in *,zt,*)
   load "$ZA" zt.market_candles market_candles "bar_start >= '$DAY' and bar_start < '$NEXT'"
   load "$ZA" zt.option_tick_snapshots option_tick_snapshots "captured_at >= '$DAY' and captured_at < '$NEXT'"
   load "$ZA" zt.market_session_price_events market_session_price_events "event_time_utc >= '$PREV 18:30+00' and event_time_utc < '$DAY 18:30+00'"
-  load "$ZA" zt.market_tick_records market_tick_records "session_date = '$DAY'"
+  # 2 Dec 2026: the table's only index is (underlying_key, session_date, sequence_number); a date-only filter read the whole
+  # 16 GB index (50+ min per count). A new underlying in zt shows up as a MISMATCH against the export's row count.
+  # 4 Dec 2026 (user: "empty it and update the sync"): zt's raw ticks are no longer loaded into zt_archive. Only zt-source
+  # replays read them (one run in 14 days; replays use the own capture), and they filled the slow T7 (228 GB, emptied the
+  # same day). The VM still exports them to the bucket (the marker above still gates "export complete"), so a day can be
+  # loaded by hand if ever needed: load "$ZA" zt.market_tick_records market_tick_records "<filter as before>".
+  # load "$ZA" zt.market_tick_records market_tick_records "underlying_key in ('NSE:INDEX:NIFTY', 'BSE:INDEX:SENSEX') and session_date = '$DAY'"
 esac
 
+# 5 Dec 2026 (user: "go ahead with 1 and 2"): after a clean own-capture load, add the day to the research Parquet set
+# (/Volumes/T7/autotrade-research, read with DuckDB; ~1-2 min). Read-only on Postgres; a failure here is logged but does
+# not fail the sync (the data is in Postgres; rerun ~/.autotrade-sync/bin/research-cache.sh <day> by hand).
+case ",$PARTS," in *,own,*)
+  if [ "$PROBLEMS" -eq 0 ]; then
+    if "$HOME_DIR/bin/research-cache.sh" "$DAY" >> "$OUT/research-cache.txt" 2>&1; then log "research Parquet: $DAY added ($(tail -3 "$OUT/research-cache.txt" | grep -o 'VERIFIED\|unchanged' | head -1))"
+    else log "research Parquet: $DAY FAILED (see $OUT/research-cache.txt; not counted as a sync problem)"; fi
+  fi;;
+esac
+
+# 9 Dec 2026 A-848 (user: "set up the iron fly paper"): PAPER weekly iron fly (A-847 S3 ±2 %, 50 % take / 2x stop) on the
+# own-capture bid/ask in the research Parquet just written. Runs even with trackers off (the user asked for this one);
+# ~2 s, reads Parquet only, no orders, no database. Read once at 30 forward cycles (the report says READ DUE).
+case ",$PARTS," in *,own,*)
+  # 10 Dec 2026 (user: "fetch the bhavcopy settlement prices"): first add any new exchange settlement price (FSP) for
+  # NIFTY/SENSEX expiries from the public NSE/BSE F&O bhavcopy to trackers/fsp.csv (a day not yet published is retried
+  # the next night). Then run the tracker inside the autotrade-research image: under launchd this job cannot read
+  # /Volumes/T7 directly (9 Dec run found no Parquet and crashed; the dump backup falls back to logs/ for the same reason).
+  if [ -f "$HOME_DIR/trackers/fetch-fsp.py" ]; then
+    log "A-848 FSP: $(env PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin /usr/bin/python3 -I "$HOME_DIR/trackers/fetch-fsp.py" 2>&1 | tail -1)"
+  fi
+  if [ "$PROBLEMS" -eq 0 ] && [ -f "$HOME_DIR/trackers/2026-12-09-a848-ironfly.py" ]; then
+    mkdir -p "$HOME_DIR/a848"
+    if docker run --rm -e TZ=Asia/Kolkata -v "$HOME_DIR/trackers":/trackers:ro -v "$HOME_DIR/a848":/out \
+        -v /Volumes/T7/autotrade-research:/rs:ro -v "$HOME_DIR/exchange-calendar.yaml":/cal.yaml:ro \
+        -e A848_OUT=/out -e A848_RESEARCH=/rs -e A848_CAL=/cal.yaml \
+        autotrade-research:1 python /trackers/2026-12-09-a848-ironfly.py > "$OUT/a848-forward.txt" 2>&1; then
+      log "A-848 iron fly: $(grep '^(c)' "$OUT/a848-forward.txt" | head -1)"
+      grep -q 'READ DUE' "$OUT/a848-forward.txt" && log "A-848 READ DUE: $(grep 'READ DUE' "$OUT/a848-forward.txt")"
+    else log "A-848 iron fly tracker failed (see $OUT/a848-forward.txt; not counted as a sync problem)"; fi
+  fi
+  # 10 Dec 2026 (user: "Yes, do both" = lab.v2 with no account-booking arm + run the lab in shadow on the Mac): the
+  # Phase 3 PAPER lab's forward record. Replays each finished session's own capture into one continuing run in its own
+  # database autotrade_lab (never the trading database; image lab-4b7b01bc = feature/paper-lab d389cffd + lab.v2 +
+  # lab-forward, config snapshot in lab/config). Every lab.v2 arm is SHADOW_LAB: no PAPER order, no pool. Picks up
+  # where the run stopped (a missed night is caught up), loads trackers/fsp.csv for CAS 2.0 expiries. Inside the sync,
+  # so no replay competes (bin/replay-slot would wait for this very sync, hence plain docker run).
+  if [ "$PROBLEMS" -eq 0 ] && docker image inspect autotrade-trading-core:lab-4b7b01bc >/dev/null 2>&1; then
+    mkdir -p "$HOME_DIR/lab/logs"
+    if docker run --rm --network autotrade_default -e TZ=Asia/Kolkata \
+        -e AUTOTRADE_DB_URL=jdbc:postgresql://postgres:5432/autotrade -e AUTOTRADE_DB_PASSWORD=autotrade \
+        -e ZT_SOURCE_URL=jdbc:postgresql://postgres:5432/zt_archive -e ZT_SOURCE_USER=autotrade \
+        -e ZT_SOURCE_PASSWORD=autotrade -e ZT_SOURCE_PASSWORD_FILE=/nonexistent \
+        -v "$HOME_DIR/lab/config":/app/config:ro -v "$HOME_DIR/trackers/fsp.csv":/fsp/fsp.csv:ro \
+        autotrade-trading-core:lab-4b7b01bc --mode=lab-forward --fsp-file=/fsp/fsp.csv \
+        --autotrade.lab.db-url=jdbc:postgresql://postgres:5432/autotrade_lab --spring.flyway.enabled=false \
+        --server.port=0 > "$HOME_DIR/lab/logs/forward-$DAY.log" 2>&1 < /dev/null; then
+      log "Lab forward: $(grep -E 'lab-forward run|is up to date' "$HOME_DIR/lab/logs/forward-$DAY.log" | tail -1 | sed 's/.*INFO  //')"
+    else log "Lab forward failed (see lab/logs/forward-$DAY.log; not counted as a sync problem)"; fi
+  fi;;
+esac
+
+# 5 Dec 2026 (user: "go ahead with 3"): once every 7 days, delete the trade.decision rows of research replays (PAPER_REPLAY)
+# started more than 21 days ago, then vacuum, so the replay snapshots stop growing the database on the T7. Sessions, orders,
+# fills and every PAPER_LIVE row are kept. Runs inside the sync, so no replay is running (bin/replay-slot waits for the sync).
+STAMP="$HOME_DIR/prune-decisions.last"
+if [ ! -f "$STAMP" ] || [ -n "$(find "$STAMP" -mtime +6 2>/dev/null)" ]; then
+  if "$HOME_DIR/bin/prune-decisions.sh" 21 >> "$OUT/prune-decisions.txt" 2>&1; then touch "$STAMP"; log "decision prune: $(tail -2 "$OUT/prune-decisions.txt" | tr '\n' ' ')"
+  else log "decision prune FAILED (see $OUT/prune-decisions.txt; not counted as a sync problem)"; fi
+fi
+
+# 4 Dec 2026 (user: "go with your suggestions"): the bucket keeps every day's export (no lifecycle rule) and the database holds
+# the loaded rows, so after a clean run the downloaded dumps are deleted (they piled up ~1 GB/day). A failed run keeps them for a re-load.
+if [ "$PROBLEMS" -eq 0 ]; then rm -f "$BK"/*.zst "$BK/.w"; rmdir "$BK" 2>/dev/null; log "downloaded dumps removed from $BK (copies stay in $B)"; fi
 [ "$PROBLEMS" -eq 0 ] && finish "OK ($PARTS)" 0 || finish "FAILED: $PROBLEMS problem(s), see ~/.autotrade-sync/logs/$DAY/sync.txt" 1

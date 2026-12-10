@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+    <parent>
+        <groupId>com.autotrade</groupId>
+        <artifactId>autotrade-parent</artifactId>
+        <version>0.1.0-SNAPSHOT</version>
+    </parent>
+    <artifactId>lab</artifactId>
+    <description>PAPER strategy lab (Phase 3, 9 Dec 2026): defined-risk option selling and index futures arms with
+        adjustments, pool and arm guards; fills on own-capture bid/ask; own lab.* tables. Never places a broker order.</description>
+    <dependencies>
+        <dependency><groupId>org.slf4j</groupId><artifactId>slf4j-api</artifactId></dependency>
+        <dependency><groupId>com.autotrade</groupId><artifactId>platform-core</artifactId></dependency>
+        <dependency><groupId>com.autotrade</groupId><artifactId>strategy-config</artifactId></dependency>
+        <dependency><groupId>com.autotrade</groupId><artifactId>features</artifactId></dependency>
+        <dependency><groupId>org.springframework</groupId><artifactId>spring-jdbc</artifactId></dependency>
+        <dependency><groupId>tools.jackson.core</groupId><artifactId>jackson-databind</artifactId></dependency>
+        <!-- the JdbcLabStore integration test: V79 and every earlier migration on a TimescaleDB container -->
+        <dependency><groupId>com.autotrade</groupId><artifactId>marketdata-store</artifactId><scope>test</scope></dependency>
+        <dependency><groupId>com.zaxxer</groupId><artifactId>HikariCP</artifactId><scope>test</scope></dependency>
+        <dependency><groupId>org.testcontainers</groupId><artifactId>testcontainers-postgresql</artifactId><scope>test</scope></dependency>
+        <dependency><groupId>org.testcontainers</groupId><artifactId>testcontainers-junit-jupiter</artifactId><scope>test</scope></dependency>
+    </dependencies>
+</project>

@@ -1,0 +1,187 @@
+# PAPER strategy lab, v2 (10 Dec 2026, account holder: "Yes, do both" = relabel + run in shadow). Read only by the
+# lab module (com.autotrade.lab). PAPER only: the lab never sends an order to any broker. A change is a new vN file.
+#
+# v2 vs v1, labels only (no rule, threshold or arm changed): if-w2-sl15 CANDIDATE → RESEARCH_FAILED. The quant audit
+# (docs/plans/2026-12-09-phase3-quant-audit.md) re-settled A-850's hold-out at the official close: +18.1 K → +10.8 K
+# over 34 cycles, PF 1.08, t 0.19 → FAIL of its own gate (ledger "A-850 amendment"). With no CANDIDATE, every arm runs
+# in the SHADOW-LAB book: nothing is booked to PAPER-SELL or PAPER-FUT and the pool takes no structure. The arms keep
+# running to build a forward record, the only untouched data left for the fly family (its hold-out is spent).
+#
+# Labels (design section 0): CANDIDATE passed a hold-out (unproven); COMPARISON is a control or an adjustment test
+# for the candidate; RESEARCH_FAILED failed its registered test and runs only in the SHADOW-LAB book (virtual 1 lot,
+# never on the pool).
+#
+# guard: the arm-kill's backtest reference per trade (net rupees, 1 lot): mean, sd, worst drawdown. Taken from the
+# registered tests on 9 Dec 2026 (.local/a849/trades.csv sets D+V+T, + trades-H850.csv set H for the candidate;
+# .local/a847/sync/trades.csv; .local/a846/trades.csv). An arm with mean <= 0 has no SPRT (nothing positive to test);
+# its drawdown and streak kills still apply. Adjustment arms reuse the base arm's reference (untested themselves).
+version: lab-v2
+name: lab
+status: UNCALIBRATED
+
+underlyings: [NIFTY, SENSEX]
+steps: {NIFTY: 50, SENSEX: 100}
+
+# Phase 0 section 1a, approved by the account holder 9 Dec 2026 ("approve as proposed").
+pool:
+  capital: 2500000
+  hard_drawdown_pct: 15
+  size_cut_drawdown_pct: 10
+  per_trade_max_loss: 25000
+  daily_loss_global_pct: 2
+  daily_loss_engine_pct: 1.5
+  weekly_loss_pct: 4
+  margin_selling: 750000
+  margin_futures: 500000
+  max_selling_structures: 3
+  max_futures_lots_per_index: 1
+  max_consecutive_losses: 4
+
+arm_guard:
+  dd_mult: 1.5
+  streak_selling: 6
+  streak_futures: 8
+
+arms:
+  # ---------------- options selling (defined risk only) ----------------
+  - id: if-w2-sl15                 # A-850 FAIL after re-settlement: H +10.8 K / 34, PF 1.08, t 0.19 (was CANDIDATE in v1)
+    label: RESEARCH_FAILED
+    type: option_sell
+    shape: IRON_FLY
+    wing_pct: 2.0
+    sessions_before: 4
+    entry: "10:00"
+    stop_mult: 1.5
+    guard: {mean: 536, sd: 9741, worst_dd: 80452}       # 151 cycles D+V+T+H; mean re-settled (audit §7), sd and worst as v1
+  - id: if-w2-sl20                 # A-848 tracker rule (50 % take, 2x stop); A-847 corrected ~0
+    label: COMPARISON
+    type: option_sell
+    shape: IRON_FLY
+    wing_pct: 2.0
+    sessions_before: 4
+    entry: "10:00"
+    take_profit_pct: 50
+    stop_mult: 2.0
+    guard: {mean: 163, sd: 9529, worst_dd: 109478}      # 117 cycles D+V+T
+  - id: if-w2-sl15-recenter        # if-w2-sl15 + A2 re-centre once a cycle (untested; A-852 re-centre policy FAIL)
+    label: COMPARISON
+    type: option_sell
+    shape: IRON_FLY
+    wing_pct: 2.0
+    sessions_before: 4
+    entry: "10:00"
+    stop_mult: 1.5
+    recenter: true
+    guard: {mean: 592, sd: 9741, worst_dd: 80452}
+  - id: if-w2-sl15-hedge           # if-w2-sl15 + A3 long-ATM-option delta hedge (untested; A-852 hedge policy FAIL)
+    label: COMPARISON
+    type: option_sell
+    shape: IRON_FLY
+    wing_pct: 2.0
+    sessions_before: 4
+    entry: "10:00"
+    stop_mult: 1.5
+    hedge: true
+    guard: {mean: 592, sd: 9741, worst_dd: 80452}
+  - id: ccs-k1-w05                 # A-847 FAIL (DSR 0.02)
+    label: RESEARCH_FAILED
+    type: option_sell
+    shape: CALL_SPREAD
+    short_pct: 1.0
+    wing_pct: 0.5
+    sessions_before: 4
+    entry: "10:00"
+    guard: {mean: 224, sd: 2799, worst_dd: 41316}
+  - id: pcs-k1-w05                 # A-847 FAIL
+    label: RESEARCH_FAILED
+    type: option_sell
+    shape: PUT_SPREAD
+    short_pct: 1.0
+    wing_pct: 0.5
+    sessions_before: 4
+    entry: "10:00"
+    guard: {mean: -566, sd: 3181, worst_dd: 89378}
+  - id: ic-k1-w2                   # A-512 FAIL. Condors: wing_pct is the long strikes' distance from ATM (shorts ± 1 %, longs ± 2 %)
+    label: RESEARCH_FAILED
+    type: option_sell
+    shape: IRON_CONDOR
+    short_pct: 1.0
+    wing_pct: 2.0
+    sessions_before: 4
+    entry: "10:00"
+    take_profit_pct: 50
+    stop_mult: 2.0
+  - id: ic-k1-w2-adj               # A-196/197 FAIL (naked); defined-risk version + A2 roll of the untested side
+    label: RESEARCH_FAILED
+    type: option_sell
+    shape: IRON_CONDOR
+    short_pct: 1.0
+    wing_pct: 2.0
+    sessions_before: 4
+    entry: "10:00"
+    take_profit_pct: 50
+    stop_mult: 2.0
+    roll_untested: true
+  - id: exp-fly-w1                 # A-292/293/515: edge gone in 2026; re-test after ~30 CAS 2.0 expiries
+    label: RESEARCH_FAILED
+    type: option_sell
+    shape: IRON_FLY
+    wing_pct: 1.0
+    expiry_day: true
+    entry: "12:00"
+    stop_mult: 1.5
+    close_by: "15:00"
+  - id: oi-wall-ccs                # A-495 / A-769 FAIL
+    label: RESEARCH_FAILED
+    type: option_sell
+    shape: CALL_SPREAD
+    oi_wall: true
+    wing_pct: 0.5
+    sessions_before: 4
+    entry: "10:00"
+  - id: oi-wall-pcs
+    label: RESEARCH_FAILED
+    type: option_sell
+    shape: PUT_SPREAD
+    oi_wall: true
+    wing_pct: 0.5
+    sessions_before: 4
+    entry: "10:00"
+
+  # ---------------- index futures (intraday, flat by 15:15) ----------------
+  - id: fut-basis-follow           # A-846 F6: +1.38 L / 161, DSR 0.12
+    label: RESEARCH_FAILED
+    type: futures
+    rule: BASIS_FOLLOW
+    guard: {mean: 857, sd: 7975, worst_dd: 60707}
+  - id: fut-momentum               # A-846 F2 FAIL
+    label: RESEARCH_FAILED
+    type: futures
+    rule: MOMENTUM
+    guard: {mean: -935, sd: 2551, worst_dd: 715013}
+  - id: fut-orb15                  # A-846 F1 FAIL
+    label: RESEARCH_FAILED
+    type: futures
+    rule: ORB15
+    guard: {mean: -996, sd: 6793, worst_dd: 702870}
+  - id: fut-vwap                   # A-846 F3 FAIL
+    label: RESEARCH_FAILED
+    type: futures
+    rule: VWAP
+    guard: {mean: -1277, sd: 4238, worst_dd: 847172}
+  - id: fut-ema                    # A-846 F4 FAIL
+    label: RESEARCH_FAILED
+    type: futures
+    rule: EMA
+    guard: {mean: -1039, sd: 5173, worst_dd: 686480}
+  - id: fut-fii-oi                 # A-846 F5 FAIL
+    label: RESEARCH_FAILED
+    type: futures
+    rule: FII_OI
+    guard: {mean: -1264, sd: 8728, worst_dd: 990260}
+  - id: fut-trend-60               # A-851 FAIL (DSR); OFF: overnight futures are not approved (section 1a)
+    label: RESEARCH_FAILED
+    type: futures
+    rule: TREND60
+    stop_pct: 1.5
+    enabled: false

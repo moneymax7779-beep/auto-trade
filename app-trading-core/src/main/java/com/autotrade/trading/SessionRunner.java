@@ -342,6 +342,73 @@ class SessionRunner implements ApplicationRunner {
                 outcome.failed().forEach(f -> log.error("shadow failed: {}", f));
                 exit(outcome.failed().isEmpty() ? 0 : 2);
             }
+            case "lab-replay" -> {
+                // the Phase 3 PAPER lab over own-capture days --from..--to (no PAPER-1 session, no broker)
+                LocalDate from = LocalDate.parse(first(args, "from", LocalDate.now(MarketTime.IST).toString()));
+                LocalDate to = LocalDate.parse(first(args, "to", from.toString()));
+                exit(labReplay(from, to, first(args, "lab-file", labFile()), "memory".equals(first(args, "lab-store", "db"))));
+            }
+            case "lab-forward" -> {
+                // the lab's forward record (10 Dec 2026): each finished session's own capture, after the close, into
+                // one continuing run in the lab database; positions, arm memory and guards carry from night to night
+                String from = first(args, "from", "");
+                LocalDate to = LocalDate.parse(first(args, "to", LocalDate.now(MarketTime.IST).toString()));
+                exit(labForward(from.isBlank() ? null : LocalDate.parse(from), to, first(args, "lab-file", labFile()),
+                        first(args, "fsp-file", "")));
+            }
+            case "lab-unpause" -> {
+                // the account holder un-pauses an arm the arm-kill paused (design 4.3): --arm=ID [--run=N for a replay;
+                // default: the live run of the current lab file version, whose state is scoped LIVE:<run id>]
+                String arm = first(args, "arm", "");
+                String run = first(args, "run", "");
+                String scope = run.isBlank()
+                        ? com.autotrade.lab.JdbcLabStore.liveScope(labDb(),
+                                com.autotrade.lab.LabConfig.load(Path.of(first(args, "lab-file", labFile()))).file.contentHash())
+                        : "REPLAY:" + run;
+                boolean done = !arm.isBlank() && scope != null && com.autotrade.lab.JdbcLabStore.unpause(labDb(), scope, arm);
+                log.info("lab-unpause {} ({}): {}", arm, scope, done ? "requested; it takes effect at the next session "
+                        + "start (drawdown then measured from there)" : "no paused arm with that id in that scope");
+                exit(done ? 0 : 2);
+            }
+            case "lab-settle" -> {
+                // an expired structure the lab could not settle (SETTLE_FAILED): --id=N --price=P, applied next session
+                long id = Long.parseLong(first(args, "id", "0"));
+                double price = Double.parseDouble(first(args, "price", "NaN"));
+                boolean done = id > 0 && Double.isFinite(price) && price > 0
+                        && com.autotrade.lab.JdbcLabStore.settleByHand(labDb(), id, price);
+                log.info("lab-settle {} @ {}: {}", id, price, done ? "set; settled at the next session start"
+                        : "no open lab structure with that id (or no valid --price)");
+                exit(done ? 0 : 2);
+            }
+            case "lab-fsp" -> {
+                // the exchange's final settlement price of an index expiry (F&O bhavcopy): --und=NIFTY --expiry=YYYY-MM-DD
+                // --price=P [--source=text]. Required from 7 Dec 2026 (CAS 2.0); lab structures waiting for it settle
+                // at the next session start (or the next lab-replay over that expiry)
+                String und = first(args, "und", "");
+                String expiry = first(args, "expiry", "");
+                double price = Double.parseDouble(first(args, "price", "NaN"));
+                if (und.isBlank() || expiry.isBlank() || !Double.isFinite(price) || price <= 0) {
+                    log.error("lab-fsp needs --und, --expiry and a positive --price");
+                    exit(2);
+                    return;
+                }
+                com.autotrade.lab.JdbcLabStore.recordSettlement(labDb(), und, LocalDate.parse(expiry), price,
+                        first(args, "source", "bhavcopy, entered by hand"));
+                log.info("lab-fsp {} {} = {}: recorded", und, expiry, price);
+                exit(0);
+            }
+            case "lab-report" -> {
+                long run = Long.parseLong(first(args, "run", "0"));
+                if (run <= 0) {
+                    log.error("lab-report needs --run=N (lab.run.id)");
+                    exit(2);
+                    return;
+                }
+                com.autotrade.lab.LabConfig cfg = com.autotrade.lab.LabConfig.load(Path.of(first(args, "lab-file", labFile())));
+                log.info("lab run {}:\n{}", run, com.autotrade.lab.Lab.report(labDb(), run,
+                        cfg.arms.stream().map(com.autotrade.lab.Arm::id).toList()));
+                exit(0);
+            }
             case "replay" -> {
                 LocalDate session = LocalDate.parse(first(args, "session", LocalDate.now(MarketTime.IST).toString()));
                 replayDay = session;
@@ -703,6 +770,16 @@ class SessionRunner implements ApplicationRunner {
             capture = new LiveCapture(target, session, "UPSTOX_V3_LIVE", CodeVersion.current());
             feed = new CapturingFeed(feed, capture);
         }
+        // Phase 3 PAPER lab (9 Dec 2026): its own branch of the live feed, off unless autotrade.lab.enabled. It never
+        // blocks the session (FAIL overflow: the lab stops for the day instead) and never places a broker order. Teed
+        // before the signal branch, so its offer runs after the session's and the LIVE signal source's.
+        QueueFeed labFeed = null;
+        if (!replay && context.getEnvironment().getProperty("autotrade.lab.enabled", Boolean.class, false)) {
+            labFeed = startLabAlongside(feed.name(), session, exchangeFiles.forSession(session));
+            if (labFeed != null) {
+                feed = new TeeFeed(feed, labFeed);
+            }
+        }
         // live execution L1: the signal source's branch of this feed (this session first, the branch never blocks it live)
         QueueFeed signalFeed = null;
         if (alongside) {
@@ -953,6 +1030,9 @@ class SessionRunner implements ApplicationRunner {
                     signalFeed.stop();
                     signalFeed.end();
                 }
+                if (labFeed != null) {
+                    labFeed.end();                               // the lab thread saves its state and closes its pool
+                }
             }
         }
     }
@@ -1159,6 +1239,283 @@ class SessionRunner implements ApplicationRunner {
                 log.error("scheduled task failed", e);
             }
         };
+    }
+
+    private String labFile() {
+        return context.getEnvironment().getProperty("autotrade.lab.file", "config/lab/lab.v2.yaml");
+    }
+
+    /**
+     * Starts the live lab on its own thread, fed by a new queue branch; returns the branch, or null (logged) when the
+     * lab cannot start. A lab failure never reaches the session: the branch is released and the lab stops for the day.
+     */
+    private QueueFeed startLabAlongside(String feedName, LocalDate session, ThresholdConfig exchangeFile) {
+        HikariDataSource labDb = null;
+        try {
+            com.autotrade.lab.LabConfig cfg = com.autotrade.lab.LabConfig.load(Path.of(labFile()));
+            if (!labDbUrl().isBlank()) {
+                labDb = null;                    // the lab's own database (its pool is shared by the lab modes)
+            } else {
+                labDb = labPool();               // its own 2 connections: the lab never takes one from PAPER-1's pool
+            }
+            javax.sql.DataSource db = labDb != null ? labDb : labDb();
+            int orphaned = com.autotrade.lab.JdbcLabStore.openUnderOtherLiveVersions(db, cfg.file.contentHash());
+            if (orphaned > 0) {
+                // audit D-12: a new version would leave them unmanaged and outside its pool; the session runs, the lab not
+                log.error("lab {} not started: {} structure(s) still open under another lab file version. Set "
+                        + "autotrade.lab.file back to that version until they are closed or settled (lab.structure where "
+                        + "closed_at is null)", session, orphaned);
+                if (labDb != null) {
+                    labDb.close();
+                }
+                return null;
+            }
+            com.autotrade.lab.JdbcLabStore store = new com.autotrade.lab.JdbcLabStore(db, true, session,
+                    cfg.file.sourceName(), cfg.file.contentHash(), CodeVersion.current());
+            com.autotrade.lab.Lab lab = new com.autotrade.lab.Lab(cfg, exchangeFile, store,
+                    com.autotrade.lab.Lab.fiiFrom(target), true);
+            lab.engine.settlementSource(com.autotrade.lab.Lab.settlementFrom(db, target));
+            HikariDataSource ownDb = labDb;
+            QueueFeed labFeed = new QueueFeed(feedName + "+lab", QueueFeed.Overflow.FAIL, 200_000, false);
+            Thread.ofPlatform().name("lab-" + session).start(() -> {
+                try {
+                    labFeed.run(lab.engine);
+                } catch (Exception e) {
+                    log.warn("lab {} stopped: {}", session, e.toString());
+                } finally {
+                    labFeed.release();
+                    try {
+                        lab.engine.finish(false);           // a restart or stop mid-day settles nothing
+                    } catch (RuntimeException e) {
+                        log.warn("lab {} day end failed: {}", session, e.toString());
+                    } finally {
+                        if (ownDb != null) {
+                            ownDb.close();
+                        }
+                    }
+                }
+            });
+            log.info("lab {}: PAPER lab on ({} arms, run {}, {})", session, cfg.arms.size(), store.runId(),
+                    cfg.file.sourceName());
+            return labFeed;
+        } catch (RuntimeException e) {
+            log.warn("lab {} not started: {}", session, e.toString());
+            if (labDb != null) {
+                labDb.close();
+            }
+            return null;
+        }
+    }
+
+    /** A 2-connection pool on the same database for the live lab; null when the target is not a Hikari pool. */
+    private HikariDataSource labPool() {
+        if (!(target instanceof HikariDataSource main)) {
+            return null;
+        }
+        com.zaxxer.hikari.HikariConfig config = new com.zaxxer.hikari.HikariConfig();
+        config.setJdbcUrl(main.getJdbcUrl());
+        config.setUsername(main.getUsername());
+        config.setPassword(main.getPassword());
+        config.setMaximumPoolSize(2);
+        config.setPoolName("lab");
+        return new HikariDataSource(config);
+    }
+
+    private HikariDataSource labStoreDb;
+
+    private String labDbUrl() {
+        return context.getEnvironment().getProperty("autotrade.lab.db-url", "");
+    }
+
+    /**
+     * Where the lab keeps its runs, structures, events and state. With {@code autotrade.lab.db-url} set (a separate
+     * database on the same server, e.g. jdbc:postgresql://postgres:5432/autotrade_lab), that database, migrated here by
+     * Flyway on first use; never the trading database: a URL equal to the trading one is refused. Without it, the
+     * trading database (its lab schema must then exist).
+     */
+    private synchronized javax.sql.DataSource labDb() {
+        String url = labDbUrl();
+        if (url.isBlank()) {
+            return target;
+        }
+        if (labStoreDb == null) {
+            if (!(target instanceof HikariDataSource main)) {
+                throw new IllegalStateException("autotrade.lab.db-url needs a Hikari trading pool for its credentials");
+            }
+            if (url.equals(main.getJdbcUrl())) {
+                throw new IllegalStateException("autotrade.lab.db-url is the trading database; the lab migrates its "
+                        + "own database and must never run Flyway on the trading one");
+            }
+            com.zaxxer.hikari.HikariConfig config = new com.zaxxer.hikari.HikariConfig();
+            config.setJdbcUrl(url);
+            config.setUsername(main.getUsername());
+            config.setPassword(main.getPassword());
+            config.setMaximumPoolSize(2);
+            config.setPoolName("lab-db");
+            labStoreDb = new HikariDataSource(config);
+            var result = org.flywaydb.core.Flyway.configure().dataSource(labStoreDb).locations("classpath:db/migration")
+                    .load().migrate();
+            log.info("lab database {}: schema at {} ({} migrations applied now)", url, result.targetSchemaVersion,
+                    result.migrationsExecuted);
+        }
+        return labStoreDb;
+    }
+
+    /**
+     * --mode=lab-forward: the lab's forward record. Each finished session from the day after the run's last one (or
+     * --from on the first night) to --to (default today) is replayed from the own capture into one continuing LIVE
+     * run in the lab database, restored from its saved state; positions carry from night to night. Today is taken
+     * only after 15:50 IST (the capture is complete). Refused while the live lab tee is on (both would write one run).
+     */
+    private int labForward(LocalDate fromArg, LocalDate to, String labFile, String fspFile) {
+        if (context.getEnvironment().getProperty("autotrade.lab.enabled", Boolean.class, false)) {
+            log.error("lab-forward: the live lab (autotrade.lab.enabled) is on; it already keeps the forward record");
+            return 2;
+        }
+        java.time.ZonedDateTime nowIst = java.time.ZonedDateTime.now(MarketTime.IST);
+        LocalDate today = nowIst.toLocalDate();
+        if (!to.isBefore(today) && nowIst.toLocalTime().isBefore(LocalTime.of(15, 50))) {
+            to = today.minusDays(1);                          // today's capture is not complete yet
+        }
+        TradingProperties.Trading t = properties.trading();
+        com.autotrade.features.config.ExchangeFiles exchange = com.autotrade.features.config.ExchangeFiles.load(t.exchangeFile());
+        com.autotrade.lab.LabConfig cfg = com.autotrade.lab.LabConfig.load(Path.of(labFile));
+        javax.sql.DataSource db = labDb();
+        if (!fspFile.isBlank()) {
+            // the exchange settlement prices the nightly bhavcopy fetch keeps (und,expiry,price,source), loaded before
+            // the run so a CAS 2.0 expiry waiting in SETTLEMENT_PENDING settles at the next session start
+            try {
+                int n = 0;
+                for (String line : java.nio.file.Files.readAllLines(Path.of(fspFile))) {
+                    String[] c = line.split(",", 4);
+                    if (c.length < 3 || c[0].equals("und") || c[0].isBlank()) {
+                        continue;
+                    }
+                    double px = Double.parseDouble(c[2].trim());
+                    if (px > 0) {
+                        com.autotrade.lab.JdbcLabStore.recordSettlement(db, c[0].trim(), LocalDate.parse(c[1].trim()), px,
+                                c.length > 3 ? c[3].trim() : "fsp file");
+                        n++;
+                    }
+                }
+                log.info("lab-forward: {} settlement price(s) from {}", n, fspFile);
+            } catch (java.io.IOException | RuntimeException e) {
+                log.warn("lab-forward: settlement file {} not read ({}); expiries from 7 Dec wait for it", fspFile,
+                        e.toString());
+            }
+        }
+        int other = com.autotrade.lab.JdbcLabStore.openUnderOtherLiveVersions(db, cfg.file.contentHash());
+        if (other > 0) {
+            log.warn("lab-forward: {} structure(s) open under another lab file version are not managed by this run", other);
+        }
+        com.autotrade.lab.JdbcLabStore store = new com.autotrade.lab.JdbcLabStore(db, true,
+                fromArg != null ? fromArg : to, cfg.file.sourceName(), cfg.file.contentHash(), CodeVersion.current());
+        LocalDate last = store.lastSession();
+        LocalDate from = last != null ? last.plusDays(1) : fromArg;
+        if (from == null) {
+            log.error("lab-forward: run {} has no finished session yet; give --from=YYYY-MM-DD for the first night",
+                    store.runId());
+            return 2;
+        }
+        if (from.isAfter(to)) {
+            log.info("lab-forward: run {} is up to date (last session {})", store.runId(), last);
+            return 0;
+        }
+        com.autotrade.lab.Lab lab = new com.autotrade.lab.Lab(cfg, exchange.latest(), store,
+                com.autotrade.lab.Lab.fiiFrom(target), true);
+        lab.engine.settlementSource(com.autotrade.lab.Lab.settlementFrom(db, target));
+        com.autotrade.lab.LabCalendar calendar = new com.autotrade.lab.LabCalendar(exchange.latest());
+        @SuppressWarnings("unchecked")
+        List<String> unds = (List<String>) cfg.file.get("underlyings");
+        OwnCaptureSource source = new OwnCaptureSource(target);
+        int days = 0, empty = 0;
+        for (LocalDate d = from; !d.isAfter(to); d = d.plusDays(1)) {
+            if (!calendar.isSession(d)) {
+                continue;
+            }
+            long delivered;
+            try {
+                delivered = source.replay(d, unds, lab.engine).delivered();
+            } catch (Exception e) {
+                // stop here: the watermark stays on the last finished day, so the next night starts again at d
+                log.error("lab-forward {}: {} (stopped; run {} stays at {})", d, e.toString(), store.runId(), last);
+                lab.engine.finish(false);
+                return 2;
+            }
+            if (delivered == 0) {
+                empty++;
+                store.event(java.time.Instant.now(), "LAB", "-", "NO_CAPTURE", Map.of("session", d.toString(),
+                        "why", "no own-capture events: the lab missed this session"));
+                log.warn("lab-forward {}: no captured events; the session is skipped", d);
+            } else {
+                days++;
+                log.info("lab-forward {}: {} events, {} open structures", d, delivered, lab.engine.open().size());
+            }
+            lab.engine.finish(true);                          // the day is over; the run's watermark moves to d
+            store.runEnded(d);
+            last = d;
+        }
+        log.info("lab-forward run {} ({}): {} days, {} without capture, last session {}\n{}", store.runId(),
+                cfg.file.sourceName(), days, empty, last, com.autotrade.lab.Lab.report(db, store.runId(), lab.armIds()));
+        return 0;
+    }
+
+    /** --mode=lab-replay: the lab over every captured session in from..to, one engine (positions carry across days). */
+    private int labReplay(LocalDate from, LocalDate to, String labFile, boolean memory) {
+        TradingProperties.Trading t = properties.trading();
+        com.autotrade.features.config.ExchangeFiles exchange = com.autotrade.features.config.ExchangeFiles.load(t.exchangeFile());
+        com.autotrade.lab.LabConfig cfg = com.autotrade.lab.LabConfig.load(Path.of(labFile));
+        com.autotrade.lab.LabSink sink = memory ? new com.autotrade.lab.LabSink.Memory()
+                : new com.autotrade.lab.JdbcLabStore(labDb(), false, from, cfg.file.sourceName(), cfg.file.contentHash(),
+                CodeVersion.current());
+        com.autotrade.lab.Lab lab = new com.autotrade.lab.Lab(cfg, exchange.latest(), sink,
+                com.autotrade.lab.Lab.fiiFrom(target), false);
+        lab.engine.settlementSource(memory ? com.autotrade.lab.Lab.settlementFrom(target)
+                : com.autotrade.lab.Lab.settlementFrom(labDb(), target));
+        com.autotrade.lab.LabCalendar calendar = new com.autotrade.lab.LabCalendar(exchange.latest());
+        @SuppressWarnings("unchecked")
+        List<String> unds = (List<String>) cfg.file.get("underlyings");
+        OwnCaptureSource source = new OwnCaptureSource(target);
+        int days = 0, empty = 0, failed = 0;
+        for (LocalDate d = from; !d.isAfter(to); d = d.plusDays(1)) {
+            if (!calendar.isSession(d)) {
+                continue;
+            }
+            try {
+                long delivered = source.replay(d, unds, lab.engine).delivered();
+                if (delivered == 0) {
+                    empty++;
+                    log.info("lab-replay {}: no captured events", d);
+                } else {
+                    days++;
+                    log.info("lab-replay {}: {} events, {} open structures", d, delivered, lab.engine.open().size());
+                }
+            } catch (Exception e) {
+                failed++;
+                log.warn("lab-replay {}: {}", d, e.toString());
+            }
+        }
+        lab.engine.finish();
+        String report = memory
+                ? com.autotrade.lab.LabReport.render(com.autotrade.lab.LabReport.rows(((com.autotrade.lab.LabSink.Memory) sink).structures),
+                        lab.guardStates(), lab.armIds())
+                : com.autotrade.lab.Lab.report(labDb(), ((com.autotrade.lab.JdbcLabStore) sink).runId(), lab.armIds());
+        if (sink instanceof com.autotrade.lab.LabSink.Memory m) {       // trade-by-trade files for checks
+            try {
+                Path dir = Path.of(".local", "lab");
+                java.nio.file.Files.createDirectories(dir);
+                java.nio.file.Files.writeString(dir.resolve("replay-" + from + "_" + to + "-structures.csv"),
+                        com.autotrade.lab.LabReport.csv(m.structures));
+                java.nio.file.Files.write(dir.resolve("replay-" + from + "_" + to + "-events.txt"), m.events);
+                com.autotrade.lab.LabReport.snapshotsCsv(m.snapshots, dir.resolve("replay-" + from + "_" + to
+                        + "-defence.csv"));
+            } catch (java.io.IOException e) {
+                log.warn("lab-replay: could not write the trade files: {}", e.toString());
+            }
+        }
+        log.info("lab-replay {}..{}: {} days, {} without capture, {} failed{}\n{}", from, to, days, empty, failed,
+                memory ? "" : " (run " + ((com.autotrade.lab.JdbcLabStore) sink).runId() + ")", report);
+        return failed == 0 ? 0 : 2;
     }
 
     private static String first(ApplicationArguments args, String name, String fallback) {
