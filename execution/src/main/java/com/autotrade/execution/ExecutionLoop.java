@@ -1019,9 +1019,15 @@ public final class ExecutionLoop implements AutoCloseable {
     /** The automatic choice with the trader's index lines (10 Dec 2026; null: the 25 % premium stop). */
     public ManualOrders.AutoPick manualAutoQuote(long accountId, String underlying, String side, LocalDate day,
                                                  ManualOrders.IndexLines lines) {
+        return manualAutoQuote(accountId, underlying, side, day, lines, null);
+    }
+
+    /** As above with the trader's own lots (user 10 Dec 2026; null: the automatic size). */
+    public ManualOrders.AutoPick manualAutoQuote(long accountId, String underlying, String side, LocalDate day,
+                                                 ManualOrders.IndexLines lines, Integer lots) {
         BrokerAccount account = accounts.byId(accountId).orElseThrow(() -> new IllegalArgumentException("no account "
                 + accountId));
-        return manual().autoPick(account, underlying, side, day, lines);
+        return manual().autoPick(account, underlying, side, day, lines, lots);
     }
 
     /**
@@ -1046,10 +1052,17 @@ public final class ExecutionLoop implements AutoCloseable {
     /** As above with the trader's index lines (10 Dec 2026; null: the 25 % premium stop). */
     public ManualOrders.Placed manualAutoBuy(long accountId, String underlying, String side, String expectedSymbol, int lots,
                                              String actor, LocalDate day, ManualOrders.IndexLines lines) {
+        return manualAutoBuy(accountId, underlying, side, expectedSymbol, lots, actor, day, lines, false);
+    }
+
+    /** As above; {@code ownLots}: the lots are the trader's own (user 10 Dec 2026), not cut to the automatic size. */
+    public ManualOrders.Placed manualAutoBuy(long accountId, String underlying, String side, String expectedSymbol, int lots,
+                                             String actor, LocalDate day, ManualOrders.IndexLines lines, boolean ownLots) {
         BrokerAccount account = accounts.byId(accountId).orElseThrow(() -> new IllegalArgumentException("no account "
                 + accountId));
         liveManualGate(account, day);
-        return manual().buyAuto(account, manualGroup(account), underlying, side, expectedSymbol, lots, actor, day, lines);
+        return manual().buyAuto(account, manualGroup(account), underlying, side, expectedSymbol, lots, actor, day, lines,
+                ownLots);
     }
 
     /**

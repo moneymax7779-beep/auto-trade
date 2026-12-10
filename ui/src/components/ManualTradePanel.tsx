@@ -72,6 +72,10 @@ interface ManualQuote {
   // the automatic choice (user 1 Dec 2026: "I just click on buy ce / pe - you just have to decide and trade based on
   // the best"): the strike nearest the target delta among ATM±2, the lots from the risk budget
   lots: number;
+  /** user 10 Dec 2026: the automatic size, beside the trader's own lots when {@code ownLots} */
+  autoLots?: number;
+  ownLots?: boolean;
+  maxLots?: number;
   quantity: number;
   cost: number;
   riskPerLot: number;
@@ -119,6 +123,14 @@ interface ManualDetail extends ManualAccount {
 }
 
 const INDICES = ["NIFTY", "SENSEX"] as const;
+/** The most lots one manual buy takes (ManualOrders.MAX_LOTS). */
+const MAX_LOTS = 10;
+/** The trader's own lots as typed (user 10 Dec 2026): null = the automatic size (empty), NaN = not a size. */
+const parseLots = (t: string) => {
+  if (!t.trim()) return null;
+  const n = Number(t);
+  return Number.isInteger(n) && n >= 1 && n <= MAX_LOTS ? n : NaN;
+};
 
 /** Where a card's index lines came from: the chart's drawn ticket, typed on the card, or none (the 25 % stop). */
 type LinesFrom = "chart" | "typed" | null;
@@ -173,7 +185,8 @@ export function useManualTradeShown() {
 }
 
 /** What the buttons do, said once (the line keeps it in the label's tooltip). */
-const HOW = "you pick CE or PE; the strike (delta ≈ 0.55, nearest expiry) and the lots are chosen for you. With an index "
+const HOW = "you pick CE or PE; the strike (delta ≈ 0.55, nearest expiry) and the lots are chosen for you, or type your own "
+  + "lots (1 to " + MAX_LOTS + ") in Lots. With an index "
   + "stop line (drawn on the chart or typed on the card) the position is sold when the index reaches it and the size "
   + "keeps the loss there within about 2 % of capital, with a wider broker stop under it; without one, a 25 % broker stop. You exit";
 
@@ -243,7 +256,10 @@ function ManualAccountView({ accountId, index, compact, picker, draft = null }: 
   // review 16 Nov 2026: the card keeps the account's mode and the quote's time from when it opened; a mode changed since
   // (another tab switched the account LIVE) or a quote over QUOTE_FRESH_MS old needs a new BUY click, never this card
   const [confirm, setConfirm] = useState<{ kind: "BUY"; side: "CE" | "PE"; quote: ManualQuote; mode: string; at: number;
-    lines: ManualLines | null; from: LinesFrom } | { kind: "EXIT" } | null>(null);
+    lines: ManualLines | null; from: LinesFrom; want: number | null } | { kind: "EXIT" } | null>(null);
+  // the trader's own lots (user 10 Dec 2026: "allow me to enter or select number of lots"); empty = the automatic size
+  const [lotsIn, setLotsIn] = useState("");
+  const want = parseLots(lotsIn);
   // the card's index-line inputs (10 Dec 2026), filled from its lines when it opens
   const [stopIn, setStopIn] = useState("");
   const [targetIn, setTargetIn] = useState("");
@@ -254,24 +270,25 @@ function ManualAccountView({ accountId, index, compact, picker, draft = null }: 
     client.invalidateQueries({ queryKey: ["manual-accounts"] });
   };
   const quote = useMutation({
-    mutationFn: (v: { side: "CE" | "PE"; mode: string; lines: ManualLines | null; from: LinesFrom }) => get<ManualQuote>(
-      `/api/execution/accounts/${accountId}/manual/auto-quote?underlying=${index}&side=${v.side}${linesQuery(v.lines)}`),
+    mutationFn: (v: { side: "CE" | "PE"; mode: string; lines: ManualLines | null; from: LinesFrom; want: number | null }) =>
+      get<ManualQuote>(`/api/execution/accounts/${accountId}/manual/auto-quote?underlying=${index}&side=${v.side}`
+        + `${linesQuery(v.lines)}${v.want != null ? `&lots=${v.want}` : ""}`),
     onSuccess: (q, v) => {
-      setConfirm({ kind: "BUY", side: v.side, quote: q, mode: v.mode, at: Date.now(), lines: v.lines, from: v.from });
+      setConfirm({ kind: "BUY", side: v.side, quote: q, mode: v.mode, at: Date.now(), lines: v.lines, from: v.from, want: v.want });
       setStopIn(v.lines ? String(v.lines.stop) : "");
       setTargetIn(v.lines?.target != null ? String(v.lines.target) : "");
     },
   });
   const buy = useMutation({
     mutationFn: (v: { underlying: string; side: string; symbol: string; lots: number; asked: number; live: boolean;
-      lines: ManualLines | null }) => postJson<{ intentId: number;
+      lines: ManualLines | null; own: boolean }) => postJson<{ intentId: number;
       symbol: string; quantity: number }>(`/api/execution/accounts/${accountId}/manual/buy`,
-      { underlying: v.underlying, side: v.side, symbol: v.symbol, lots: v.lots, confirm: v.live ? "BUY LIVE" : "BUY",
+      { underlying: v.underlying, side: v.side, symbol: v.symbol, lots: v.lots, ...(v.own ? { ownLots: true } : {}), confirm: v.live ? "BUY LIVE" : "BUY",
         ...(v.lines ? { stop: v.lines.stop, ...(v.lines.target != null ? { target: v.lines.target } : {}) } : {}) }),
     onSuccess: (r, v) => {
       const asked = v.asked;
       setNote(`Buy of ${r.quantity} ${r.symbol} sent to the account's order path`
-        + (r.quantity < asked ? ` (fewer than the ${asked} shown: the risk now allows less)` : "")
+        + (r.quantity < asked ? ` (fewer than the ${asked} shown: ${v.own ? "the cash, the book or the loss room now allow less" : "the risk now allows less"})` : "")
         + ". The account's own checks may still cut it to fit its stop-risk room.");
       setConfirm(null);
     },
@@ -294,6 +311,15 @@ function ManualAccountView({ accountId, index, compact, picker, draft = null }: 
     }, Math.max(0, armedAt + QUOTE_FRESH_MS - Date.now()));
     return () => clearTimeout(t);
   }, [armedAt]);
+  // the Lots box changed while a BUY card is open (user 10 Dec 2026): a fresh quote with them after a short pause; until it
+  // comes the card's button is not armed (armed() compares the card's lots with the box), so it never buys the old size
+  const openSide = confirm?.kind === "BUY" ? confirm.side : null;
+  useEffect(() => {
+    if (confirm?.kind !== "BUY" || confirm.want === want || (want != null && Number.isNaN(want))) return;
+    const c = confirm;
+    const t = setTimeout(() => quote.mutate({ side: c.side, mode: c.mode, lines: c.lines, from: c.from, want }), 350);
+    return () => clearTimeout(t);
+  }, [want, openSide]);
   const exit = useMutation({
     mutationFn: () => postJson<{ result: string[] }>(`/api/execution/accounts/${accountId}/manual/exit`,
       { underlying: index, confirm: "EXIT" }),
@@ -309,7 +335,7 @@ function ManualAccountView({ accountId, index, compact, picker, draft = null }: 
   const pending = a.orders.some((o) => o.underlying === index && working(o));
   const buyBlocked = !a.canBuy ? "your role cannot buy on this account" : a.blocked ? a.blocked : live && a.liveBlocked ? `LIVE buy blocked: ${a.liveBlocked}`
     : a.killSwitch ? `kill switch engaged: ${a.killSwitch}` : openHere.length > 0 ? `holds ${openHere[0].symbol}: EXIT it first`
-    : pending ? "a buy is still working" : null;
+    : pending ? "a buy is still working" : want != null && Number.isNaN(want) ? `lots: a whole number from 1 to ${MAX_LOTS}, or empty for the automatic size` : null;
   const busy = quote.isPending || buy.isPending || exit.isPending;
 
   const line = picker !== undefined;
@@ -320,7 +346,7 @@ function ManualAccountView({ accountId, index, compact, picker, draft = null }: 
   // a phone's line (review 7 Dec 2026): the badge and the three buttons on the first row, the rest under them
   const first = line ? "order-1 sm:order-none" : "";
   // the card this side's button would buy now (user 8 Dec 2026: a second click on the same button places it)
-  const armed = (side: "CE" | "PE") => (confirm?.kind === "BUY" && confirm.side === side ? confirm : null);
+  const armed = (side: "CE" | "PE") => (confirm?.kind === "BUY" && confirm.side === side && confirm.want === want ? confirm : null);
   const tap = (side: "CE" | "PE") => {
     const c = armed(side);
     if (!c) {                                                     // first click (or the other side): show what it buys
@@ -329,7 +355,7 @@ function ManualAccountView({ accountId, index, compact, picker, draft = null }: 
       buy.reset();
       // 10 Dec 2026: the chart's drawn ticket of this side gives the card its index stop and target
       const drawn = draft && draft.side === side && draft.stop > 0 ? { stop: draft.stop, target: draft.target > 0 ? draft.target : null } : null;
-      quote.mutate({ side, mode: a.mode, lines: drawn, from: drawn ? "chart" : null });
+      quote.mutate({ side, mode: a.mode, lines: drawn, from: drawn ? "chart" : null, want });
       return;
     }
     const age = Date.now() - c.at;
@@ -338,16 +364,16 @@ function ManualAccountView({ accountId, index, compact, picker, draft = null }: 
       setNote(`Not bought: ${a.name} changed from ${c.mode} to ${a.mode} since the card opened. Here is a fresh one: click again to buy.`);
       setConfirm(null);
       buy.reset();
-      quote.mutate({ side, mode: a.mode, lines: c.lines, from: c.from });
+      quote.mutate({ side, mode: a.mode, lines: c.lines, from: c.from, want: c.want });
     } else if (age > QUOTE_FRESH_MS) {
       setNote(`Not bought: the price shown was over ${QUOTE_FRESH_MS / 1000} s old. Here is a fresh one: click again to buy.`);
       setConfirm(null);
       buy.reset();
-      quote.mutate({ side, mode: a.mode, lines: c.lines, from: c.from });
+      quote.mutate({ side, mode: a.mode, lines: c.lines, from: c.from, want: c.want });
     } else {
       setNote(null);
       buy.mutate({ underlying: c.quote.underlying, side: c.side, symbol: c.quote.symbol, lots: c.quote.lots,
-        asked: c.quote.quantity, live: c.mode === "LIVE", lines: c.lines });
+        asked: c.quote.quantity, live: c.mode === "LIVE", lines: c.lines, own: c.want != null });
     }
   };
   const buyLabel = (side: "CE" | "PE") => {
@@ -372,13 +398,25 @@ function ManualAccountView({ accountId, index, compact, picker, draft = null }: 
     }
     setNote(null);
     buy.reset();
-    quote.mutate({ side: confirm.side, mode: a.mode, lines, from: lines ? "typed" : null });
+    quote.mutate({ side: confirm.side, mode: a.mode, lines, from: lines ? "typed" : null, want });
   };
   // review 8 Dec 2026: a held Enter repeats clicks; a repeat must never be the second click of a LIVE order
   const noRepeat = (e: KeyboardEvent) => { if (e.repeat) e.preventDefault(); };
   const ring = (side: "CE" | "PE") => (armedHere(side) ? " ring-2 ring-amber-400 ring-offset-1 ring-offset-bg" : "");
+  // the Lots box (user 10 Dec 2026): empty = the automatic size; the arrows step 1..MAX_LOTS, or type a number
+  const lotsBox = (
+    // a phone's line puts it on the second row with the account (the first keeps the badge and the three buttons)
+    <label className={`${line ? "order-3 sm:order-none" : ""} flex shrink-0 items-center gap-1 text-xs text-muted`}
+      title={`Lots to buy: 1 to ${MAX_LOTS}, or empty for the automatic size (the loss at the stop within about 2 % of capital)`}>
+      Lots
+      <input aria-label="Lots" type="number" inputMode="numeric" min={1} max={MAX_LOTS} step={1} placeholder="auto"
+        value={lotsIn} onChange={(e) => setLotsIn(e.target.value)} disabled={buy.isPending}
+        className={`w-16 rounded border bg-bg px-1.5 py-0.5 text-sm text-text ${want != null && Number.isNaN(want) ? "border-down" : "border-line"}`} />
+    </label>
+  );
   const buttons = (
     <>
+      {lotsBox}
       <button className={`${b} ${first} border-emerald-600 bg-emerald-600 text-white hover:bg-emerald-700${ring("CE")}`} disabled={busy || !!buyBlocked}
         data-armed={armedHere("CE") ? "" : undefined} onKeyDown={noRepeat} onClick={() => tap("CE")}>{buyLabel("CE")}</button>
       <button className={`${b} ${first} border-rose-600 bg-rose-600 text-white hover:bg-rose-700${ring("PE")}`} disabled={busy || !!buyBlocked}
@@ -658,7 +696,8 @@ function CardSummary({ q, side, account, mode, broker, live }: { q: ManualQuote;
   const parts: ReactNode[] = [
     <b key="c">{q.strike.toLocaleString("en-IN")} {side}</b>,
     <span key="d">Δ{q.delta == null ? "–" : Math.abs(q.delta).toFixed(2)}</span>,
-    <b key="l">{q.lots} lot{q.lots === 1 ? "" : "s"}</b>,
+    <b key="l">{q.lots} lot{q.lots === 1 ? "" : "s"}{q.ownLots
+      ? <span className="font-normal text-muted"> (yours{q.autoLots != null && q.autoLots !== q.lots ? `; auto ${q.autoLots}` : ""})</span> : null}</b>,
     <span key="p">{rupees(q.cost)} @ {px(q.ask)}</span>,
   ];
   const share = [q.capital > 0 ? `${(100 * loss / q.capital).toFixed(1)} % of capital` : null,

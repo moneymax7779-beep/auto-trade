@@ -437,7 +437,13 @@ class ExecutionService implements DisposableBean {
 
     com.autotrade.execution.ManualOrders.AutoPick manualAutoQuote(long accountId, String underlying, String side,
                                                                   com.autotrade.execution.ManualOrders.IndexLines lines) {
-        return started().manualAutoQuote(accountId, underlying, side, day(), lines);
+        return manualAutoQuote(accountId, underlying, side, lines, null);
+    }
+
+    com.autotrade.execution.ManualOrders.AutoPick manualAutoQuote(long accountId, String underlying, String side,
+                                                                  com.autotrade.execution.ManualOrders.IndexLines lines,
+                                                                  Integer lots) {
+        return started().manualAutoQuote(accountId, underlying, side, day(), lines, lots);
     }
 
     com.autotrade.execution.ManualOrders.Placed manualAutoBuy(long accountId, String underlying, String side, String symbol,
@@ -448,7 +454,14 @@ class ExecutionService implements DisposableBean {
     com.autotrade.execution.ManualOrders.Placed manualAutoBuy(long accountId, String underlying, String side, String symbol,
                                                               int lots, String actor,
                                                               com.autotrade.execution.ManualOrders.IndexLines lines) {
-        return started().manualAutoBuy(accountId, underlying, side, symbol, lots, actor, day(), lines);
+        return manualAutoBuy(accountId, underlying, side, symbol, lots, actor, lines, false);
+    }
+
+    com.autotrade.execution.ManualOrders.Placed manualAutoBuy(long accountId, String underlying, String side, String symbol,
+                                                              int lots, String actor,
+                                                              com.autotrade.execution.ManualOrders.IndexLines lines,
+                                                              boolean ownLots) {
+        return started().manualAutoBuy(accountId, underlying, side, symbol, lots, actor, day(), lines, ownLots);
     }
 
     com.autotrade.execution.ManualOrders.Placed manualBuy(long accountId, String underlying, String side, String symbol,

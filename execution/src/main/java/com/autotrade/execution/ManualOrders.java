@@ -262,7 +262,7 @@ public final class ManualOrders {
      */
     public record AutoPick(Pick pick, Map<Long, Greeks> greeks, int lots, double riskPerLot, double riskBudget,
                            double riskPct, double capital, String sizing, List<String> warnings, Plan plan,
-                           Double lossRoom) {
+                           Double lossRoom, int autoLots, boolean ownLots) {
 
         public Greeks chosenGreeks() {
             return greeks.getOrDefault(pick.chosen().token(), Greeks.NONE);
@@ -384,12 +384,33 @@ public final class ManualOrders {
     }
 
     /**
-     * As above. With {@code lines} (user 10 Dec 2026) the size is budgeted on the loss at the index stop (its move by the
-     * contract's delta, plus the spread paid), and the broker stop under it ({@link #backstopPct}) is what the account's
-     * stop-risk room is checked against; without them, the 25 % broker stop is both.
+     * As above with the trader's own lots (user 10 Dec 2026: "Manual trading should allow me to enter or select number of
+     * lots"; null: the automatic size): see {@link #autoPick(BrokerAccount, String, String, LocalDate, String, IndexLines,
+     * Integer)}.
      */
+    public AutoPick autoPick(BrokerAccount account, String underlying, String side, LocalDate day, IndexLines lines,
+                             Integer lots) {
+        return autoPick(account, underlying, side, day, null, lines, lots);
+    }
+
     AutoPick autoPick(BrokerAccount account, String underlying, String side, LocalDate day, String confirmed,
                       IndexLines lines) {
+        return autoPick(account, underlying, side, day, confirmed, lines, null);
+    }
+
+    /**
+     * As above. With {@code lines} (user 10 Dec 2026) the size is budgeted on the loss at the index stop (its move by the
+     * contract's delta, plus the spread paid), and the broker stop under it ({@link #backstopPct}) is what the account's
+     * stop-risk room is checked against; without them, the 25 % broker stop is both. {@code want} (user 10 Dec 2026;
+     * null: the automatic size) is the trader's own lots, 1 to {@link #MAX_LOTS}: bought as asked within what can be
+     * bought at all (the cash and the lots offered at the ask, {@link #capLots}) and the account's stop-risk room, never
+     * cut to the risk budget; a size over the budget is said in the warnings.
+     */
+    AutoPick autoPick(BrokerAccount account, String underlying, String side, LocalDate day, String confirmed,
+                      IndexLines lines, Integer want) {
+        if (want != null && (want < 1 || want > MAX_LOTS)) {
+            throw new IllegalArgumentException("lots: 1 to " + MAX_LOTS);
+        }
         String u = checkUnderlying(underlying);
         String s = checkSide(side);
         Map<Long, String> held = held(account.id());
@@ -479,10 +500,23 @@ public final class ManualOrders {
                     : String.format("one lot of %s costs %.0f, over 90 %% of %s's capital %.0f: nothing bought",
                     best.symbol(), lotCost, account.displayName(), capital));
         }
-        if (riskPerLot > budget) {
+        List<String> warnings = new ArrayList<>();
+        int autoLots = lots;
+        if (want != null) {
+            int cap = capLots(lotCost, cash, best.askQuantity(), best.lotSize());
+            lots = Math.min(want, cap);
+            sizing = want <= cap ? String.format("your %d lot(s) (the automatic size would be %d)", want, autoLots)
+                    : String.format("your %d lots cut to %d: %s", want, cap, cap >= MAX_LOTS ? MAX_LOTS + " lots at most"
+                    : Math.floor(0.9 * cash / lotCost) <= cap ? "what the " + (funds != null ? "broker's usable funds" : "capital")
+                    + " can pay for" : "the lots offered at the ask");
+            if (lots * riskPerLot > budget) {
+                warnings.add(String.format("%d lot(s) lose about Rs %,.0f at the %s: over the Rs %,.0f (%s %% of the "
+                        + "capital) that the automatic size of %d lot(s) keeps to", lots, lots * riskPerLot,
+                        checked == null ? "broker stop" : "index stop", budget, riskPct, autoLots));
+            }
+        } else if (riskPerLot > budget) {
             sizing += String.format(" (one lot risks %.0f, over the %.0f budget: one lot, the least)", riskPerLot, budget);
         }
-        List<String> warnings = new ArrayList<>();
         Double lossRoom = null;                                        // what is left of the day's stop-risk room
         if (risk != null) {
             StopRoom room = stopRoom(account, risk, capital, day);
@@ -540,7 +574,7 @@ public final class ManualOrders {
                     reward);
         }
         return new AutoPick(pick, greeks, lots, riskPerLot, budget, riskPct, capital, sizing, List.copyOf(warnings), plan,
-                lossRoom);
+                lossRoom, autoLots, want != null);
     }
 
     /** The tightest broker stop a buy is fitted to: the file's floor, with index lines never inside the line's own move. */
@@ -683,6 +717,16 @@ public final class ManualOrders {
         return Math.max(1, Math.min(MAX_LOTS, Math.min(byRisk, Math.min(byCash, byBook))));
     }
 
+    /**
+     * The most lots that can be bought at all (user 10 Dec 2026, the trader's own lots): within 90 % of {@code cash}, the
+     * lots offered at the ask and {@link #MAX_LOTS}; at least 1 (the caller has checked one lot is payable).
+     */
+    static int capLots(double lotCost, double cash, long askQuantity, int lotSize) {
+        long byCash = (long) Math.floor(0.9 * cash / lotCost);
+        long byBook = askQuantity / Math.max(1, lotSize);
+        return (int) Math.max(1, Math.min(MAX_LOTS, Math.min(byCash, byBook)));
+    }
+
     /** How far a delta is from {@link #TARGET_DELTA}, to 0.01: deltas closer than that are a tie (the spread decides). */
     static double deltaGap(double delta) {
         return Math.round(Math.abs(Math.abs(delta) - TARGET_DELTA) * 100) / 100.0;
@@ -714,7 +758,16 @@ public final class ManualOrders {
      */
     public Placed buyAuto(BrokerAccount account, long copyGroupId, String underlying, String side, String expectedSymbol,
                           int confirmedLots, String actor, LocalDate day, IndexLines lines) {
-        AutoPick auto = autoPick(account, underlying, side, day, expectedSymbol, lines);
+        return buyAuto(account, copyGroupId, underlying, side, expectedSymbol, confirmedLots, actor, day, lines, false);
+    }
+
+    /**
+     * As above; {@code ownLots} (user 10 Dec 2026): {@code confirmedLots} are the trader's own, so the choice is re-made
+     * with them ({@link #autoPick} with {@code want}) rather than cut to the automatic size.
+     */
+    public Placed buyAuto(BrokerAccount account, long copyGroupId, String underlying, String side, String expectedSymbol,
+                          int confirmedLots, String actor, LocalDate day, IndexLines lines, boolean ownLots) {
+        AutoPick auto = autoPick(account, underlying, side, day, expectedSymbol, lines, ownLots ? confirmedLots : null);
         int lots = Math.max(1, Math.min(confirmedLots, auto.lots()));
         String s = side == null ? "" : side.trim().toUpperCase(java.util.Locale.ROOT);
         Plan plan = auto.plan();
@@ -734,7 +787,7 @@ public final class ManualOrders {
         }
         Placed placed = buy(account, copyGroupId, underlying, side, expectedSymbol, actor, day, lots, plan.brokerStopPct(),
                 "manual BUY " + s + " (auto: delta " + round(Math.abs(auto.chosenGreeks().delta())) + ", " + lots
-                        + " lot(s)" + linesNote + ") by " + actor, "MANUAL:" + account.id() + ":" + UUID.randomUUID(),
+                        + (auto.ownLots() ? " lot(s), the trader's" : " lot(s)") + linesNote + ") by " + actor, "MANUAL:" + account.id() + ":" + UUID.randomUUID(),
                 auto.pick(), extra);
         try {
             new ManualJournal(dataSource).record(account, placed, auto, lots, actor, day, clock.instant());

@@ -106,11 +106,12 @@ class ManualTradeController {
     Map<String, Object> autoQuote(@RequestHeader(value = Access.HEADER, required = false) String subject,
                                   @PathVariable long id, @RequestParam String underlying, @RequestParam String side,
                                   @RequestParam(required = false) Double stop,
-                                  @RequestParam(required = false) Double target) {
+                                  @RequestParam(required = false) Double target,
+                                  @RequestParam(required = false) Integer lots) {
         Access.User user = access.user(subject);
         BrokerAccount a = account(user, id, false);
         try {
-            return auto(service.manualAutoQuote(a.id(), underlying, side, lines(stop, target)));
+            return auto(service.manualAutoQuote(a.id(), underlying, side, lines(stop, target), lots));
         } catch (IllegalArgumentException e) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, e.getMessage());
         }
@@ -118,17 +119,23 @@ class ManualTradeController {
 
     /**
      * {@code lots}: the lots the trader confirmed (the automatic choice's; null = 1); {@code stop}, {@code target}: the
-     * trader's index lines (null stop: the 25 % premium stop).
+     * trader's index lines (null stop: the 25 % premium stop); {@code ownLots} true (user 10 Dec 2026): {@code lots} are
+     * the trader's own choice, bought as asked within what can be bought, not cut to the automatic size.
      */
-    record Buy(String underlying, String side, String symbol, String confirm, Integer lots, Double stop, Double target) {
+    record Buy(String underlying, String side, String symbol, String confirm, Integer lots, Double stop, Double target,
+               Boolean ownLots) {
 
         /** Without lots: one lot. */
         Buy(String underlying, String side, String symbol, String confirm) {
-            this(underlying, side, symbol, confirm, null, null, null);
+            this(underlying, side, symbol, confirm, null, null, null, null);
         }
 
         Buy(String underlying, String side, String symbol, String confirm, Integer lots) {
-            this(underlying, side, symbol, confirm, lots, null, null);
+            this(underlying, side, symbol, confirm, lots, null, null, null);
+        }
+
+        Buy(String underlying, String side, String symbol, String confirm, Integer lots, Double stop, Double target) {
+            this(underlying, side, symbol, confirm, lots, stop, target, null);
         }
     }
 
@@ -152,7 +159,8 @@ class ManualTradeController {
         Access.require(expected.equals(b.confirm()), "confirm with \"" + expected + "\"");
         try {
             ManualOrders.Placed placed = service.manualAutoBuy(a.id(), b.underlying(), b.side(), b.symbol(),
-                    b.lots() == null ? 1 : b.lots(), user.subject(), lines(b.stop(), b.target()));
+                    b.lots() == null ? 1 : b.lots(), user.subject(), lines(b.stop(), b.target()),
+                    Boolean.TRUE.equals(b.ownLots()));
             Map<String, Object> out = new LinkedHashMap<>();
             out.put("account", a.displayName());
             out.put("mode", placed.mode());
@@ -306,6 +314,9 @@ class ManualTradeController {
         Map<String, Object> out = pick(a.pick());
         ManualOrders.Greeks g = a.chosenGreeks();
         out.put("lots", a.lots());
+        out.put("autoLots", a.autoLots());                    // user 10 Dec 2026: the automatic size beside the trader's own
+        out.put("ownLots", a.ownLots());
+        out.put("maxLots", ManualOrders.MAX_LOTS);
         out.put("quantity", (long) a.lots() * a.pick().chosen().lotSize());
         out.put("cost", Math.round(a.lots() * a.pick().chosen().ask() * a.pick().chosen().lotSize()));
         out.put("riskPerLot", Math.round(a.riskPerLot()));

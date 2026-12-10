@@ -266,6 +266,54 @@ test.describe("desktop", () => {
     expect(errors).toEqual([]);
   });
 
+  // user 10 Dec 2026: "Manual trading should allow me to enter or select number of lots"
+  test("lots typed in the Lots box are quoted and bought as the trader's own; a change re-prices an open card", async ({ page }) => {
+    const errors = await mock(page, { manual: "paper" });
+    const quotes: string[] = [], buys: unknown[] = [];
+    await page.route("**/api/execution/accounts/5/manual/auto-quote**", (r) => {
+      const u = new URL(r.request().url());
+      quotes.push(u.search);
+      const own = u.searchParams.get("lots");
+      const n = own ? Number(own) : 2;
+      return r.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ ...QUOTE, lots: n,
+        quantity: 65 * n, autoLots: 2, ownLots: own != null, maxLots: 10,
+        warnings: n > 2 ? [`${n} lot(s) lose about Rs ${(1950 * n).toLocaleString("en-IN")} at the broker stop: over the Rs 4,000 (2.0 % of the capital) that the automatic size of 2 lot(s) keeps to`] : [] }) });
+    });
+    page.on("request", (r) => { if (r.method() === "POST" && r.url().endsWith("/manual/buy")) buys.push(r.postDataJSON()); });
+    await page.goto("/index/NIFTY");
+    const line = page.getByRole("region", { name: "Manual trade · NIFTY" });
+    const lots = line.getByLabel("Lots");
+    await expect(lots).toHaveAttribute("placeholder", "auto");
+    await lots.fill("4");
+    await line.getByRole("button", { name: "BUY NIFTY CE" }).click();
+    await expect.poll(() => quotes.at(-1)).toContain("lots=4");
+    await expect(line.getByRole("button", { name: "BUY 4 lots 25600 CE" })).toBeVisible();
+    await expect(line).toContainText("(yours; auto 2)");
+    await expect(line).toContainText("over the Rs 4,000");
+    // a change while the card is open: the button is not armed with the old size, a fresh quote arms the new one
+    await lots.fill("3");
+    await expect(line.getByRole("button", { name: "BUY 4 lots 25600 CE" })).toHaveCount(0);
+    await expect.poll(() => quotes.at(-1)).toContain("lots=3");
+    const armed = line.getByRole("button", { name: "BUY 3 lots 25600 CE" });
+    await expect(armed).toBeVisible();
+    await line.screenshot({ path: "e2e-out/cockpit_manual_own_lots.png" });
+    await page.waitForTimeout(600);
+    await armed.click();
+    await expect.poll(() => buys.length).toBe(1);
+    expect(buys[0]).toEqual({ underlying: "NIFTY", side: "CE", symbol: "NIFTY 25600 CE 08 DEC 26", lots: 3, ownLots: true,
+      confirm: "BUY" });
+    // not a size: the buttons say why and buy nothing
+    await lots.fill("12");
+    await expect(line.getByRole("button", { name: "BUY NIFTY CE" })).toBeDisabled();
+    await expect(line).toContainText("lots: a whole number from 1 to 10");
+    // empty again: the automatic size, no lots in the quote
+    await lots.fill("");
+    await line.getByRole("button", { name: "BUY NIFTY PE" }).click();
+    await expect.poll(() => quotes.length).toBeGreaterThanOrEqual(3);
+    expect(quotes.at(-1)).not.toContain("lots=");
+    expect(errors).toEqual([]);
+  });
+
   test("a refused buy disarms the button: the next click shows a fresh price and never re-sends the refused buy", async ({ page }) => {
     const errors = await mock(page, { manual: "paper" });
     let buys = 0, quotes = 0;

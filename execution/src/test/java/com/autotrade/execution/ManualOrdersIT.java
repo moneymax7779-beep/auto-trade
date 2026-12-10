@@ -434,6 +434,50 @@ class ManualOrdersIT {
     }
 
     /**
+     * User 10 Dec 2026 ("Manual trading should allow me to enter or select number of lots"): the trader's own lots are
+     * quoted and bought as asked, over the automatic size, with the risk budget said as a warning, not a cut.
+     */
+    @Test
+    void theTradersOwnLotsAreQuotedAndBoughtAsAsked() {
+        Setup s = setup(BrokerType.PAPER, TradeMode.PAPER, V3);
+        ManualOrders.AutoPick auto = manual().autoPick(s.account(), "NIFTY", "CE", DAY);
+        assertThat(auto.ownLots()).isFalse();
+        assertThat(auto.autoLots()).isEqualTo(auto.lots());
+        int want = auto.lots() + 2;
+        ManualOrders.AutoPick own = manual().autoPick(s.account(), "NIFTY", "CE", DAY, null, want);
+        assertThat(own.ownLots()).isTrue();
+        assertThat(own.lots()).as("as asked, not the automatic %d", auto.lots()).isEqualTo(want);
+        assertThat(own.autoLots()).isEqualTo(auto.lots());
+        assertThat(own.sizing()).startsWith("your " + want + " lot(s)");
+        assertThat(own.warnings()).as("over the 2 % budget: said, not cut").anySatisfy(w -> assertThat(w)
+                .contains(want + " lot(s) lose about").contains("the automatic size of " + auto.lots() + " lot(s) keeps to"));
+
+        ManualOrders.AutoPick one = manual().autoPick(s.account(), "NIFTY", "CE", DAY, null, 1);
+        assertThat(one.lots()).isEqualTo(1);
+        assertThat(one.warnings()).as("one lot is within the budget").isEmpty();
+
+        assertThatThrownBy(() -> manual().autoPick(s.account(), "NIFTY", "CE", DAY, null, 0))
+                .hasMessageContaining("lots: 1 to " + ManualOrders.MAX_LOTS);
+        assertThatThrownBy(() -> manual().autoPick(s.account(), "NIFTY", "CE", DAY, null, ManualOrders.MAX_LOTS + 1))
+                .hasMessageContaining("lots: 1 to " + ManualOrders.MAX_LOTS);
+
+        ManualOrders.Placed placed = manual().buyAuto(s.account(), s.group(), "NIFTY", "CE",
+                own.pick().chosen().symbol(), want, "kc", DAY, null, true);
+        assertThat(placed.quantity()).as("the trader's lots, not cut to the automatic size").isEqualTo((long) want * LOT);
+        assertThat(jdbc.queryForObject("select reason from exec.signal_decision where id = ?", String.class,
+                placed.decisionId())).contains(want + " lot(s), the trader's");
+    }
+
+    /** The most lots a trader's own size can buy: the cash, the ask's lots and {@link ManualOrders#MAX_LOTS}. */
+    @Test
+    void theTradersOwnLotsStayWithinTheCashTheBookAndTheCap() {
+        assertThat(ManualOrders.capLots(10_000, 1_000_000, 100_000, 75)).isEqualTo(ManualOrders.MAX_LOTS);
+        assertThat(ManualOrders.capLots(10_000, 50_000, 100_000, 75)).as("90 % of 50 K pays for 4").isEqualTo(4);
+        assertThat(ManualOrders.capLots(10_000, 1_000_000, 225, 75)).as("3 lots offered").isEqualTo(3);
+        assertThat(ManualOrders.capLots(10_000, Double.POSITIVE_INFINITY, 750, 75)).as("no funds reading").isEqualTo(10);
+    }
+
+    /**
      * Review 2 Dec 2026: the one-click buy's lots are "up to": an account whose stop-risk room (v14: its daily loss limit)
      * holds one lot of the choice's two gets one lot, not a rejection.
      */
