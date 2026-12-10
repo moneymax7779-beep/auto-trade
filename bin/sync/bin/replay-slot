@@ -1,0 +1,38 @@
+#!/bin/bash
+# One queue for every session's replays on the Mac (user, 22 Nov 2026: replays slowed down because several
+# sessions each ran their own pool against the one autotrade-postgres).
+#
+#   bin/replay-slot docker run --rm ... autotrade-trading-core:<tag> --mode=replay ...
+#
+# Waits for a free slot (default 5 across all callers), runs the command, frees the slot when it ends.
+# The limit lives in ~/.autotrade-replay-slots/limit (echo 4 > that file changes it for everyone, no restart).
+# A slot whose owner process is gone is reclaimed, so a killed batch never blocks the queue for long.
+# Exit status is the command's.
+set -u
+DIR=${REPLAY_SLOT_DIR:-$HOME/.autotrade-replay-slots}
+mkdir -p "$DIR"
+[ -f "$DIR/limit" ] || echo 5 > "$DIR/limit"
+SLOT=""
+cleanup() { [ -n "$SLOT" ] && rm -rf "$DIR/slot-$SLOT"; }
+trap cleanup EXIT
+trap 'exit 143' TERM HUP INT
+while [ -z "$SLOT" ]; do
+  LIMIT=$(cat "$DIR/limit" 2>/dev/null || echo 5)
+  case "$LIMIT" in ''|*[!0-9]*) LIMIT=5;; esac
+  for i in $(seq 1 "$LIMIT"); do
+    if mkdir "$DIR/slot-$i" 2>/dev/null; then
+      echo $$ > "$DIR/slot-$i/pid"
+      echo "$(date +%FT%T) ${REPLAY_SLOT_LABEL:-}" > "$DIR/slot-$i/since"
+      SLOT=$i
+      break
+    fi
+    pid=$(cat "$DIR/slot-$i/pid" 2>/dev/null)
+    if [ -n "$pid" ]; then
+      kill -0 "$pid" 2>/dev/null || rm -rf "$DIR/slot-$i"            # owner gone
+    elif [ -d "$DIR/slot-$i" ] && [ $(( $(date +%s) - $(stat -f %m "$DIR/slot-$i" 2>/dev/null || date +%s) )) -gt 60 ]; then
+      rm -rf "$DIR/slot-$i"                                          # taken but never claimed
+    fi
+  done
+  [ -z "$SLOT" ] && sleep 3
+done
+"$@"

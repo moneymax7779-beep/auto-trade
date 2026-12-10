@@ -1,0 +1,61 @@
+#!/bin/bash
+# One queue for every session's replays on the Mac (user, 22 Nov 2026: replays slowed down because several
+# sessions each ran their own pool against the one autotrade-postgres).
+#
+#   bin/replay-slot docker run --rm ... autotrade-trading-core:<tag> --mode=replay ...
+#
+# Waits for a free slot (default 5 across all callers), runs the command, frees the slot when it ends.
+# The limit lives in ~/.autotrade-replay-slots/limit (echo 4 > that file changes it for everyone, no restart).
+# A slot whose owner process is gone is reclaimed, so a killed batch never blocks the queue for long.
+# Exit status is the command's.
+set -u
+DIR=${REPLAY_SLOT_DIR:-$HOME/.autotrade-replay-slots}
+mkdir -p "$DIR"
+[ -f "$DIR/limit" ] || echo 5 > "$DIR/limit"
+SLOT=""
+cleanup() { [ -n "$SLOT" ] && rm -rf "$DIR/slot-$SLOT"; }
+trap cleanup EXIT
+trap 'exit 143' TERM HUP INT
+
+# No replays while the daily sync runs (user, 2 Dec 2026: "never run replays until sync is finished"). Replays the sync
+# itself starts (its trackers) are its descendants and go ahead; every other caller waits here until the sync ends.
+sync_pids() { pgrep -f '/\.autotrade-sync/daily-sync\.sh' 2>/dev/null; }
+from_sync() {
+  local p=$$ s
+  while [ -n "$p" ] && [ "$p" -gt 1 ]; do
+    for s in $(sync_pids); do [ "$p" = "$s" ] && return 0; done
+    p=$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ')
+  done
+  return 1
+}
+# $DIR/hold holds every new replay while its owner pid lives (e.g. a Postgres restart right after the sync); a hold whose
+# owner is gone is ignored.
+held() { local p; p=$(cat "$DIR/hold" 2>/dev/null) && [ -n "$p" ] && kill -0 "$p" 2>/dev/null; }
+if ! from_sync; then
+  told=""
+  while [ -n "$(sync_pids)" ] || held; do
+    [ -z "$told" ] && echo "replay-slot: daily sync running (or replays on hold); waiting (${REPLAY_SLOT_LABEL:-})" >&2 && told=1
+    sleep 30
+  done
+fi
+
+while [ -z "$SLOT" ]; do
+  LIMIT=$(cat "$DIR/limit" 2>/dev/null || echo 5)
+  case "$LIMIT" in ''|*[!0-9]*) LIMIT=5;; esac
+  for i in $(seq 1 "$LIMIT"); do
+    if mkdir "$DIR/slot-$i" 2>/dev/null; then
+      echo $$ > "$DIR/slot-$i/pid"
+      echo "$(date +%FT%T) ${REPLAY_SLOT_LABEL:-}" > "$DIR/slot-$i/since"
+      SLOT=$i
+      break
+    fi
+    pid=$(cat "$DIR/slot-$i/pid" 2>/dev/null)
+    if [ -n "$pid" ]; then
+      kill -0 "$pid" 2>/dev/null || rm -rf "$DIR/slot-$i"            # owner gone
+    elif [ -d "$DIR/slot-$i" ] && [ $(( $(date +%s) - $(stat -f %m "$DIR/slot-$i" 2>/dev/null || date +%s) )) -gt 60 ]; then
+      rm -rf "$DIR/slot-$i"                                          # taken but never claimed
+    fi
+  done
+  [ -z "$SLOT" ] && sleep 3
+done
+"$@"
