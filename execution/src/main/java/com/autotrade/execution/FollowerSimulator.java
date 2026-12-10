@@ -567,8 +567,10 @@ public final class FollowerSimulator {
         double limit = day.dailyLossLimit > 0 ? day.dailyLossLimit : day.equity * risk.limits().dailyLossPct() / 100;
         double openNet = 0;
         List<String> unmarked = new ArrayList<>();
+        Map<Long, Double> marks = new java.util.HashMap<>();
         for (Map<String, Object> pos : open) {
             double bid = mark(day.account, pos);
+            marks.put(((Number) pos.get("id")).longValue(), bid);
             if (!(bid > 0)) {
                 unmarked.add((String) pos.get("symbol"));          // not known now: counted at nothing, marked next time
                 continue;
@@ -604,6 +606,43 @@ public final class FollowerSimulator {
         if (!accountHit && !memberHit) {
             return null;
         }
+        // 10 Dec 2026 (myzerodha 12:18:55): before tripping, read the broker's positions now. A broker stop that filled
+        // after our last reconciliation still looks open in our book (and in the reconciler's read, up to 2 min old), so
+        // it was counted at today's bid instead of the price it sold at, and tripped the limit on a day that ended under
+        // it. With a fresh read, what the broker no longer holds counts at its day's average sell price, and the broker's
+        // own day is taken from the same read. No read (paper, an error): the check decides as before.
+        List<Map<String, Object>> stale = new ArrayList<>();
+        List<com.autotrade.broker.BrokerPosition> fresh = venue.broker() ? venue.brokerPositions(day.account) : null;
+        if (fresh != null) {
+            Recheck re = recheck(open, marks, fresh);
+            stale = re.stale();
+            double freshBroker = risk.dailyLossCountsOpen() ? brokerDayNet(day.account, fresh) : Double.NaN;
+            if (Double.isNaN(freshBroker)) {
+                freshBroker = brokerNet;                     // the read has no day values: keep the reconciler's (hand trades)
+            }
+            double freshOurs = closedNet + re.openNet();
+            boolean freshBrokerWorse = !Double.isNaN(freshBroker) && freshBroker < freshOurs;
+            double freshAccount = freshBrokerWorse ? freshBroker : freshOurs;
+            boolean freshAccountHit = risk.dailyLossCountsOpen() && limit > 0 && freshAccount <= -limit;
+            double freshMember = Double.isNaN(memberDay) ? Double.NaN : memberDay - openNet + re.openNet();
+            boolean freshMemberHit = !Double.isNaN(freshMember) && freshMember <= -memberLimit;
+            if (!freshAccountHit && !freshMemberHit) {
+                log.info("account {} ({}): daily loss {} looked past the limit {} on our book (closed {} + open {}, broker "
+                        + "{}), but not on the broker's positions read now (ours {}, broker {}; sold at the broker, not "
+                        + "booked yet: {}): not tripped", day.account.id(), day.account.displayName(),
+                        Math.round(accountHit ? accountNet : memberDay), Math.round(accountHit ? limit : memberLimit),
+                        Math.round(closedNet), Math.round(openNet), Double.isNaN(brokerNet) ? "-" : Math.round(brokerNet),
+                        Math.round(freshOurs), Double.isNaN(freshBroker) ? "-" : Math.round(freshBroker), stale);
+                return null;
+            }
+            openNet = re.openNet();
+            brokerNet = freshBroker;
+            brokerWorse = freshBrokerWorse;
+            accountNet = freshAccount;
+            accountHit = freshAccountHit;
+            memberDay = freshMember;
+            memberHit = freshMemberHit;
+        }
         day.dailyLossLatched = true;
         day.dailyLossStopped = true;
         day.lossFlattenAt = now;
@@ -623,6 +662,10 @@ public final class FollowerSimulator {
         if (!unmarked.isEmpty()) {
             detail.put("unmarked", unmarked);
         }
+        detail.put("broker_read_now", fresh != null);
+        if (!stale.isEmpty()) {
+            detail.put("sold_at_broker_not_booked", stale);
+        }
         kills.audit(day.account, "execution", "DAILY_LOSS_STOP", detail);
         log.warn("account {} ({}): {} daily loss {} (account closed {} + open {}) reached the limit {}: selling every open "
                 + "position, no entries today", day.account.id(), day.account.displayName(), accountHit ? "the account's"
@@ -632,6 +675,63 @@ public final class FollowerSimulator {
             flatten(day.account, day.date, this::markOrEntry, "DAILY_LOSS_STOP", null, null, Map.of());
         }
         return "DAILY_LOSS_STOP";
+    }
+
+    /** Our open positions valued against a broker read: their open net, and the ones the broker no longer fully holds. */
+    record Recheck(double openNet, List<Map<String, Object>> stale) {
+    }
+
+    /**
+     * 10 Dec 2026: our open positions against the broker's positions read now. The quantity the broker still holds counts
+     * at its mark (as before); what it no longer holds (a broker stop that filled, a hand sale, not booked by us yet)
+     * counts at the broker's average sell price of the contract today, or at the mark when the broker reports none. A
+     * position without a mark is counted at nothing, as before. Package-private for the test.
+     */
+    static Recheck recheck(List<Map<String, Object>> open, Map<Long, Double> marks,
+                           List<com.autotrade.broker.BrokerPosition> fresh) {
+        Map<String, Long> held = new java.util.HashMap<>();
+        Map<String, double[]> sold = new java.util.HashMap<>();             // key -> {quantity, value}
+        for (com.autotrade.broker.BrokerPosition p : fresh) {
+            String key = p.instrumentKey() != null ? p.instrumentKey() : p.symbol();
+            held.merge(key, p.netQuantity(), Long::sum);
+            if (p.daySellQuantity() > 0 && Double.isFinite(p.daySellValue())) {
+                double[] s = sold.computeIfAbsent(key, k -> new double[2]);
+                s[0] += p.daySellQuantity();
+                s[1] += p.daySellValue();
+            }
+        }
+        double openNet = 0;
+        List<Map<String, Object>> stale = new ArrayList<>();
+        for (Map<String, Object> pos : open) {
+            long token = ((Number) pos.get("instrument_token")).longValue();
+            String key = InstrumentKeys.normalize((String) pos.get("instrument_key"), token);
+            String symbol = (String) pos.get("symbol");
+            if (!held.containsKey(key) && symbol != null && held.containsKey(symbol)) {
+                key = symbol;                                // adapters that report no instrument key
+            }
+            long quantity = ((Number) pos.get("quantity_open")).longValue();
+            double entry = ((Number) pos.get("average_entry")).doubleValue();
+            Double bid = marks.get(((Number) pos.get("id")).longValue());
+            long holds = Math.max(0, Math.min(quantity, held.getOrDefault(key, 0L)));
+            long gone = quantity - holds;
+            if (bid != null && bid > 0) {
+                openNet += (bid - entry) * holds;
+            }
+            if (gone > 0) {
+                double[] s = sold.get(key);
+                double price = s != null && s[0] > 0 ? s[1] / s[0] : bid != null && bid > 0 ? bid : Double.NaN;
+                if (Double.isFinite(price)) {
+                    openNet += (price - entry) * gone;
+                }
+                Map<String, Object> note = new LinkedHashMap<>();
+                note.put("symbol", symbol);
+                note.put("ours", quantity);
+                note.put("broker", holds);
+                note.put("sold_at", Double.isFinite(price) ? Math.round(price * 100) / 100.0 : null);
+                stale.add(note);
+            }
+        }
+        return new Recheck(openNet, stale);
     }
 
     /** The broker positions read longer ago than this are not used (the worker reconciles every 30 s). */
@@ -650,8 +750,13 @@ public final class FollowerSimulator {
                 || !LocalDate.ofInstant(read.at(), java.time.ZoneId.of("Asia/Kolkata")).equals(day.date)) {
             return Double.NaN;
         }
+        return brokerDayNet(day.account, read.positions());
+    }
+
+    /** {@link #brokerDayNet(Day)} of one read of the broker's positions; NaN when the adapter does not report day values. */
+    private double brokerDayNet(BrokerAccount account, List<com.autotrade.broker.BrokerPosition> positions) {
         double net = 0;
-        for (com.autotrade.broker.BrokerPosition p : read.positions()) {
+        for (com.autotrade.broker.BrokerPosition p : positions) {
             if (!Double.isFinite(p.dayBuyValue()) || !Double.isFinite(p.daySellValue())) {
                 return Double.NaN;
             }
@@ -664,7 +769,7 @@ public final class FollowerSimulator {
                 pos.put("symbol", p.symbol());
                 double mark;
                 try {
-                    mark = mark(day.account, pos);
+                    mark = mark(account, pos);
                 } catch (RuntimeException e) {
                     mark = Double.NaN;
                 }

@@ -939,6 +939,21 @@ public final class BrokerVenue implements FollowerVenue {
     }
 
     @Override
+    public java.util.List<com.autotrade.broker.BrokerPosition> brokerPositions(BrokerAccount account) {
+        if (!live()) {
+            return null;
+        }
+        try {
+            return broker.positions();
+        } catch (BrokerException e) {
+            if (e.kind() == Kind.SESSION) {
+                throw e;
+            }
+            return null;                                   // not known now: the daily loss check keeps its own reading
+        }
+    }
+
+    @Override
     public double bid(BrokerAccount account, String instrumentKey) {
         if (instrumentKey == null) {
             return Double.NaN;
