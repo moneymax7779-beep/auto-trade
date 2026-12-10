@@ -1,0 +1,11 @@
+#!/bin/bash
+# Runs a research script in autotrade-research:2 on the autotrade docker network (10 Dec 2026, R1-R3).
+#   research/bin/run scripts/build_index_daily.py /data/research
+# Mounts: this repo read-only at /repo (config, AUTOTRADE_ROOT), research/ at /work, the research Parquet set (T7) at
+# /data/research (bhavcopy downloads live there), and research/out at /out for reports.
+set -eu
+W="$(cd "$(dirname "$0")/.." && pwd)"; REPO="$(cd "$W/.." && pwd)"
+mkdir -p "$W/out"
+exec docker run --rm --network autotrade_default -e TZ=Asia/Kolkata -e PGPASSWORD="${AUTOTRADE_DB_PASSWORD:-autotrade}" \
+  -e AUTOTRADE_ROOT=/repo -e PYTHONPATH=/work -v "$REPO":/repo:ro -v "$W":/work -v "$W/out":/out \
+  -v /Volumes/T7/autotrade-research:/data/research -w /work autotrade-research:2 python "$@"

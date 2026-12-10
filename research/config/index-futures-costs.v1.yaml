@@ -1,0 +1,27 @@
+# Index futures costs per order leg for the research harness (10 Dec 2026, R2: the delta hedge of the VRP panel).
+# Same rules as the lab's LabCosts.future (2026 rates) plus the earlier dated sets. Brokerage Rs 20 an order (Zerodha,
+# as india-index-options-costs.v5). STT on the sell side; stamp on the buy side; GST 18 % on brokerage + exchange + SEBI.
+# Pre-Oct-2024 and Oct-2024 rates from memory of the brokers' published charges, NOT re-verified here.
+version: index-futures-costs-v1
+rate_sets:
+  - effective_from: "2024-01-01"
+    brokerage_per_order: 20.0
+    stt_sell_fraction: 0.000125          # 0.0125 % (Finance Act 2023)
+    exchange_fraction: { NSE: 0.00002, BSE: 0.0 }
+    sebi_fraction: 0.000001
+    stamp_buy_fraction: 0.00002
+    gst_fraction: 0.18
+  - effective_from: "2024-10-01"
+    brokerage_per_order: 20.0
+    stt_sell_fraction: 0.0002            # 0.02 % (Finance (No. 2) Act 2024)
+    exchange_fraction: { NSE: 0.0000173, BSE: 0.0 }
+    sebi_fraction: 0.000001
+    stamp_buy_fraction: 0.00002
+    gst_fraction: 0.18
+  - effective_from: "2026-04-01"
+    brokerage_per_order: 20.0
+    stt_sell_fraction: 0.0005            # 0.05 % (as LabCosts.future)
+    exchange_fraction: { NSE: 0.0000173, BSE: 0.0 }
+    sebi_fraction: 0.000001
+    stamp_buy_fraction: 0.00002
+    gst_fraction: 0.18
