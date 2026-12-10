@@ -228,6 +228,19 @@ public final class KiteSimulator implements AutoCloseable {
     }
 
     /**
+     * A sale the broker made without an order of ours in its book (a hand sale in Kite, or a stop that filled before the
+     * worker read it): recorded as a filled sell, without an order.
+     */
+    public synchronized void sold(String instrumentKey, long quantity, double price) {
+        Listing l = byKey(instrumentKey);
+        if (l == null) {
+            throw new IllegalArgumentException("not listed: " + instrumentKey);
+        }
+        trades.add(new Trade(Long.toString(ids.incrementAndGet()), "0", l.exchange(), l.tradingSymbol(), "SELL", quantity,
+                price, clock.get()));
+    }
+
+    /**
      * A position the account carried into today in NRML (an overnight lot; negative: a carried short): a row of Kite's
      * net positions with product NRML, {@code quantity} and {@code overnight_quantity} the carry and no trade today.
      */

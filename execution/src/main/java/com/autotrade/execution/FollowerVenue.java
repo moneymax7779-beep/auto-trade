@@ -203,6 +203,14 @@ public interface FollowerVenue {
     }
 
     /**
+     * 10 Dec 2026 (stale book in the daily loss check): the broker's positions read now, on a LIVE venue; null when not
+     * known (another venue, or the positions could not be read).
+     */
+    default java.util.List<com.autotrade.broker.BrokerPosition> brokerPositions(BrokerAccount account) {
+        return null;
+    }
+
+    /**
      * v11 daily loss with open positions: the best bid of a contract at the broker now (what a sale would get); NaN when
      * not known (another venue, no bid, or the quote could not be read).
      */

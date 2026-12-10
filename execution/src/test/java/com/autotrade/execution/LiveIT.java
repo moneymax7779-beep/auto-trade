@@ -453,6 +453,9 @@ class LiveIT {
             BrokerReconciler.BrokerDay brokerDay = new BrokerReconciler.BrokerDay(CLOCK.instant().plusSeconds(10), List.of(
                     new BrokerPosition(3000047168L, KITE_SYMBOLS[0], held, average, KEYS[0], held, 0, held * average, 0),
                     new BrokerPosition(3000047170L, KITE_SYMBOLS[2], 0, 0, KEYS[2], 650, 650, 78_000, 66_000)));
+            // the same hand trade at the broker itself: the check reads the broker's positions again before it trips
+            kite.holding(KEYS[2], 650, 120);
+            kite.sold(KEYS[2], 650, 66_000 / 650.0);
             FollowerSimulator withBroker = later.withBrokerDay(brokerDay)
                     .withClock(Clock.fixed(CLOCK.instant().plusSeconds(12), IST));
             withBroker.run(a, group, DAY);
@@ -460,6 +463,41 @@ class LiveIT {
                     + "where broker_account_id = ?", String.class, a.id())).isEqualTo("CLOSED 0");
             assertThat(jdbc.queryForObject("select detail ->> 'basis' from exec.audit_log where broker_account_id = ? "
                     + "and action = 'DAILY_LOSS_STOP'", String.class, a.id())).isEqualTo("BROKER");
+        }
+    }
+
+    /**
+     * 10 Dec 2026 (myzerodha 12:18:55): a broker stop that filled before our book booked it. Rs 10,000 limit, 16 lots
+     * (1,040). The broker sold all of them 2 a unit down (2,080 lost); our book still has them open, and the bid has since
+     * dropped 11 a unit (11,440 on our book: past the limit). The broker's positions read before tripping show the sale:
+     * the day is 2,080 down, nothing trips and entries go on. Without that sale at the broker the same bid trips.
+     */
+    @Test
+    void aBrokerStopThatFilledBeforeOurBookBookedItDoesNotTripTheDailyLoss() {
+        long group = group();
+        BrokerAccount a = account(group, true, V11, 100, "ma-cross", "oi-burst-cross");
+        jdbc.update("update acct.broker_account set daily_loss_limit = 10000 where id = ?", a.id());
+        a = new AccountStore(dataSource).byId(a.id()).orElseThrow();
+        enter(group, signalSession(group), "ma-cross", 0);
+        try (BrokerConnections registry = registry()) {
+            FollowerSimulator follower = follower(registry, a);
+            follower.run(a, group, DAY);
+            Map<String, Object> ours = jdbc.queryForMap("select quantity_open, average_entry from exec.position "
+                    + "where broker_account_id = ?", a.id());
+            long held = ((Number) ours.get("quantity_open")).longValue();
+            double average = ((Number) ours.get("average_entry")).doubleValue();
+            assertThat(held).isEqualTo(16L * LOT);
+
+            kite.sold(KEYS[0], held, average - 2);
+            kite.depth(KEYS[0], List.of(new Quote.Level(average - 11, 65_000)), List.of(new Quote.Level(average - 10.5,
+                    65_000)), average - 10.8);
+            follower.withClock(Clock.fixed(CLOCK.instant().plusSeconds(6), IST)).run(a, group, DAY);
+            assertThat(jdbc.queryForObject("select count(*) from exec.audit_log where broker_account_id = ? "
+                    + "and action = 'DAILY_LOSS_STOP'", Integer.class, a.id())).as("sold at the broker 2 down").isZero();
+
+            enter(group, signalSession(group), "oi-burst-cross", 1);
+            follower.withClock(Clock.fixed(CLOCK.instant().plusSeconds(7), IST)).run(a, group, DAY);
+            assertThat(intentState(a)).as("entries go on").isNotEqualTo("REJECTED_DAILY_LOSS");
         }
     }
 
