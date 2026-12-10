@@ -83,6 +83,16 @@ class TraderOverviewIT {
         return (int) (24_600 + token % 10 * 50);
     }
 
+    /**
+     * The fixtures put today's trades up to 40 minutes before now; in the first 45 minutes after IST midnight those land on
+     * yesterday (seen 11 Dec 2026 00:11), so the two tests that build them are skipped then, with the reason, not failed.
+     */
+    private static void todaysFixtureFitsInToday() {
+        java.time.LocalTime now = java.time.LocalTime.now(IST);
+        org.junit.jupiter.api.Assumptions.assumeTrue(now.isAfter(java.time.LocalTime.of(0, 45)),
+                "skipped at " + now + " IST: today's 40-minute fixture would start yesterday; runs from 00:45 IST");
+    }
+
     private static String sym(long token) {
         return "NIFTY " + strike(token) + " CE";
     }
@@ -144,6 +154,7 @@ class TraderOverviewIT {
     @Test
     @SuppressWarnings("unchecked")
     void aTraderSeesTheirAccountsMoneyRiskSignalsAndHistory() {
+        todaysFixtureFitsInToday();
         AccountStore accounts = new AccountStore(dataSource);
         long tenant = accounts.ensureTenant("family-ov");
         long trader = accounts.ensureUser("ov-trader", "Trader");
@@ -259,6 +270,7 @@ class TraderOverviewIT {
     @Test
     @SuppressWarnings("unchecked")
     void gappedStopsAddsUnknownOrdersPaperBooksAndTheWorkspaceLimit() {
+        todaysFixtureFitsInToday();
         AccountStore accounts = new AccountStore(dataSource);
         long tenant = accounts.ensureTenant("family-two-ov");
         long trader = accounts.ensureUser("ov-trader-2", "Trader two");
