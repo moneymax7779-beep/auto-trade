@@ -38,7 +38,7 @@ import com.autotrade.broker.Quote;
  *   <li><b>Protective stop</b>: after every fill a resting stop-limit sell for the whole open quantity at the premium
  *       stop (re-sized after an add, in place when it fits one order); before an exit it is cancelled first, and what it
  *       already sold is booked instead of sending an exit (no double sell). Stops that sell while held are found every
- *       turn ({@link #stopFills}).</li>
+ *       turn ({@link #watchStops}), and so are stops that ended unsold (re-armed) or triggered and rest unfilled.</li>
  *   <li><b>Idempotent and restart-safe</b>: every child order is a row of exec.order_execution, written before the
  *       place call, keyed by its deterministic tag. A turn that meets an existing row (a restart mid-order, a retried
  *       intent) looks the tag up at the broker and resumes it; an order whose outcome stays unknown is reported as
@@ -439,13 +439,36 @@ public final class BrokerVenue implements FollowerVenue {
     }
 
     private void cancel(String tag) {
+        markCancelling(jdbc, tag);
         try {
             broker.cancel(tag);
         } catch (BrokerException e) {
+            cancelFailed(jdbc, tag, e);
             if (e.kind() == Kind.SESSION) {
                 throw e;
             }
             log.info("cancel {}: {} (it may have just filled)", tag, e.getMessage());
+        }
+    }
+
+    /**
+     * G1 review (9 Dec 2026): a stop we are cancelling is marked CANCEL_PENDING before the call, so its end in the
+     * broker's book is ours, not a stop that ended at the broker ({@link #watchStops}); {@link #record} keeps the mark
+     * while the broker still shows it working (a slow cancel). Only STOP rows of ours are marked.
+     */
+    static void markCancelling(JdbcTemplate jdbc, String tag) {
+        jdbc.update("update exec.order_execution set status = 'CANCEL_PENDING', updated_at = now() where client_tag = ? "
+                + "and role = 'STOP' and status in ('SUBMITTED', 'ACKNOWLEDGED', 'OPEN', 'PARTIALLY_FILLED')", tag);
+    }
+
+    /**
+     * A cancel the broker refused (TERMINAL, e.g. the order had just ended) takes the mark off (the next book read writes
+     * the stop's state). Any other failure keeps it: a timed-out or 5xx cancel may still have been done.
+     */
+    static void cancelFailed(JdbcTemplate jdbc, String tag, BrokerException e) {
+        if (e.kind() == Kind.TERMINAL) {
+            jdbc.update("update exec.order_execution set status = 'OPEN', updated_at = now() where client_tag = ? "
+                    + "and role = 'STOP' and status = 'CANCEL_PENDING'", tag);
         }
     }
 
@@ -723,9 +746,11 @@ public final class BrokerVenue implements FollowerVenue {
                 continue;
             }
             if (!b.get().status().isTerminal()) {
+                markCancelling(jdbc, tag);
                 try {
                     broker.cancel(tag);
                 } catch (BrokerException e) {
+                    cancelFailed(jdbc, tag, e);
                     if (e.kind() == Kind.SESSION) {
                         throw e;
                     }
@@ -777,33 +802,62 @@ public final class BrokerVenue implements FollowerVenue {
     }
 
     @Override
-    public List<StopFill> stopFills(BrokerAccount account) {
-        List<Map<String, Object>> stops = jdbc.queryForList("select e.client_tag, e.booked_quantity, p.id position_id "
-                + "from exec.order_execution e join exec.position p on p.entry_trade_intent_id = e.trade_intent_id "
+    public StopWatch watchStops(BrokerAccount account) {
+        List<Map<String, Object>> stops = jdbc.queryForList("select e.client_tag, e.booked_quantity, e.status, "
+                + "e.limit_price, e.trigger_price, p.id position_id, p.symbol, p.instrument_key from exec.order_execution e join exec.position p on p.entry_trade_intent_id = e.trade_intent_id "
                 + "and p.broker_account_id = e.broker_account_id where e.broker_account_id = ? and e.role = 'STOP' "
                 + "and p.status = 'OPEN' and (e.status = any(?) or e.quantity_filled > e.booked_quantity)", account.id(),
                 ACTIVE.toArray(new String[0]));
         if (stops.isEmpty()) {
-            return List.of();
+            return StopWatch.NONE;
         }
         List<BrokerOrder> book = broker.orders();
         List<StopFill> fills = new ArrayList<>();
+        List<StopEnded> ended = new ArrayList<>();
+        List<StopTriggered> triggered = new ArrayList<>();
         for (Map<String, Object> s : stops) {
             String tag = (String) s.get("client_tag");
             Optional<BrokerOrder> now = book.stream().filter(b -> tag.equals(b.clientTag())).findFirst();
             if (now.isEmpty()) {
-                continue;
+                continue;                   // not in this read: protect() decides whether it is gone (mayStillBeWorking)
             }
-            record(account.id(), now.get());
+            BrokerOrder b = now.get();
+            String before = (String) s.get("status");
+            record(account.id(), b);
+            long positionId = ((Number) s.get("position_id")).longValue();
             long booked = ((Number) s.get("booked_quantity")).longValue();
-            long newly = now.get().filledQuantity() - booked;
+            long newly = b.filledQuantity() - booked;
             if (newly > 0) {
-                fills.add(new StopFill(((Number) s.get("position_id")).longValue(), newly, now.get().averagePrice(),
-                        now.get().updatedAt() == null ? Instant.now() : now.get().updatedAt()));
-                markBooked(account.id(), tag, now.get().filledQuantity());
+                fills.add(new StopFill(positionId, newly, b.averagePrice(),
+                        b.updatedAt() == null ? Instant.now() : b.updatedAt()));
+                markBooked(account.id(), tag, b.filledQuantity());
+            }
+            long unfilled = b.quantity() - b.filledQuantity();
+            if (b.status().isTerminal()) {
+                // G1 (9 Dec 2026): it ended without selling all it covered while the position is open (before, this
+                // was only written to the row; the position stayed without a stop for the rest of the day)
+                if (unfilled > 0 && (b.status() == OrderStatus.CANCELLED || b.status() == OrderStatus.REJECTED)
+                        && ACTIVE.contains(before)) {
+                    // CANCEL_PENDING before: our own cancel (an exit's release, a replace, a cut) that ended while the
+                    // position is still open; re-checked quietly, never alerted
+                    ended.add(new StopEnded(positionId, (String) s.get("symbol"), tag, b.status().name(), b.message(),
+                            unfilled, "CANCEL_PENDING".equals(before)));
+                }
+            } else if ((b.status() == OrderStatus.OPEN || b.status() == OrderStatus.PARTIALLY_FILLED)
+                    && !"CANCEL_PENDING".equals(before)) {
+                // G2: every adapter reports a waiting stop as TRIGGER_PENDING; OPEN or part-filled = triggered, resting
+                // as a limit
+                double limit = b.limitPrice() > 0 ? b.limitPrice() : number(s.get("limit_price"));
+                double trigger = b.triggerPrice() > 0 ? b.triggerPrice() : number(s.get("trigger_price"));
+                triggered.add(new StopTriggered(positionId, (String) s.get("symbol"), (String) s.get("instrument_key"), tag,
+                        limit, trigger, unfilled));
             }
         }
-        return fills;
+        return new StopWatch(fills, ended, triggered);
+    }
+
+    private static double number(Object o) {
+        return o == null ? Double.NaN : ((Number) o).doubleValue();
     }
 
     @Override
@@ -906,9 +960,12 @@ public final class BrokerVenue implements FollowerVenue {
             case CANCELLED -> "CANCELLED";
             case REJECTED -> "REJECTED";
         };
-        jdbc.update("update exec.order_execution set status = ?, raw_status = ?, broker_order_id = ?, quantity_filled = ?, "
+        // G1 review (9 Dec 2026): our own cancel in flight stays CANCEL_PENDING until the broker shows it ended
+        jdbc.update("update exec.order_execution set status = case when status = 'CANCEL_PENDING' and ? then status "
+                        + "else ? end, raw_status = ?, broker_order_id = ?, quantity_filled = ?, "
                         + "average_fill_price = ?, raw_error = coalesce(?, raw_error), updated_at = now() "
-                        + "where broker_account_id = ? and client_tag = ?", status, b.rawStatus(), b.brokerOrderId(),
+                        + "where broker_account_id = ? and client_tag = ?", !b.status().isTerminal(), status, b.rawStatus(),
+                b.brokerOrderId(),
                 b.filledQuantity(), b.filledQuantity() > 0 ? b.averagePrice() : null,
                 b.status() == OrderStatus.REJECTED ? b.message() : null, accountId, b.clientTag());
     }
@@ -935,6 +992,21 @@ public final class BrokerVenue implements FollowerVenue {
                 throw e;
             }
             return null;                                   // not known: the guard reads the book again before any sell
+        }
+    }
+
+    @Override
+    public Quote quote(BrokerAccount account, String instrumentKey) {
+        if (instrumentKey == null) {
+            return null;
+        }
+        try {
+            return broker.quote(instrumentKey);
+        } catch (BrokerException e) {
+            if (e.kind() == Kind.SESSION) {
+                throw e;
+            }
+            return null;                                   // not known now: the next turn reads it again
         }
     }
 

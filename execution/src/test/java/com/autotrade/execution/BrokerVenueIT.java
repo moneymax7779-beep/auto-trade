@@ -1523,4 +1523,226 @@ class BrokerVenueIT {
         assertThat(jdbc.queryForObject("select coalesce(sum(quantity_open), 0) from exec.position where broker_account_id in "
                 + "(?, ?)", Long.class, q.a().id(), q.b().id())).isEqualTo(20L * LOT);
     }
+
+    // ------------------------------------------------------------------ G1 / G2 (9 Dec 2026): the LIVE stop watch
+
+    private static int audits(BrokerAccount a, String action) {
+        return jdbc.queryForObject("select count(*) from exec.audit_log where broker_account_id = ? and action = ?",
+                Integer.class, a.id(), action);
+    }
+
+    private static List<String> workingStopTags(BrokerAccount a) {
+        return workingStops(a).stream().map(r -> (String) r.get("client_tag")).toList();
+    }
+
+    /** G1/G2 at 10:00 on DAY (market hours), with G1's grace and the waits given. */
+    private FollowerSimulator watched(java.time.Duration grace, java.time.Duration gapAfter, java.time.Duration alertAfter)
+            throws Exception {
+        return brokerFollower().withStopWatch(grace, gapAfter, alertAfter, () -> ist("10:00:00"));
+    }
+
+    private static long workingStopQuantity(BrokerAccount a) {
+        return workingStops(a).stream().mapToLong(r -> ((Number) r.get("quantity_requested")).longValue()).sum();
+    }
+
+    @Test
+    void aStopCancelledAtTheBrokerAfterItWasArmedIsPlacedAgainAndAlerted() throws Exception {
+        Setup s = setup(false);
+        decide(s, "09:25:00", SignalDecision.Action.ENTER, 100);
+        FollowerSimulator kite = watched(java.time.Duration.ZERO, STOP_GAP, STOP_GAP)
+                .withProtectBackOff(java.time.Duration.ZERO);
+        kite.run(s.broker(), s.group(), DAY);
+        kite.run(s.broker(), s.group(), DAY);                          // the day's stops confirmed: checked once, before G1
+        List<String> first = workingStopTags(s.broker());
+        assertThat(first).hasSize(2);                                  // 2600 = 1755 + 845 (freeze quantity)
+        assertThat(audits(s.broker(), "STOP_ENDED")).isZero();
+
+        // the broker's RMS (or a person in Kite) cancels both slices after they were accepted
+        first.forEach(gateway::cancel);
+        kite.run(s.broker(), s.group(), DAY);
+        List<Map<String, Object>> now = workingStops(s.broker());
+        assertThat(now).extracting(r -> (String) r.get("client_tag")).doesNotContainAnyElementsOf(first);
+        assertThat(workingStopQuantity(s.broker())).isEqualTo(2600L);
+        assertThat(now).allSatisfy(r -> assertThat(((Number) r.get("trigger_price")).doubleValue()).isEqualTo(75.0));
+        assertThat(sim.netQuantities()).containsEntry("NIFTY26O2023100PE", 2600L);
+        assertThat(position(s.broker())).containsEntry("status", "OPEN").containsEntry("quantity_open", 2600L);
+        assertThat(audits(s.broker(), "STOP_ENDED")).as("one alert for the position's two slices").isEqualTo(1);
+        assertThat(jdbc.queryForObject("select detail ->> 'unprotected_quantity' from exec.audit_log where "
+                + "broker_account_id = ? and action = 'STOP_ENDED'", String.class, s.broker().id())).isEqualTo("2600");
+        assertThat(new KillSwitches(dataSource).engaged(s.broker(), "opening-drive", KEY)).isNull();
+
+        // a quiet turn: nothing ended, nothing sent
+        int orders = sim.orderCount();
+        kite.run(s.broker(), s.group(), DAY);
+        assertThat(sim.orderCount()).isEqualTo(orders);
+        assertThat(audits(s.broker(), "STOP_ENDED")).isEqualTo(1);
+
+        // it keeps happening: the third time the account's entries stop, and the stop is still placed again
+        workingStopTags(s.broker()).forEach(gateway::cancel);
+        kite.run(s.broker(), s.group(), DAY);
+        assertThat(new KillSwitches(dataSource).engaged(s.broker(), "opening-drive", KEY)).isNull();
+        workingStopTags(s.broker()).forEach(gateway::cancel);
+        kite.run(s.broker(), s.group(), DAY);
+        assertThat(audits(s.broker(), "STOP_ENDED")).isEqualTo(3);
+        assertThat(new KillSwitches(dataSource).engaged(s.broker(), "opening-drive", KEY)).contains("STOP_KEEPS_ENDING");
+        assertThat(workingStopQuantity(s.broker())).isEqualTo(2600L);
+    }
+
+    @Test
+    void aCancelledStopWaitsItsGraceAndALaterEndItsBackOff() throws Exception {
+        Setup s = setup(false);
+        decide(s, "09:25:00", SignalDecision.Action.ENTER, 100);
+        FollowerSimulator kite = watched(FollowerSimulator.STOP_REARM_GRACE, STOP_GAP, STOP_GAP);
+        kite.run(s.broker(), s.group(), DAY);
+        workingStopTags(s.broker()).forEach(gateway::cancel);
+        kite.run(s.broker(), s.group(), DAY);
+        assertThat(workingStops(s.broker())).as("the grace: a person selling by hand gets the time to").isEmpty();
+        assertThat(jdbc.queryForObject("select detail ->> 'action' from exec.audit_log where broker_account_id = ? "
+                + "and action = 'STOP_ENDED'", String.class, s.broker().id())).contains("in 15 s");
+        kite.run(s.broker(), s.group(), DAY);
+        assertThat(workingStops(s.broker())).isEmpty();
+        assertThat(audits(s.broker(), "STOP_ENDED")).as("alerted once, not every turn of the grace").isEqualTo(1);
+
+        kite.withProtectBackOff(java.time.Duration.ZERO);               // the grace ran out
+        kite.run(s.broker(), s.group(), DAY);
+        assertThat(workingStopQuantity(s.broker())).isEqualTo(2600L);
+
+        // a second end the same day waits the back-off (a stop the exchange keeps rejecting is not placed every turn)
+        kite.withProtectBackOff(FollowerSimulator.PROTECT_BACK_OFF);
+        workingStopTags(s.broker()).forEach(gateway::cancel);
+        int orders = sim.orderCount();
+        kite.run(s.broker(), s.group(), DAY);
+        kite.run(s.broker(), s.group(), DAY);
+        assertThat(sim.orderCount()).isEqualTo(orders);
+        assertThat(jdbc.queryForObject("select detail ->> 'action' from exec.audit_log where broker_account_id = ? "
+                + "and action = 'STOP_ENDED' order by id desc limit 1", String.class, s.broker().id())).contains("in 30 s");
+    }
+
+    @Test
+    void ourOwnSlowStopCancelIsNotAnEndedStopAndTheRestIsProtected() throws Exception {
+        Setup s = setup(false);
+        decide(s, "09:25:00", SignalDecision.Action.ENTER, 100);
+        FollowerSimulator kite = watched(java.time.Duration.ZERO, STOP_GAP, STOP_GAP);
+        kite.run(s.broker(), s.group(), DAY);
+        // the strategy exits; the broker does the stop's cancel but answers 500: the exit is not confirmed this turn
+        sim.failNext("cancel", Fault.HTTP_500_PROCESSED);
+        decide(s, "10:00:00", SignalDecision.Action.EXIT, 90);
+        kite.run(s.broker(), s.group(), DAY);
+        assertThat(position(s.broker())).containsEntry("status", "OPEN");
+        kite.run(s.broker(), s.group(), DAY);
+        Map<String, Object> p = position(s.broker());
+        assertThat(audits(s.broker(), "STOP_ENDED")).as("our own cancel, not the broker's").isZero();
+        assertThat(audits(s.broker(), "KILL_ACCOUNT")).isZero();
+        if ("OPEN".equals(p.get("status"))) {
+            assertThat(workingStopQuantity(s.broker())).as("while the exit waits to try again, its stop is back")
+                    .isEqualTo(((Number) p.get("quantity_open")).longValue());
+        }
+        assertThat(sim.netQuantities().get("NIFTY26O2023100PE")).as("never short")
+                .isEqualTo(((Number) p.get("quantity_open")).longValue());
+    }
+
+    @Test
+    void aStopThatTriggeredAndRestsUnderItsLimitIsChasedAtTheBid() throws Exception {
+        Setup s = setup(false);
+        decide(s, "09:25:00", SignalDecision.Action.ENTER, 100);
+        FollowerSimulator kite = watched(java.time.Duration.ZERO, java.time.Duration.ofHours(1), java.time.Duration.ofHours(2));
+        kite.run(s.broker(), s.group(), DAY);
+        assertThat(stopRawStatuses(s.broker())).containsOnly("TRIGGER PENDING");
+        // a fast fall: the last trade 70 is through the 75 trigger, the bid 60 is under the 71.25 limit: the stop-limit
+        // triggers and rests unfilled
+        sim.quote(KEY, 60.0, 1_000_000, 60.5, 1_000_000, 70.0);
+        kite.run(s.broker(), s.group(), DAY);
+        assertThat(stopRawStatuses(s.broker())).as("triggered, resting as a limit").containsOnly("OPEN");
+        assertThat(position(s.broker())).as("not before it has rested STOP_GAP_AFTER").containsEntry("status", "OPEN");
+        assertThat(audits(s.broker(), "STOP_GAPPED")).isZero();
+
+        kite.withStopWatch(java.time.Duration.ZERO, java.time.Duration.ZERO, java.time.Duration.ofHours(2),
+                () -> ist("10:00:00"));
+        bookOverride.set(new double[] {60.0, 1_000_000, 60.5, 1_000_000, 60.0});
+        kite.run(s.broker(), s.group(), DAY);
+        assertThat(position(s.broker())).satisfies(p -> {
+            assertThat(p.get("status")).isEqualTo("CLOSED");
+            assertThat(p.get("exit_reason")).isEqualTo("STOP_GAPPED");
+            assertThat((Double) p.get("realised_gross")).isEqualTo(-40.0 * 2600);
+        });
+        assertThat(audits(s.broker(), "STOP_GAPPED")).isEqualTo(1);
+        assertThat(sim.netQuantities()).containsEntry("NIFTY26O2023100PE", 0L);
+        assertThat(workingStops(s.broker())).isEmpty();
+        assertThat(new KillSwitches(dataSource).engaged(s.broker(), "opening-drive", KEY)).isNull();
+    }
+
+    @Test
+    void aGapChaseThatDoesNotCloseIsChasedAgain() throws Exception {
+        Setup s = setup(false);
+        decide(s, "09:25:00", SignalDecision.Action.ENTER, 100);
+        FollowerSimulator kite = watched(java.time.Duration.ZERO, java.time.Duration.ZERO, java.time.Duration.ofHours(2))
+                .withProtectBackOff(java.time.Duration.ZERO);
+        kite.run(s.broker(), s.group(), DAY);
+        sim.quote(KEY, 60.0, 1_000_000, 60.5, 1_000_000, 70.0);         // triggered, the bid under the limit
+        sim.failNext("place", Fault.INPUT_ERROR);                      // the first chase's sell is refused
+        kite.run(s.broker(), s.group(), DAY);
+        assertThat(audits(s.broker(), "STOP_GAPPED")).isEqualTo(1);
+        assertThat(position(s.broker())).containsEntry("status", "OPEN");
+        assertThat(jdbc.queryForObject("select detail ->> 'closed' from exec.audit_log where broker_account_id = ? "
+                + "and action = 'STOP_GAPPED'", String.class, s.broker().id())).isEqualTo("false");
+        for (int turn = 0; turn < 4 && "OPEN".equals(position(s.broker()).get("status")); turn++) {
+            sim.quote(KEY, 60.0, 1_000_000, 60.5, 1_000_000, 60.0);
+            kite.run(s.broker(), s.group(), DAY);
+        }
+        assertThat(position(s.broker())).containsEntry("status", "CLOSED").containsEntry("quantity_open", 0L);
+        assertThat(sim.netQuantities()).containsEntry("NIFTY26O2023100PE", 0L);
+        assertThat(audits(s.broker(), "STOP_GAPPED")).isGreaterThan(1);
+    }
+
+    @Test
+    void aTriggeredStopWithNoBidIsNotChasedAndIsAlertedOnce() throws Exception {
+        Setup s = setup(false);
+        decide(s, "09:25:00", SignalDecision.Action.ENTER, 100);
+        FollowerSimulator kite = watched(java.time.Duration.ZERO, java.time.Duration.ZERO, java.time.Duration.ZERO);
+        kite.run(s.broker(), s.group(), DAY);
+        sim.quote(KEY, 0, 0, 60.5, 1_000_000, 70.0);                    // triggered; no bid at all
+        kite.run(s.broker(), s.group(), DAY);
+        kite.run(s.broker(), s.group(), DAY);
+        assertThat(position(s.broker())).containsEntry("status", "OPEN").containsEntry("quantity_open", 2600L);
+        assertThat(audits(s.broker(), "STOP_GAPPED")).isZero();
+        assertThat(audits(s.broker(), "STOP_TRIGGERED_UNFILLED")).as("per stop slice, once").isEqualTo(2);
+        assertThat(audits(s.broker(), "STOP_ENDED")).isZero();
+    }
+
+    @Test
+    void aStopShownOpenIsNotChasedWhileTheLastTradeIsOverItsTrigger() throws Exception {
+        Setup s = setup(false);
+        decide(s, "09:25:00", SignalDecision.Action.ENTER, 100);
+        FollowerSimulator kite = watched(java.time.Duration.ZERO, java.time.Duration.ZERO, java.time.Duration.ofHours(2));
+        kite.run(s.broker(), s.group(), DAY);
+        sim.quote(KEY, 60.0, 1_000_000, 60.5, 1_000_000, 70.0);         // triggered
+        bookOverride.set(null);
+        sim.quote(KEY, 60.0, 1_000_000, 85.0, 1_000_000, 80.0);         // a wide book, the last trade back over 75
+        kite.run(s.broker(), s.group(), DAY);
+        kite.run(s.broker(), s.group(), DAY);
+        assertThat(audits(s.broker(), "STOP_GAPPED")).as("a wide spread alone never sells").isZero();
+        assertThat(position(s.broker())).containsEntry("status", "OPEN");
+    }
+
+    @Test
+    void afterTheCloseAnEndedStopIsNotPlacedAgain() throws Exception {
+        Setup s = setup(false);
+        decide(s, "09:25:00", SignalDecision.Action.ENTER, 100);
+        FollowerSimulator kite = brokerFollower().withStopWatch(java.time.Duration.ZERO, STOP_GAP, STOP_GAP,
+                () -> ist("15:35:00"));
+        kite.run(s.broker(), s.group(), DAY);
+        kite.run(s.broker(), s.group(), DAY);
+        workingStopTags(s.broker()).forEach(gateway::cancel);           // the exchange ends the day's orders
+        int orders = sim.orderCount();
+        kite.run(s.broker(), s.group(), DAY);
+        assertThat(sim.orderCount()).isEqualTo(orders);
+        assertThat(audits(s.broker(), "STOP_ENDED")).isZero();
+    }
+
+    private static final java.time.Duration STOP_GAP = java.time.Duration.ofHours(1);
+
+    private static List<String> stopRawStatuses(BrokerAccount a) {
+        return jdbc.queryForList("select raw_status from exec.order_execution where broker_account_id = ? and role = 'STOP' "
+                + "and status not in ('CANCELLED', 'REJECTED')", String.class, a.id());
+    }
 }

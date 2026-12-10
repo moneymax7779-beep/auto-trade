@@ -154,6 +154,50 @@ public final class FollowerSimulator {
     private final Set<String> protectionChecked = java.util.concurrent.ConcurrentHashMap.newKeySet();   // account:date, stops verified
     private final Map<Long, Integer> unarmedTries = new java.util.HashMap<>();   // position -> stop not confirmed, in a row
     private final Map<Long, Instant> protectRetryAt = new java.util.HashMap<>(); // position -> its stop's next try
+    private final Map<String, Integer> stopEnds = new java.util.HashMap<>();     // G1: date:position -> stop ends today
+    private final Map<String, Instant> triggeredSince = new java.util.HashMap<>(); // G2: account:tag -> first seen triggered
+    private final Set<String> triggeredAlerted = new HashSet<>();                 // G2: account:tag said resting unfilled
+    private final Map<Long, Gap> gapped = new java.util.HashMap<>();              // G2: position -> chased, still open
+
+    /** G2: a position whose stop gapped and was chased, and is still (partly) open: chased again while under its trigger. */
+    private record Gap(long accountId, String symbol, String instrumentKey, double trigger, Instant chasedAt) {
+    }
+
+    /** G1 (9 Dec 2026): the stop ends of one position in a day (its slices at one look count once) that stop entries. */
+    static final int STOP_ENDS_KILL_AFTER = 3;
+    /**
+     * G1 review: a stop cancelled at the broker (not rejected) is placed again after this, the first time in a day: a
+     * person who cancels it in the broker's app to sell by hand gets the time to sell (the guard then sees the broker
+     * holding less and places nothing), and an RMS cancel is re-armed seconds later. Later ends wait
+     * {@link #PROTECT_BACK_OFF} (a stop the exchange keeps rejecting is not placed again every turn).
+     */
+    static final java.time.Duration STOP_REARM_GRACE = java.time.Duration.ofSeconds(15);
+    /** G2 (9 Dec 2026): how long a triggered stop may rest unfilled with the bid under its limit before it is chased. */
+    static final java.time.Duration STOP_GAP_AFTER = java.time.Duration.ofSeconds(5);
+    /** G2: a triggered stop still resting this long (no bid, or the bid at its limit) is audited once (an alert). */
+    static final java.time.Duration STOP_TRIGGERED_ALERT_AFTER = java.time.Duration.ofSeconds(30);
+    /** G1/G2 act only while the contracts trade (IST): a stop the exchange ends at the close is not placed again. */
+    static final java.time.LocalTime STOP_WATCH_FROM = java.time.LocalTime.of(9, 15);
+    static final java.time.LocalTime STOP_WATCH_UNTIL = java.time.LocalTime.of(15, 29);
+    private java.time.Duration stopRearmGrace = STOP_REARM_GRACE;
+    private java.time.Duration stopGapAfter = STOP_GAP_AFTER;
+    private java.time.Duration stopTriggeredAlertAfter = STOP_TRIGGERED_ALERT_AFTER;
+    private java.util.function.Supplier<Instant> stopClock = Instant::now;
+
+    /** Tests: G1's grace, G2's waits and the clock their market hours are read from. */
+    FollowerSimulator withStopWatch(java.time.Duration rearmGrace, java.time.Duration gapAfter, java.time.Duration alertAfter,
+                                    java.util.function.Supplier<Instant> clock) {
+        this.stopRearmGrace = rearmGrace;
+        this.stopGapAfter = gapAfter;
+        this.stopTriggeredAlertAfter = alertAfter;
+        this.stopClock = clock;
+        return this;
+    }
+
+    private boolean stopWatchHours() {
+        java.time.LocalTime t = stopClock.get().atZone(java.time.ZoneId.of("Asia/Kolkata")).toLocalTime();
+        return !t.isBefore(STOP_WATCH_FROM) && t.isBefore(STOP_WATCH_UNTIL);
+    }
 
     /** Makes this an execution worker's simulator: intents are claimed by {@code id} and orders carry the epoch. */
     public FollowerSimulator asWorker(String id, long epoch) {
@@ -354,11 +398,25 @@ public final class FollowerSimulator {
         }
         // user 7 Dec 2026: a person's exit runs beside this turn now; each account-wide step below books or re-arms what an
         // exit may be selling right now, so it runs only while no exit runs (ExitGate) and is otherwise left for next turn
+        List<FollowerVenue.StopTriggered> triggered = null;    // G2: null = the stops were not looked at this turn
         if (venue.broker() && !sessionLost && turnStep(reasons)) {
             try {
-                for (FollowerVenue.StopFill stop : venue.stopFills(account)) {   // stops that sold while held
+                FollowerVenue.StopWatch watch = venue.watchStops(account);
+                for (FollowerVenue.StopFill stop : watch.fills()) {             // stops that sold while held
                     book(day, stop.positionId(), stop.quantity(), stop.price(), stop.at(), "BROKER_STOP");
                     closed++;
+                }
+                if (stopWatchHours()) {
+                    Map<Long, List<FollowerVenue.StopEnded>> endedBy = new LinkedHashMap<>();
+                    for (FollowerVenue.StopEnded e : watch.ended()) {
+                        if (e.ours()) {
+                            recheckProtection(account.id());         // our own cancel left it open: re-armed below
+                        } else {
+                            endedBy.computeIfAbsent(e.positionId(), k -> new ArrayList<>()).add(e);
+                        }
+                    }
+                    endedBy.values().forEach(ended -> stopEnded(day, ended));   // G1: re-armed below
+                    triggered = watch.triggered();
                 }
             } catch (BrokerException e) {
                 if (e.kind() == BrokerException.Kind.SESSION) {
@@ -400,6 +458,18 @@ public final class FollowerSimulator {
                 }
             } finally {
                 exitGate.endTurn();
+            }
+        }
+        if (venue.broker() && !sessionLost && triggered != null) {
+            try {
+                closed += chaseGappedStops(day, triggered);
+            } catch (BrokerException e) {
+                if (e.kind() != BrokerException.Kind.SESSION) {
+                    throw e;
+                }
+                sessionLost = true;
+                lostBy = e;
+                loseSession(account, e);
             }
         }
         // v11's own-limit stop, or (review 19 Nov 2026) a member workspace's limit on a LIVE broker account. Review 7 Dec
@@ -1886,6 +1956,142 @@ public final class FollowerSimulator {
             // the fill is booked; the stop is placed at the next login (ensureProtected), entries wait till then
             loseSession(day.account, e);
         }
+    }
+
+    /**
+     * G1 (9 Dec 2026): a stop that ended at the broker without selling (an RMS cancel, a cancel or reject after it was
+     * accepted). Before, only its row was updated: once the day's stops were confirmed, nothing checked them again, so the
+     * position stayed without a stop for the rest of the day and nobody was told. Now: audited STOP_ENDED (an alert) and
+     * every stop of the account is checked again ({@link #ensureProtected} re-arms it; the broker holding less, a hand
+     * sale, is left to reconciliation as before). The first cancel of the day is re-armed after {@link #STOP_REARM_GRACE},
+     * a reject at once, any later end after {@link #PROTECT_BACK_OFF}. The {@link #STOP_ENDS_KILL_AFTER}th end of one
+     * position's stops in a day also stops the account's entries: something keeps taking its stop away.
+     */
+    private void stopEnded(Day day, List<FollowerVenue.StopEnded> stops) {
+        FollowerVenue.StopEnded e = stops.getFirst();                     // one position's stops (its slices) at one look
+        int ends = stopEnds.merge(day.date + ":" + e.positionId(), 1, Integer::sum);
+        stopEnds.keySet().removeIf(k -> !k.startsWith(day.date + ":"));
+        java.time.Duration wait = ends > 1 ? protectBackOff
+                : stops.stream().allMatch(x -> "CANCELLED".equals(x.status())) ? stopRearmGrace : java.time.Duration.ZERO;
+        if (!wait.isZero()) {
+            protectRetryAt.put(e.positionId(), Instant.now().plus(wait));
+        }
+        Map<String, Object> detail = new LinkedHashMap<>();
+        detail.put("position", e.positionId());
+        detail.put("symbol", e.symbol());
+        detail.put("stop", stops.stream().map(FollowerVenue.StopEnded::tag).toList());
+        detail.put("status", e.status());
+        detail.put("broker_message", e.message() == null ? "" : e.message());
+        detail.put("unprotected_quantity", stops.stream().mapToLong(FollowerVenue.StopEnded::unsold).sum());
+        detail.put("ends_today", ends);
+        detail.put("action", "its broker stop is placed again " + (wait.isZero() ? "now" : "in " + wait.toSeconds() + " s")
+                + ", unless the broker no longer holds it (sold by hand)");
+        kills.audit(day.account, "execution", "STOP_ENDED", detail);
+        log.warn("account {} ({}): stop {} of {} ended {} at the broker unsold ({}); re-armed {}", day.account.id(),
+                day.account.displayName(), e.tag(), e.symbol(), e.status(), e.message(),
+                wait.isZero() ? "now" : "in " + wait.toSeconds() + " s");
+        recheckProtection(day.account.id());
+        if (ends == STOP_ENDS_KILL_AFTER) {
+            kills.engageAccount(day.account, "STOP_KEEPS_ENDING: the broker stop of " + e.symbol() + " ended unsold " + ends
+                    + " times today (last " + e.status() + ": " + e.message() + ")", "execution");
+        }
+    }
+
+    /**
+     * G2 (9 Dec 2026): a stop-limit whose market fell through its limit rests unfilled (TRIGGER_PENDING and OPEN were
+     * both written OPEN, so nothing told it from a waiting stop). One triggered and unfilled for {@link #STOP_GAP_AFTER}
+     * is chased when the broker's quote confirms it: the last trade at or under its trigger (a status quirk, a waiting
+     * stop shown OPEN after a modify, never sells) and the bid under its limit. Its position is exited the trader's
+     * Exit's way (stop off first, a marketable limit re-priced at the bid, then through it), audited STOP_GAPPED (an
+     * alert). What a chase leaves open is chased again every {@link #STOP_GAP_AFTER} while the last trade stays at or
+     * under the trigger (its re-armed stop may be refused, or rest under the market again); back over it, its stop
+     * protects it again. The bid at or above the limit: it should fill, so it waits; still resting after
+     * {@link #STOP_TRIGGERED_ALERT_AFTER} (no bid, or the bid at the limit): STOP_TRIGGERED_UNFILLED once. Returns how
+     * many positions it closed.
+     */
+    private int chaseGappedStops(Day day, List<FollowerVenue.StopTriggered> triggered) {
+        String prefix = day.account.id() + ":";
+        Instant now = stopClock.get();
+        Set<String> seen = new HashSet<>();
+        triggered.forEach(t -> seen.add(prefix + t.tag()));
+        triggeredSince.keySet().removeIf(k -> k.startsWith(prefix) && !seen.contains(k));
+        triggeredAlerted.removeIf(k -> k.startsWith(prefix) && !seen.contains(k));
+        int closed = 0;
+        Set<Long> chased = new HashSet<>();
+        for (FollowerVenue.StopTriggered t : triggered) {
+            String key = prefix + t.tag();
+            Instant since = triggeredSince.computeIfAbsent(key, k -> now);
+            java.time.Duration resting = java.time.Duration.between(since, now);
+            if (resting.compareTo(stopGapAfter) < 0 || chased.contains(t.positionId())) {
+                continue;
+            }
+            com.autotrade.broker.Quote q = venue.quote(day.account, t.instrumentKey());
+            double bid = q != null && q.bid() > 0 ? q.bid() : Double.NaN;
+            double last = q != null && q.last() > 0 ? q.last() : Double.NaN;
+            if (Double.isFinite(bid) && bid < t.limit() && Double.isFinite(last) && last <= t.trigger()) {
+                chased.add(t.positionId());
+                triggeredSince.remove(key);
+                closed += chase(day, t.positionId(), t.symbol(), t.instrumentKey(), t.trigger(), Map.of("stop", t.tag(),
+                        "trigger", t.trigger(), "limit", t.limit(), "bid", bid, "last", last, "unfilled", t.unfilled(),
+                        "resting_sec", resting.toSeconds()), now);
+            } else if (resting.compareTo(stopTriggeredAlertAfter) >= 0 && triggeredAlerted.add(key)) {
+                kills.audit(day.account, "execution", "STOP_TRIGGERED_UNFILLED", Map.of("position", t.positionId(),
+                        "symbol", t.symbol(), "stop", t.tag(), "limit", t.limit(), "trigger", t.trigger(),
+                        "bid", Double.isFinite(bid) ? bid : "unknown", "last", Double.isFinite(last) ? last : "unknown",
+                        "unfilled", t.unfilled(), "resting_sec", resting.toSeconds()));
+            }
+        }
+        // what an earlier chase left open (and no triggered stop above speaks for it)
+        for (Map.Entry<Long, Gap> g : new ArrayList<>(gapped.entrySet())) {
+            Gap gap = g.getValue();
+            long positionId = g.getKey();
+            if (gap.accountId() != day.account.id() || chased.contains(positionId)
+                    || triggered.stream().anyMatch(t -> t.positionId() == positionId)) {
+                continue;
+            }
+            Integer open = jdbc.queryForObject("select count(*) from exec.position where id = ? and status = 'OPEN' "
+                    + "and quantity_open > 0", Integer.class, positionId);
+            if (open == null || open == 0) {
+                gapped.remove(positionId);
+                continue;
+            }
+            if (java.time.Duration.between(gap.chasedAt(), now).compareTo(stopGapAfter) < 0) {
+                continue;
+            }
+            com.autotrade.broker.Quote q = venue.quote(day.account, gap.instrumentKey());
+            double bid = q != null && q.bid() > 0 ? q.bid() : Double.NaN;
+            double last = q != null && q.last() > 0 ? q.last() : Double.NaN;
+            if (Double.isFinite(last) && last > gap.trigger()) {
+                gapped.remove(positionId);                     // back over its trigger: its stop protects it again
+            } else if (Double.isFinite(bid) && Double.isFinite(last)) {
+                closed += chase(day, positionId, gap.symbol(), gap.instrumentKey(), gap.trigger(), Map.of("trigger",
+                        gap.trigger(), "bid", bid, "last", last, "again", true), now);
+            }
+        }
+        return closed;
+    }
+
+    /** One G2 chase of a position: flatten it, audit STOP_GAPPED with what happened; 1 when it closed. */
+    private int chase(Day day, long positionId, String symbol, String instrumentKey, double trigger, Map<String, Object> why,
+                      Instant now) {
+        List<String> lines = flatten(day.account, day.date, this::markOrEntry, "STOP_GAPPED", positionId, null, why);
+        boolean closed = Integer.valueOf(1).equals(jdbc.queryForObject("select count(*) from exec.position where id = ? "
+                + "and status = 'CLOSED'", Integer.class, positionId));
+        if (closed) {
+            gapped.remove(positionId);
+        } else {
+            gapped.put(positionId, new Gap(day.account.id(), symbol, instrumentKey, trigger, now));
+        }
+        Map<String, Object> detail = new LinkedHashMap<>();
+        detail.put("position", positionId);
+        detail.put("symbol", symbol);
+        detail.putAll(why);
+        detail.put("result", lines);
+        detail.put("closed", closed);
+        kills.audit(day.account, "execution", "STOP_GAPPED", detail);
+        log.warn("account {} ({}): stop of {} gapped {}: {}", day.account.id(), day.account.displayName(), symbol, why,
+                lines);
+        return closed ? 1 : 0;
     }
 
     /**
