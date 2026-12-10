@@ -77,16 +77,18 @@ export function LivePage({ canAct = true }: { canAct?: boolean }) {
       <AlertBanner />
       <SystemBar s={s} canAct={canAct} onAction={(path) => action.mutate(path)} />
       {action.error && <ErrorNote error={action.error} />}
-      {killed && (
+      {killed && !s.dailyLossOverriddenBy && (
         <p className="text-sm text-muted">
-          {!s.dailyLossReleaseRaisePct
-            ? <>A released daily-loss switch engages again at the next entry while the day's loss is beyond the limit
-                (₹{(s.dailyLossLimit ?? 0).toLocaleString("en-IN")}).</>
-            : (s.dailyLossReleasesLeft ?? 0) > 0
-            ? <>{s.dailyLossAutoRelease ? "The application releases the daily-loss switch itself for the first A-grade signal" : "Releasing the daily-loss switch"}{" "}
-                (raises today's loss limit by {s.dailyLossReleaseRaisePct}% of equity; now ₹{(s.dailyLossLimit ?? 0).toLocaleString("en-IN")});{" "}
-                {s.dailyLossReleasesLeft} release left today.</>
-            : <>The daily-loss switch cannot be released again today (limit ₹{(s.dailyLossLimit ?? 0).toLocaleString("en-IN")}).</>}
+          Releasing the daily-loss switch overrides today's loss limit (₹{(s.dailyLossLimit ?? 0).toLocaleString("en-IN")})
+          for the rest of the day: entries are no longer refused for the day's loss.
+          {s.dailyLossAutoRelease && (s.dailyLossReleasesLeft ?? 0) > 0
+            && <> The application may also release it itself for the first A-grade signal.</>}
+        </p>
+      )}
+      {s.dailyLossOverriddenBy && (
+        <p className="text-sm text-warn">
+          Daily loss limit (₹{(s.dailyLossLimit ?? 0).toLocaleString("en-IN")}) overridden by {s.dailyLossOverriddenBy}
+          {" "}for the rest of today; day so far ₹{(s.dayPnl ?? 0).toLocaleString("en-IN")}.
         </p>
       )}
 

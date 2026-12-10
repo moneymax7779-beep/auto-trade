@@ -129,6 +129,8 @@ export interface Status {
   dailyLossReleasesLeft?: number;
   dailyLossReleaseRaisePct?: number;
   dailyLossAutoRelease?: boolean;
+  /** Who released the daily-loss switch today: the limit is then overridden for the rest of the day (10 Dec 2026). */
+  dailyLossOverriddenBy?: string;
   killSwitches?: string[];
   openPositions?: PositionRow[];
   closedPositions?: PositionRow[];
