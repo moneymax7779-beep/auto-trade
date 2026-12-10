@@ -181,7 +181,7 @@ export function AddAccountPanel({ tenants, members = [], onDone, openRequest = 0
                 <option value="COMPOUNDING">Compounding (adds realised P&amp;L)</option>
               </select>
             </Field>
-            <Field label="Daily loss limit (₹)" hint="new entries stop for the day once reached; blank = risk file %">
+            <Field label="Daily loss limit (₹)" hint="new entries stop once reached; raising it later the same day reopens them; blank = risk file %">
               <input className={input} value={loss} placeholder="20000" inputMode="numeric"
                 onChange={(e) => setLoss(e.target.value)} /></Field>
             <Field label="Enabled">

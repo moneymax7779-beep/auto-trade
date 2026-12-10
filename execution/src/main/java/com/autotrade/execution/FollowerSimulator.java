@@ -387,10 +387,15 @@ public final class FollowerSimulator {
         String prefix = account.id() + ":" + date + ":";
         String key = prefix + account.allocatedCapital() + "/" + account.equityMode() + "/" + account.sizeStepPct() + "/"
                 + dailyLossLimit(account.id());
+        boolean personChanged = false;
         if (!days.containsKey(key)) {
+            // user 10 Dec 2026 ("manual override should always be honored"): a day already running whose capital or loss
+            // limit a person changed is judged by the new settings, not latched by what the old ones refused
+            personChanged = days.keySet().stream().anyMatch(k -> k.startsWith(prefix));
             days.keySet().removeIf(k -> k.startsWith(prefix));
         }
-        Day day = days.computeIfAbsent(key, k -> restore(new Day(account, date), copyGroupId));
+        boolean changedNow = personChanged;
+        Day day = days.computeIfAbsent(key, k -> restore(new Day(account, date), copyGroupId, changedNow));
         int executed = 0, skipped = 0, rejected = 0, closed = 0;
         Map<String, Integer> reasons = new LinkedHashMap<>();
         boolean sessionLost = venue.broker() && sessionLost(account);
@@ -887,16 +892,32 @@ public final class FollowerSimulator {
                 : new ExitPrice(((Number) pos.get("average_entry")).doubleValue(), "entry", null);
     }
 
-    /** A day met again after a restart: the latched daily loss and the adds still waiting for capital. */
-    private Day restore(Day day, long copyGroupId) {
-        Integer latched = jdbc.queryForObject("select count(*) from exec.trade_intent i join exec.trade_batch b "
-                + "on b.id = i.trade_batch_id join exec.signal_decision d on d.id = b.signal_decision_id "
-                + "where i.broker_account_id = ? and d.session_date = ? and i.reject_code = 'DAILY_LOSS'", Integer.class,
+    /**
+     * A day met again after a restart, or rebuilt after a settings change: the latched daily loss and the adds still
+     * waiting for capital. The latch and the v11 stop come back only from refusals and stops after the person's last
+     * change of the account's capital or loss limit today (ACCOUNT_SETTINGS; user 10 Dec 2026: a manual override is
+     * always honored), and not at all when {@code personChanged} (the change this worker just saw): the new settings
+     * judge the day from here, and the next entry latches again if the day's loss is still past the new limit.
+     */
+    private Day restore(Day day, long copyGroupId, boolean personChanged) {
+        java.sql.Timestamp changedAt = jdbc.queryForObject("select max(at) from exec.audit_log where broker_account_id = ? "
+                + "and action = 'ACCOUNT_SETTINGS' and (at at time zone 'Asia/Kolkata')::date = ? "
+                + "and jsonb_exists_any(detail, array['dailyLossLimit', 'allocation', 'equityMode'])", java.sql.Timestamp.class,
                 day.account.id(), Date.valueOf(day.date));
+        java.sql.Timestamp since = changedAt == null ? new java.sql.Timestamp(0) : changedAt;
+        Integer latched = personChanged ? 0 : jdbc.queryForObject("select count(*) from exec.trade_intent i "
+                + "join exec.trade_batch b on b.id = i.trade_batch_id join exec.signal_decision d on d.id = b.signal_decision_id "
+                + "where i.broker_account_id = ? and d.session_date = ? and i.reject_code = 'DAILY_LOSS' and i.updated_at > ?",
+                Integer.class, day.account.id(), Date.valueOf(day.date), since);
         day.dailyLossLatched = latched != null && latched > 0;
-        Boolean stopped = jdbc.queryForObject("select exists (select 1 from exec.audit_log where broker_account_id = ? "
-                + "and action = 'DAILY_LOSS_STOP' and (at at time zone 'Asia/Kolkata')::date = ?)", Boolean.class,
-                day.account.id(), Date.valueOf(day.date));
+        Boolean stopped = !personChanged && jdbc.queryForObject("select exists (select 1 from exec.audit_log where "
+                + "broker_account_id = ? and action = 'DAILY_LOSS_STOP' and (at at time zone 'Asia/Kolkata')::date = ? "
+                + "and at > ?)", Boolean.class, day.account.id(), Date.valueOf(day.date), since);
+        if (personChanged || changedAt != null) {
+            log.info("account {} ({}): daily loss latch judged by the settings changed {} (limit {})", day.account.id(),
+                    day.account.displayName(), personChanged ? "just now" : "at " + changedAt.toInstant(),
+                    Double.isNaN(day.dailyLossLimit) ? "risk file %" : Math.round(day.dailyLossLimit));
+        }
         if (Boolean.TRUE.equals(stopped)) {                          // v11: a stop before a restart holds all day
             day.dailyLossLatched = true;
             day.dailyLossStopped = true;

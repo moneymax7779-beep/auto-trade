@@ -413,14 +413,32 @@ class LiveIT {
             restarted.run(a, group, DAY);
             assertThat(intentState(a)).isEqualTo("REJECTED_DAILY_LOSS");
 
-            // user 9 Dec 2026: capital and loss limit change at any time of the day, but raising them after the stop
-            // fired does not reopen entries that day (the day is rebuilt and the stop re-latched from its audit row)
+            // user 10 Dec 2026 ("manual override should always be honored"; 9 Dec it was not): a person who raises the
+            // capital and loss limit after the day's stop reopens entries: the day is judged by the new limit
             jdbc.update("update acct.broker_account set daily_loss_limit = 50000, allocated_capital = allocated_capital * 2 "
+                    + "where id = ?", a.id());
+            jdbc.update("insert into exec.audit_log (tenant_id, broker_account_id, actor, action, detail) select tenant_id, "
+                    + "id, 'satya', 'ACCOUNT_SETTINGS', '{\"dailyLossLimit\": 50000}'::jsonb from acct.broker_account "
                     + "where id = ?", a.id());
             BrokerAccount raised = new AccountStore(dataSource).byId(a.id()).orElseThrow();
             enter(group, signalSession(group), "oi-burst-cross", 1);
             restarted.withClock(Clock.fixed(CLOCK.instant().plusSeconds(8), IST)).run(raised, group, DAY);
-            assertThat(intentState(a)).as("a raised limit after the day's stop").isEqualTo("REJECTED_DAILY_LOSS");
+            assertThat(intentState(a)).as("a raised limit after the day's stop").isEqualTo("EXECUTED");
+        }
+        try (BrokerConnections registry = registry()) {
+            // and a worker restarted after that change keeps it (the latch counts only what came after the change)
+            BrokerAccount raised = new AccountStore(dataSource).byId(a.id()).orElseThrow();
+            enter(group, signalSession(group), "ma-cross", 2);
+            follower(registry, raised).withClock(Clock.fixed(CLOCK.instant().plusSeconds(9), IST)).run(raised, group, DAY);
+            // past the daily-loss check: refused only by the lots already held
+            assertThat(intentState(a)).as("after a restart").isEqualTo("REJECTED_MAX_LOTS");
+
+            // lowering it again below the day's loss latches on the next entry
+            jdbc.update("update acct.broker_account set daily_loss_limit = 5000 where id = ?", a.id());
+            BrokerAccount lowered = new AccountStore(dataSource).byId(a.id()).orElseThrow();
+            enter(group, signalSession(group), "oi-burst-cross", 1);
+            follower(registry, lowered).withClock(Clock.fixed(CLOCK.instant().plusSeconds(10), IST)).run(lowered, group, DAY);
+            assertThat(intentState(a)).as("a limit lowered under the day's loss").isEqualTo("REJECTED_DAILY_LOSS");
         }
     }
 

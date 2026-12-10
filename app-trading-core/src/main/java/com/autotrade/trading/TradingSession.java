@@ -1058,9 +1058,9 @@ public final class TradingSession {
     }
 
     /**
-     * Releases {@code scope}, or every engaged switch for "ALL". The daily-loss switch (ACCOUNT scope engaged by risk)
-     * goes through the risk engine: with risk v16 one release a day, raising the day's loss limit by 10 % of equity;
-     * once used, it stays engaged (A-101).
+     * Releases {@code scope}, or every engaged switch for "ALL". A person's release of the daily-loss switch (ACCOUNT
+     * scope engaged by risk) overrides the daily loss limit for the rest of the day (user, 10 Dec 2026), whatever the
+     * risk file's v16 release count says; the application's own releases (A-101, A-614) keep their v16 rules.
      */
     public Release releaseKillSwitch(String scope) {
         return releaseKillSwitch(scope, "operator");
@@ -1087,16 +1087,18 @@ public final class TradingSession {
             }
             boolean dailyLoss = s.equals("ACCOUNT:" + settings.account()) && "risk".equals(e.by())
                     && e.reason() != null && e.reason().startsWith("daily loss limit");
-            if (dailyLoss && !risk.releaseDailyLoss()) {
-                refused = "the daily-loss kill switch was already released once today (limit now "
-                        + Math.round(risk.dailyLossLimit()) + "); it stays engaged";
-                continue;
+            if (dailyLoss) {
+                // user 10 Dec 2026: a person's release is always honored. Before, the switch engaged again at the next
+                // entry while the day's loss was still beyond the limit (six releases undone on PAPER-1 that day).
+                risk.releaseDailyLoss();                      // v16 bookkeeping only; its refusal no longer applies
+                risk.overrideDailyLoss(releasedBy.get());
             }
             if (killSwitch.release(s)) {
                 released.add(s);
                 if (dailyLoss) {
-                    log.warn("daily-loss kill switch released by {}: limit now {}, releases left {}", releasedBy.get(),
-                            Math.round(risk.dailyLossLimit()), risk.dailyLossReleasesLeft());
+                    log.warn("daily-loss kill switch released by {}: the daily loss limit ({}) is overridden for the rest "
+                            + "of the day (day so far {})", releasedBy.get(), Math.round(risk.dailyLossLimit()),
+                            oms == null ? 0 : Math.round(oms.dayPnl()));
                 }
             }
         }
@@ -1506,6 +1508,9 @@ public final class TradingSession {
             status.put("dailyLossReleasesLeft", risk.dailyLossReleasesLeft());
             status.put("dailyLossReleaseRaisePct", settings.risk().dailyLossReleaseRaisePct());
             status.put("dailyLossAutoRelease", settings.risk().dailyLossAutoRelease());
+            if (risk.dailyLossOverriddenBy() != null) {                              // a person's release, 10 Dec 2026
+                status.put("dailyLossOverriddenBy", risk.dailyLossOverriddenBy());
+            }
             status.put("budgetScale", Math.round(settings.risk().budgetScale() * 100) / 100.0);
             status.put("killSwitches", killSwitch.engaged().keySet());
             List<Map<String, Object>> positions = new ArrayList<>();

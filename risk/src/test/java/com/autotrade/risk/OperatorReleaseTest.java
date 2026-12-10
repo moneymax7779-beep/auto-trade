@@ -4,6 +4,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.within;
 
 import java.nio.file.Path;
+import java.time.Instant;
+import java.time.LocalTime;
 
 import org.junit.jupiter.api.Test;
 
@@ -38,5 +40,40 @@ class OperatorReleaseTest {
         assertThat(v12.limits().dailyLossAutoRelease()).isFalse();
         assertThat(v12.releaseDailyLoss()).isTrue();
         assertThat(v12.dailyLossLimit()).isCloseTo(235_244.9, within(0.01));
+    }
+
+    /** 10 Dec 2026, PAPER-1 on v78 (equity about Rs 7.02 L, limit 22 %): six releases were each undone at the next entry. */
+    @Test
+    void aPersonsReleaseOfTheDailyLossSwitchHoldsForTheRestOfTheDay() {
+        KillSwitch kill = new KillSwitch((scope, e) -> { });
+        RiskLimits limits = RiskLimits.from(ThresholdConfig.load(Path.of("..", "config", "risk", "paper-risk.v78.yaml")))
+                .withEquity(702_135);
+        RiskEngine v78 = new RiskEngine(limits, kill);
+        Instant at = Instant.parse("2026-12-10T07:40:00Z");
+        RiskCheck etr = new RiskCheck("PAPER-1", "expiry-trend-rider", "SENSEX", false, 1, 0, 0, -162_472, 1, 1, 1,
+                LocalTime.of(13, 10), 0);
+
+        assertThat(v78.checkEntry(etr, at).reason()).isEqualTo("daily loss limit");
+        assertThat(kill.blocking("PAPER-1", "expiry-trend-rider")).isPresent();
+
+        // the release as it was: the switch is off, the next entry engages it again
+        kill.release("ACCOUNT:PAPER-1");
+        assertThat(v78.releaseDailyLoss()).isTrue();
+        assertThat(v78.checkEntry(etr, at).reason()).isEqualTo("daily loss limit");
+
+        // a person's release now overrides the limit for the day: no refusal, no new engagement, even as the loss grows
+        kill.release("ACCOUNT:PAPER-1");
+        v78.overrideDailyLoss("satyacp99");
+        assertThat(v78.dailyLossOverriddenBy()).isEqualTo("satyacp99");
+        assertThat(v78.checkEntry(etr, at).approved()).isTrue();
+        RiskCheck worse = new RiskCheck("PAPER-1", "wall-break-rider", "SENSEX", false, 1, 0, 0, -300_000, 1, 1, 1,
+                LocalTime.of(13, 56), 0);
+        assertThat(v78.checkEntry(worse, at).approved()).isTrue();
+        assertThat(kill.engaged()).isEmpty();
+
+        // other checks still apply
+        RiskCheck late = new RiskCheck("PAPER-1", "expiry-trend-rider", "SENSEX", false, 1, 0, 0, -162_472, 1, 1, 1,
+                LocalTime.of(15, 10), 0);
+        assertThat(v78.checkEntry(late, at).approved()).isFalse();
     }
 }

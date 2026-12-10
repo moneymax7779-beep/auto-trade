@@ -57,6 +57,17 @@ test.describe("desktop", () => {
   test.use({ viewport: { width: 1536, height: 960 }, isMobile: false, hasTouch: false });
   test.beforeEach(({}, info) => { test.skip(info.project.name !== "small-375", "desktop checks run once"); });
 
+  test("a person's release of the daily-loss switch overrides the day's limit and says so (10 Dec 2026)", async ({ page }) => {
+    await overview(page, { dayPnl: -162472, dailyLossLimit: 154470, killSwitches: ["ACCOUNT:PAPER-1"] });
+    await page.goto("/live");
+    await expect(page.getByText("overrides today's loss limit (₹1,54,470)")).toBeVisible();
+    await expect(page.getByText(/engages again/)).toHaveCount(0);
+
+    await overview(page, { dayPnl: -162472, dailyLossLimit: 154470, killSwitches: [], dailyLossOverriddenBy: "satyacp99" });
+    await page.goto("/live");
+    await expect(page.getByText(/overridden by satyacp99/)).toContainText("day so far ₹-1,62,472");
+  });
+
   test("the command center: system bar, key numbers, equity, indices, books, strategies, events", async ({ page }) => {
     const errors = await overview(page);
     await page.goto("/live");
