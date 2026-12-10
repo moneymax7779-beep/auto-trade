@@ -123,13 +123,14 @@ interface ManualDetail extends ManualAccount {
 }
 
 const INDICES = ["NIFTY", "SENSEX"] as const;
-/** The most lots one manual buy takes (ManualOrders.MAX_LOTS). */
-const MAX_LOTS = 10;
-/** The trader's own lots as typed (user 10 Dec 2026): null = the automatic size (empty), NaN = not a size. */
+/**
+ * The trader's own lots as typed (user 10 Dec 2026): null = the automatic size (empty), NaN = not a size. No fixed
+ * ceiling ("maximum lots should be on the capital"): the quote cuts what the account's capital cannot pay for.
+ */
 const parseLots = (t: string) => {
   if (!t.trim()) return null;
   const n = Number(t);
-  return Number.isInteger(n) && n >= 1 && n <= MAX_LOTS ? n : NaN;
+  return Number.isInteger(n) && n >= 1 ? n : NaN;
 };
 
 /** Where a card's index lines came from: the chart's drawn ticket, typed on the card, or none (the 25 % stop). */
@@ -186,7 +187,7 @@ export function useManualTradeShown() {
 
 /** What the buttons do, said once (the line keeps it in the label's tooltip). */
 const HOW = "you pick CE or PE; the strike (delta ≈ 0.55, nearest expiry) and the lots are chosen for you, or type your own "
-  + "lots (1 to " + MAX_LOTS + ") in Lots. With an index "
+  + "lots in Lots (up to what the account's capital pays for). With an index "
   + "stop line (drawn on the chart or typed on the card) the position is sold when the index reaches it and the size "
   + "keeps the loss there within about 2 % of capital, with a wider broker stop under it; without one, a 25 % broker stop. You exit";
 
@@ -335,7 +336,7 @@ function ManualAccountView({ accountId, index, compact, picker, draft = null }: 
   const pending = a.orders.some((o) => o.underlying === index && working(o));
   const buyBlocked = !a.canBuy ? "your role cannot buy on this account" : a.blocked ? a.blocked : live && a.liveBlocked ? `LIVE buy blocked: ${a.liveBlocked}`
     : a.killSwitch ? `kill switch engaged: ${a.killSwitch}` : openHere.length > 0 ? `holds ${openHere[0].symbol}: EXIT it first`
-    : pending ? "a buy is still working" : want != null && Number.isNaN(want) ? `lots: a whole number from 1 to ${MAX_LOTS}, or empty for the automatic size` : null;
+    : pending ? "a buy is still working" : want != null && Number.isNaN(want) ? "lots: a whole number, 1 or more, or empty for the automatic size" : null;
   const busy = quote.isPending || buy.isPending || exit.isPending;
 
   const line = picker !== undefined;
@@ -403,13 +404,14 @@ function ManualAccountView({ accountId, index, compact, picker, draft = null }: 
   // review 8 Dec 2026: a held Enter repeats clicks; a repeat must never be the second click of a LIVE order
   const noRepeat = (e: KeyboardEvent) => { if (e.repeat) e.preventDefault(); };
   const ring = (side: "CE" | "PE") => (armedHere(side) ? " ring-2 ring-amber-400 ring-offset-1 ring-offset-bg" : "");
-  // the Lots box (user 10 Dec 2026): empty = the automatic size; the arrows step 1..MAX_LOTS, or type a number
+  // the Lots box (user 10 Dec 2026): empty = the automatic size; the arrows step from 1, or type a number; the most is
+  // what the account's capital pays for (the quote says it)
   const lotsBox = (
     // a phone's line puts it on the second row with the account (the first keeps the badge and the three buttons)
     <label className={`${line ? "order-3 sm:order-none" : ""} flex shrink-0 items-center gap-1 text-xs text-muted`}
-      title={`Lots to buy: 1 to ${MAX_LOTS}, or empty for the automatic size (the loss at the stop within about 2 % of capital)`}>
+      title="Lots to buy: 1 or more, up to what the account's capital pays for; or empty for the automatic size (the loss at the stop within about 2 % of capital)">
       Lots
-      <input aria-label="Lots" type="number" inputMode="numeric" min={1} max={MAX_LOTS} step={1} placeholder="auto"
+      <input aria-label="Lots" type="number" inputMode="numeric" min={1} step={1} placeholder="auto"
         value={lotsIn} onChange={(e) => setLotsIn(e.target.value)} disabled={buy.isPending}
         className={`w-16 rounded border bg-bg px-1.5 py-0.5 text-sm text-text ${want != null && Number.isNaN(want) ? "border-down" : "border-line"}`} />
     </label>
@@ -697,7 +699,7 @@ function CardSummary({ q, side, account, mode, broker, live }: { q: ManualQuote;
     <b key="c">{q.strike.toLocaleString("en-IN")} {side}</b>,
     <span key="d">Δ{q.delta == null ? "–" : Math.abs(q.delta).toFixed(2)}</span>,
     <b key="l">{q.lots} lot{q.lots === 1 ? "" : "s"}{q.ownLots
-      ? <span className="font-normal text-muted"> (yours{q.autoLots != null && q.autoLots !== q.lots ? `; auto ${q.autoLots}` : ""})</span> : null}</b>,
+      ? <span className="font-normal text-muted"> (yours{q.autoLots != null && q.autoLots !== q.lots ? `; auto ${q.autoLots}` : ""}{q.maxLots != null ? `; capital pays for ${q.maxLots}` : ""})</span> : null}</b>,
     <span key="p">{rupees(q.cost)} @ {px(q.ask)}</span>,
   ];
   const share = [q.capital > 0 ? `${(100 * loss / q.capital).toFixed(1)} % of capital` : null,

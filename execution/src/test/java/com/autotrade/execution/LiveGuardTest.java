@@ -189,6 +189,20 @@ class LiveGuardTest {
         assertThat(LiveGuard.ourContracts(book, "MIS")).containsExactly("NSE_FO|47172");
     }
 
+    /** User 10 Dec 2026: a trader's manual LIVE buy honors only the account's loss limit: the contracts cap lets it by. */
+    @Test
+    void aManualBuyIsNotRefusedByTheContractsCapItsOtherChecksStay() {
+        book.add(order("F11E1", "NSE_FO|47171", OrderSide.BUY, OrderStatus.FILLED, LOT, LOT));
+        book.add(order("F12E1", "NSE_FO|47172", OrderSide.BUY, OrderStatus.FILLED, LOT, LOT));
+        assertThatThrownBy(() -> guard.place(buy("F13E1", "NSE_FO|47173", LOT))).hasMessageContaining("max 2 contracts");
+        LiveGuard.manual(() -> { guard.place(buy("F13E1", "NSE_FO|47173", LOT)); return null; });
+        assertThat(sent).as("the manual buy, past the cap").hasSize(1);
+        assertThatThrownBy(() -> guard.place(buy("F14E1", "NSE_FO|47174", LOT)))
+                .as("the flag holds for that place only").hasMessageContaining("max 2 contracts");
+        assertThatThrownBy(() -> LiveGuard.manual(() -> { guard.place(buy("F15E1", "NSE_FO|47175", 100 * LOT)); return null; }))
+                .as("lots per order still checked").hasMessageContaining("is over");
+    }
+
     @Test
     void handNrmlOrdersNeitherTakeAContractSlotNorMakeAnMisSellSafe() {
         // validation 16 Nov 2026: ZERODHA-1's hand trades are NRML; the guard counted them as MIS holdings

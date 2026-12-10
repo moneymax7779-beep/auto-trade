@@ -274,9 +274,9 @@ test.describe("desktop", () => {
       const u = new URL(r.request().url());
       quotes.push(u.search);
       const own = u.searchParams.get("lots");
-      const n = own ? Number(own) : 2;
+      const n = own ? Math.min(Number(own), 40) : 2;           // the account's capital pays for 40 lots
       return r.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ ...QUOTE, lots: n,
-        quantity: 65 * n, autoLots: 2, ownLots: own != null, maxLots: 10,
+        quantity: 65 * n, autoLots: 2, ownLots: own != null, maxLots: 40,
         warnings: n > 2 ? [`${n} lot(s) lose about Rs ${(1950 * n).toLocaleString("en-IN")} at the broker stop: over the Rs 4,000 (2.0 % of the capital) that the automatic size of 2 lot(s) keeps to`] : [] }) });
     });
     page.on("request", (r) => { if (r.method() === "POST" && r.url().endsWith("/manual/buy")) buys.push(r.postDataJSON()); });
@@ -288,7 +288,7 @@ test.describe("desktop", () => {
     await line.getByRole("button", { name: "BUY NIFTY CE" }).click();
     await expect.poll(() => quotes.at(-1)).toContain("lots=4");
     await expect(line.getByRole("button", { name: "BUY 4 lots 25600 CE" })).toBeVisible();
-    await expect(line).toContainText("(yours; auto 2)");
+    await expect(line).toContainText("(yours; auto 2; capital pays for 40)");
     await expect(line).toContainText("over the Rs 4,000");
     // a change while the card is open: the button is not armed with the old size, a fresh quote arms the new one
     await lots.fill("3");
@@ -303,9 +303,14 @@ test.describe("desktop", () => {
     expect(buys[0]).toEqual({ underlying: "NIFTY", side: "CE", symbol: "NIFTY 25600 CE 08 DEC 26", lots: 3, ownLots: true,
       confirm: "BUY" });
     // not a size: the buttons say why and buy nothing
-    await lots.fill("12");
+    await lots.fill("0");
     await expect(line.getByRole("button", { name: "BUY NIFTY CE" })).toBeDisabled();
-    await expect(line).toContainText("lots: a whole number from 1 to 10");
+    await expect(line).toContainText("lots: a whole number, 1 or more");
+    // user 10 Dec 2026: no fixed 10; more than the capital pays for is quoted at what it pays for
+    await lots.fill("60");
+    await line.getByRole("button", { name: "BUY NIFTY CE" }).click();
+    await expect.poll(() => quotes.at(-1)).toContain("lots=60");
+    await expect(line.getByRole("button", { name: "BUY 40 lots 25600 CE" })).toBeVisible();
     // empty again: the automatic size, no lots in the quote
     await lots.fill("");
     await line.getByRole("button", { name: "BUY NIFTY PE" }).click();
