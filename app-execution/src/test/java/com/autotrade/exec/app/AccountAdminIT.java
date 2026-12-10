@@ -230,7 +230,7 @@ class AccountAdminIT {
                 null, null, 0.0))).as("back to one lot on any file").containsEntry("sizeStepPct", 0.0);
     }
 
-    /** Fix 2 (V82, user 10 Dec 2026): the hand-trade switch is off by default and only an OWNER or ADMIN turns it on. */
+    /** Fix 2 (V85, user 10 Dec 2026): the hand-trade switch is off by default and only an OWNER or ADMIN turns it on. */
     @Test
     void theHandTradeSwitchIsOffByDefaultAndAnOwnersToTurnOn() {
         long id = ((Number) api.create("local-owner", zerodha("ZERODHA-HAND", "AB7777", 100_000, 10_000.0)).get("id"))

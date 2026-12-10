@@ -1148,7 +1148,7 @@ class LiveIT {
 
     @Test
     void aHandBuyIsAdoptedOnlyWithTheSwitchOnThenGetsTheBrokerStopAndIsSoldByAFlatten() throws Exception {
-        // fix 2 (V82, user 10 Dec 2026): a hand buy in Kite had no stop and no platform exit; with the account's switch on
+        // fix 2 (V85, user 10 Dec 2026): a hand buy in Kite had no stop and no platform exit; with the account's switch on
         // it is adopted as a 'hand' position (the kill switch still stops entries), stopped and flattened like ours
         long group = group();
         BrokerAccount a = account(group, true, "ma-cross");
@@ -1196,7 +1196,7 @@ class LiveIT {
 
     @Test
     void aBuyWithOurTagIsNeverAdoptedAsAHandTrade() throws Exception {
-        // fix 2 (V82): the switch on, but the extra holding came from an order tagged ours (a fill of ours not booked yet):
+        // fix 2 (V85): the switch on, but the extra holding came from an order tagged ours (a fill of ours not booked yet):
         // never taken for a hand trade; the difference stands and engages the kill switch as before
         long group = group();
         BrokerAccount a = account(group, true, "ma-cross");

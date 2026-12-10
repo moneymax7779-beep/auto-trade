@@ -50,7 +50,7 @@ public final class BrokerReconciler {
 
     /**
      * {@code skipped}: why nothing was judged (an exit ran on the account during the check), else null. {@code adopted}:
-     * hand positions adopted by this check (fix 2, V82): their broker stops are placed by the account's next turn.
+     * hand positions adopted by this check (fix 2, V85): their broker stops are placed by the account's next turn.
      */
     public record Check(boolean matched, List<String> differences, String skipped, int adopted) {
         public Check(boolean matched, List<String> differences) {
@@ -66,7 +66,7 @@ public final class BrokerReconciler {
         }
     }
 
-    /** The strategy of a position adopted from a hand trade (fix 2, V82); {@link FanOut} never copies it. */
+    /** The strategy of a position adopted from a hand trade (fix 2, V85); {@link FanOut} never copies it. */
     public static final String HAND = "hand";
 
     /**
@@ -193,7 +193,7 @@ public final class BrokerReconciler {
             if (again && o > 0 && t == 0 && bookHandSale(account, books, key, since)) {
                 continue;
             }
-            // fix 2 (V82): the broker holds more than ours for the second check in a row: a hand buy, adopted when the
+            // fix 2 (V85): the broker holds more than ours for the second check in a row: a hand buy, adopted when the
             // account's switch is on and today's fills that are not ours explain it (else it stands, as before)
             if (again && manageHand && t > o && o >= 0 && adoptHandPosition(account, books, key, t - o, positions, broker.product())) {
                 adopted++;
@@ -235,7 +235,7 @@ public final class BrokerReconciler {
         return new Check(differences.isEmpty(), differences, null, adopted);
     }
 
-    /** The account's V82 switch: hand positions adopted and managed (false when the column or account is not there). */
+    /** The account's V85 switch: hand positions adopted and managed (false when the column or account is not there). */
     private boolean managesHandPositions(BrokerAccount account) {
         try {
             return jdbc.queryForList("select manage_hand_positions from acct.broker_account where id = ?", Boolean.class,
