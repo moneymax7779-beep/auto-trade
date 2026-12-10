@@ -261,6 +261,11 @@ public final class JdbcLabStore implements LabSink {
         }, runId);
     }
 
+    /** The last session this run has finished (the nightly forward run's watermark), or null. */
+    public LocalDate lastSession() {
+        return jdbc.queryForObject("select last_session from lab.run where id = ?", LocalDate.class, runId);
+    }
+
     @Override
     public void runEnded(LocalDate lastSession) {
         flush();

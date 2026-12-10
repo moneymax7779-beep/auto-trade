@@ -62,7 +62,14 @@ public final class Lab {
      * </ol>
      */
     public static java.util.function.BiFunction<String, LocalDate, Double> settlementFrom(DataSource dataSource) {
-        JdbcTemplate jdbc = new JdbcTemplate(dataSource);
+        return settlementFrom(dataSource, dataSource);
+    }
+
+    /** As {@link #settlementFrom(DataSource)}, with lab.settlement in the lab's own database and md.* in the capture's. */
+    public static java.util.function.BiFunction<String, LocalDate, Double> settlementFrom(DataSource labDb,
+                                                                                          DataSource marketData) {
+        JdbcTemplate jdbc = new JdbcTemplate(labDb);
+        JdbcTemplate md = new JdbcTemplate(marketData);
         return (und, expiry) -> {
             try {
                 List<Double> fsp = jdbc.queryForList("select price::float8 from lab.settlement where underlying = ? "
@@ -76,7 +83,7 @@ public final class Lab {
             if (!expiry.isBefore(LabEngine.CAS2)) {
                 return null;
             }
-            List<Double> close = jdbc.queryForList("select price from md.index_tick where session_date = ? and "
+            List<Double> close = md.queryForList("select price from md.index_tick where session_date = ? and "
                     + "underlying = ? and price > 0 and (recv_ts at time zone 'Asia/Kolkata')::time between time '15:35' "
                     + "and time '15:50' order by recv_ts desc limit 1", Double.class, expiry, und);
             return close.isEmpty() ? null : close.getFirst();

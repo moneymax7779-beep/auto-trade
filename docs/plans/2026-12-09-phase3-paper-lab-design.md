@@ -99,7 +99,7 @@ the account holder's word: `--mode=lab-unpause --arm=ID [--run=N]` writes a requ
 next session start (its drawdown then measured from there, streak and SPRT restarted; logged as ARM_UNPAUSED). It is
 a request, not an edit of the guard row, because a running live lab would overwrite that at its next save. The daily report lists each arm: label, trades, net, PF, SPRT state, paused or not.
 
-## 4. Architecture (built 9 Dec 2026, worktree `auto-trade-lab`, branch `feature/paper-lab`, uncommitted)
+## 4. Architecture (built 9 Dec 2026, worktree `auto-trade-lab`, branch `feature/paper-lab`; committed cc25ef9d, pushed)
 
 ### 4.1 Why a separate module, not the existing OMS
 
@@ -258,3 +258,40 @@ slot and settles once recorded; a feed stop before the day end settles at the ne
 the stop fire; an unquoted short is never filled; hedge premium kept out of the credit; profit-form rule ≡ registered
 rule; restart day start from persisted marks; run-scoped state and orphan count; settlement source against real tables
 (official close before CAS 2.0, recorded price after, a recorded price always wins).
+
+## 8. lab.v2 and the forward run, 10 Dec 2026 (account holder: "Yes, do both")
+
+**lab.v2** (`config/lab/lab.v2.yaml`) changes labels only: `if-w2-sl15` CANDIDATE → RESEARCH_FAILED, because its
+re-settled hold-out fails its own gate (+₹10.8 K / 34, PF 1.08, t 0.19; ledger "A-850 amendment"). No arm is CANDIDATE,
+so every structure goes to SHADOW-LAB: nothing is booked to PAPER-SELL or PAPER-FUT and the pool takes nothing. Its
+guard mean is the corrected 151-cycle mean (536); sd and worst drawdown are v1's. The default lab file is now v2. A
+test checks that v2 has the same arms with the same rule parameters as v1 and no CANDIDATE.
+
+**Why not the live tee on the Mac container.** On 10 Dec the Mac PAPER container runs d9faa958 and its database is at
+V70; main is at V78 and the lab needs V79. Switching the flag on would mean redeploying the live PAPER container and
+applying nine migrations to its database during the PAPER-1 freeze. Not done.
+
+**What runs instead: `--mode=lab-forward`**, nightly inside the installed daily sync (after the bhavcopy settlement
+fetch). It replays each finished session's own capture into one continuing LIVE run, restored from the run's saved
+state, so positions, arm memory and guards carry from night to night exactly as the live tee would (decisions are made
+once a minute on the previous minute's state either way; only real-time alerts are lost). Details:
+
+- Its own database `autotrade_lab` on the same Postgres server (`--autotrade.lab.db-url`), migrated by Flyway inside
+  the lab on first use; a URL equal to the trading database is refused, so Flyway never runs on the trading one.
+  Market data (`md.*`) and FII OI are read from the trading database, read only.
+- Watermark: `lab.run.last_session`. A missed night is caught up the next night; a session with no capture is logged
+  (NO_CAPTURE) and skipped; an error stops the run at the last finished day. Today is taken only after 15:50 IST.
+- `--fsp-file` loads the bhavcopy settlement prices (`trackers/fsp.csv`) first, so CAS 2.0 expiries waiting in
+  SETTLEMENT_PENDING settle the night the price is published.
+- Refused while `autotrade.lab.enabled` is on (both would write the same run).
+- Image `autotrade-trading-core:lab-4b7b01bc` (d389cffd + lab.v2 + lab-forward, not yet committed); config snapshot in
+  `~/.autotrade-sync/lab/config`; logs in `~/.autotrade-sync/lab/logs/`. Report any time:
+  `--mode=lab-report --run=1 --autotrade.lab.db-url=jdbc:postgresql://postgres:5432/autotrade_lab`.
+
+**First night**, run by hand on 10 Dec: session 9 Dec (the first after the research data), 7.24 M events, run 1. Ten
+option structures opened (all SHADOW_LAB); the five intraday futures arms traded twice each and lost all ten trades
+(−₹32.9 K together, costs ₹9.9 K). Trading database checked after: still V70, no lab schema. A second run the same
+day reported "up to date" and changed nothing.
+
+**Reading the record.** The promotion framework (audit §8) needs at least 30 forward cycles before any arm can be
+discussed; for the weekly flies that is about 15 weeks per underlying. Until then the record is collected, not read.

@@ -427,6 +427,37 @@ class LabEngineTest {
                 .isEmpty();
     }
 
+    @Test
+    void labV2HasNoArmThatBooksToAnAccount() throws Exception {
+        Path v1 = Path.of("..", "config", "lab", "lab.v1.yaml"), v2 = Path.of("..", "config", "lab", "lab.v2.yaml");
+        if (!Files.exists(v2)) {
+            return;
+        }
+        LabConfig a = LabConfig.load(v1), b = LabConfig.load(v2);
+        assertThat(b.arms).hasSize(18);
+        assertThat(b.arms).noneMatch(x -> x.label() == Structure.Label.CANDIDATE);   // all SHADOW_LAB: nothing to the pool
+        assertThat(b.arms.stream().filter(x -> x.id().equals("if-w2-sl15")).findFirst().orElseThrow().label())
+                .isEqualTo(Structure.Label.RESEARCH_FAILED);
+        // labels only: the same arms with the same switches (Params records compare every rule field)
+        assertThat(b.arms.stream().map(Arm::id).toList()).isEqualTo(a.arms.stream().map(Arm::id).toList());
+        for (int i = 0; i < a.arms.size(); i++) {
+            if (a.arms.get(i) instanceof com.autotrade.lab.arms.OptionSellArm x
+                    && b.arms.get(i) instanceof com.autotrade.lab.arms.OptionSellArm y) {
+                assertThat(y.params()).usingRecursiveComparison().ignoringFields("label").isEqualTo(x.params());
+            }
+        }
+
+        // and in the engine: an if-w2-sl15 fly under v2 goes to SHADOW_LAB, never PAPER_SELL
+        LabSink.Memory sink = new LabSink.Memory();
+        LabConfig one = config(FLY.replace("label: CANDIDATE", "label: RESEARCH_FAILED"));
+        LabEngine e = engine(one, sink);
+        e.accept(index(ENTRY, "09:59:30", 26010));
+        flyQuotes(e, ENTRY, "09:59:40", 150, 151, 140, 141, 20, 21, 19, 20);
+        e.accept(index(ENTRY, "10:00:05", 26012));
+        assertThat(sink.structures).hasSize(1);
+        assertThat(sink.structures.getFirst().book()).isEqualTo(Structure.Book.SHADOW_LAB);
+    }
+
     /** A fly held from ENTRY to EXPIRY, settled on 26,150 (−100 points vs a 249 credit); the pool it books into. */
     private PoolGuard settledFly(LabSink.Memory sink, double settle) {
         LabConfig cfg = config(FLY);
