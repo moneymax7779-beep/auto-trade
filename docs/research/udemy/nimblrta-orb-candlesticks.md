@@ -176,7 +176,7 @@ screening at the user's request).
 | — | CCI(8) pyramids | Adds on pullbacks | — | Not proposed: pyramids exist in etr, and adding size to ORB trades multiplies its known false-start losses |
 | — | DTR from broker margin, time cycles | — | — | **Reject** (section 0.3) |
 
-**Results (19 Nov): N1 = A-498 FAIL** (the course version doesn't beat a plain 5-minute ORB in H2, though it doubles the mean per trade); **N3 = A-499 FAIL** (skipping late breaks removes mostly winners: brtr-v1 −4.48 L). **A-500 (2024–26 bars) FAIL**: the course version is positive in every year in index points but only +0.059 %/trade and shrinking (0.083 → 0.053 → 0.033 %), below option costs; the late-break variant does not hold (53 % wins). Study: `docs/studies/2026-11-19-a498-a499-nimblrta-orb.md`.
+**Results (19 Nov): N1 = A-498 FAIL** (the course version doesn't beat a plain 5-minute ORB in H2, though it doubles the mean per trade); **N3 = A-499 FAIL** (skipping late breaks removes mostly winners: brtr-v1 −4.48 L). **A-500 (2024–26 bars) FAIL**: the course version is positive in every year in index points but only +0.059 %/trade and shrinking (0.083 → 0.053 → 0.033 %), below option costs; the late-break variant does not hold (53 % wins). **A-501 FAIL**: the course's momentum gate on brtr-v1 entries would have cut tick-day net from +6.94 L to +0.71 L and 2025 bars from +13.82 L to +5.97 L. The course is closed. Study: `docs/studies/2026-11-19-a498-a499-nimblrta-orb.md`.
 
 **Recommendation (as written before the tests): N1 first.** It is one descriptive index-point screen (the A-409 format) and answers whether the
 course's specific filters change the ORB picture. N3 can run beside it at almost no cost, because it only re-reads

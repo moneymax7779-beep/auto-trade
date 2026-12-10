@@ -8,7 +8,8 @@ Personal research notes from the user's Udemy subscription, read 19 Nov 2026. Wr
 - **How it was read:**
   - All 14 lectures were read end to end from the course's own English captions. These are auto-generated, so
     words are garbled in places: "sheer short" = sure shot, "rains" = range, "colour sense" = colour change.
-  - About 45 video frames were then sampled across all 14 lectures to check what the drawings show.
+  - 38 video frames were then sampled from 12 of the 14 lectures (none from L1 or L8) to check what the drawings
+    show. The videos were not watched end to end.
   - 20 of those frames are kept in [`price-action-binary/`](price-action-binary/). They are course frames for
     private reference: do not publish them.
 - The notes are in my own words; no course text is copied.

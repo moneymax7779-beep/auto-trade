@@ -1,0 +1,7 @@
+quarters [np.str_('2024Q4'), np.str_('2025Q1'), np.str_('2025Q2'), np.str_('2025Q3'), np.str_('2025Q4'), np.str_('2026Q1'), np.str_('2026Q2'), np.str_('2026Q3')] features 66
+test 2025Q3: tau 0.5 (inner-val gain 91,650)  exits   15  gain      224,162
+test 2025Q4: tau 0.5 (inner-val gain 102,480)  exits   12  gain      417,015
+test 2026Q1: tau 0.3 (inner-val gain 1,209,874)  exits   27  gain     -517,461
+test 2026Q2: tau 0.5 (inner-val gain 442,425)  exits    3  gain     -266,045
+test 2026Q3: tau 0.5 (inner-val gain 462,830)  exits    0  gain            0
+[0dte] C7 total -142,329  test halves 677,657 | -819,986  positive quarters 2/5  exits 57  placebo95 1,200,880  FAIL

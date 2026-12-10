@@ -1,0 +1,32 @@
+half at +20% if range_adr<=0.5 (quiet day)   n=  102 total     -376,765 H1    -117,194 H2    -259,572 plac95    485,571 mean/sd H1 0.095->0.099 H2 0.026->0.019  FAIL
+half at +20% if range_adr<=0.7               n=  382 total     -996,552 H1    -583,155 H2    -413,398 plac95  1,311,584 mean/sd H1 0.095->0.090 H2 0.026->0.015  FAIL
+half at +20% if range_adr>=1.2 (exhausted)   n=  164 total     -263,371 H1    -367,582 H2     104,212 plac95    720,513 mean/sd H1 0.095->0.105 H2 0.026->0.031  FAIL
+half at +20% if er60<=0.08 (choppy hour)     n=  260 total   -1,264,533 H1    -383,699 H2    -880,835 plac95    968,424 mean/sd H1 0.095->0.093 H2 0.026->0.000  FAIL
+half at +20% if trendness<=0.3 (range day)   n=  172 total   -1,317,092 H1    -277,242 H2  -1,039,850 plac95    753,962 mean/sd H1 0.095->0.095 H2 0.026->-0.005  FAIL
+half at +20% if breadth_with<=0.5            n=  191 total     -370,806 H1    -258,620 H2    -112,186 plac95    743,237 mean/sd H1 0.095->0.095 H2 0.026->0.023  FAIL
+half at +20% if level ahead <=0.5 sig        n=  411 total   -2,731,448 H1  -1,020,055 H2  -1,711,393 plac95  1,361,440 mean/sd H1 0.095->0.094 H2 0.026->-0.033  FAIL
+half at +20% if OI wall ahead <=1 sig        n=  317 total     -899,827 H1    -109,905 H2    -789,922 plac95  1,152,141 mean/sd H1 0.095->0.103 H2 0.026->0.004  FAIL
+half at +20% if sister lagging (rs_day>=1)   n=  308 total     -429,553 H1    -424,385 H2      -5,167 plac95  1,058,764 mean/sd H1 0.095->0.094 H2 0.026->0.027  FAIL
+half at +20% if prev day quiet-range day (adr10<=0.8) n=  253 total     -225,211 H1      32,399 H2    -257,610 plac95    921,126 mean/sd H1 0.095->0.096 H2 0.026->0.020  FAIL
+half at +20% if 0DTE after 13:15             n=  115 total   -1,214,462 H1    -682,730 H2    -531,732 plac95    525,539 mean/sd H1 0.095->0.084 H2 0.026->0.013  FAIL
+half at +30% if range_adr<=0.5 (quiet day)   n=   52 total      193,928 H1     133,467 H2      60,461 plac95    310,978 mean/sd H1 0.095->0.098 H2 0.026->0.028  FAIL
+half at +30% if range_adr<=0.7               n=  224 total     -784,476 H1    -776,983 H2      -7,493 plac95    840,906 mean/sd H1 0.095->0.083 H2 0.026->0.027  FAIL
+half at +30% if range_adr>=1.2 (exhausted)   n=  145 total     -244,490 H1    -361,173 H2     116,683 plac95    607,389 mean/sd H1 0.095->0.105 H2 0.026->0.032  FAIL
+half at +30% if er60<=0.08 (choppy hour)     n=  195 total     -806,438 H1     -59,461 H2    -746,977 plac95    753,640 mean/sd H1 0.095->0.101 H2 0.026->0.005  FAIL
+half at +30% if trendness<=0.3 (range day)   n=  114 total     -893,824 H1    -252,077 H2    -641,747 plac95    496,882 mean/sd H1 0.095->0.096 H2 0.026->0.009  FAIL
+half at +30% if breadth_with<=0.5            n=  108 total     -142,752 H1    -276,751 H2     133,999 plac95    455,147 mean/sd H1 0.095->0.095 H2 0.026->0.030  FAIL
+half at +30% if level ahead <=0.5 sig        n=  289 total   -2,311,410 H1  -1,047,216 H2  -1,264,194 plac95  1,055,764 mean/sd H1 0.095->0.091 H2 0.026->-0.014  FAIL
+half at +30% if OI wall ahead <=1 sig        n=  234 total     -642,809 H1    -290,714 H2    -352,095 plac95    858,454 mean/sd H1 0.095->0.097 H2 0.026->0.018  FAIL
+half at +30% if sister lagging (rs_day>=1)   n=  224 total     -348,912 H1    -376,435 H2      27,522 plac95    840,906 mean/sd H1 0.095->0.094 H2 0.026->0.028  FAIL
+half at +30% if prev day quiet-range day (adr10<=0.8) n=  196 total      -75,741 H1     -44,176 H2     -31,565 plac95    737,927 mean/sd H1 0.095->0.094 H2 0.026->0.026  FAIL
+half at +30% if 0DTE after 13:15             n=   99 total   -1,036,342 H1    -588,029 H2    -448,313 plac95    470,394 mean/sd H1 0.095->0.086 H2 0.026->0.016  FAIL
+half at +50% if range_adr<=0.7               n=   86 total     -547,806 H1    -488,691 H2     -59,115 plac95    417,200 mean/sd H1 0.095->0.090 H2 0.026->0.025  FAIL
+half at +50% if range_adr>=1.2 (exhausted)   n=  126 total      -43,848 H1     -36,128 H2      -7,720 plac95    554,861 mean/sd H1 0.095->0.113 H2 0.026->0.028  FAIL
+half at +50% if er60<=0.08 (choppy hour)     n=  125 total     -262,739 H1      91,129 H2    -353,868 plac95    542,826 mean/sd H1 0.095->0.100 H2 0.026->0.018  FAIL
+half at +50% if trendness<=0.3 (range day)   n=   41 total     -888,418 H1    -251,176 H2    -637,242 plac95    258,907 mean/sd H1 0.095->0.095 H2 0.026->0.009  FAIL
+half at +50% if breadth_with<=0.5            n=   39 total      -34,008 H1     -68,708 H2      34,699 plac95    230,598 mean/sd H1 0.095->0.094 H2 0.026->0.027  FAIL
+half at +50% if level ahead <=0.5 sig        n=  175 total     -871,733 H1    -282,856 H2    -588,878 plac95    684,691 mean/sd H1 0.095->0.110 H2 0.026->0.011  FAIL
+half at +50% if OI wall ahead <=1 sig        n=  141 total     -349,203 H1    -269,024 H2     -80,179 plac95    617,309 mean/sd H1 0.095->0.095 H2 0.026->0.027  FAIL
+half at +50% if sister lagging (rs_day>=1)   n=  142 total      421,748 H1    -188,603 H2     610,351 plac95    600,973 mean/sd H1 0.095->0.097 H2 0.026->0.044  FAIL
+half at +50% if prev day quiet-range day (adr10<=0.8) n=  121 total      106,752 H1     151,508 H2     -44,755 plac95    546,590 mean/sd H1 0.095->0.099 H2 0.026->0.025  FAIL
+half at +50% if 0DTE after 13:15             n=   76 total   -1,110,747 H1    -409,288 H2    -701,459 plac95    383,024 mean/sd H1 0.095->0.090 H2 0.026->0.007  FAIL

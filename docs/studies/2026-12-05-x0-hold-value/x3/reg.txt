@@ -1,0 +1,40 @@
+2693 positions, 432 days with positions, 434 days; baseline net 4,597,314
+C1 delta+gamma move < 15-min decay           n=   76 total      217,880 H1     -14,381 H2     232,261 plac95    752,885 mean/sd H1 0.095->0.096 H2 0.026->0.032  FAIL
+C2 book half +20% at level ahead             n=  347 total   -2,528,986 H1  -1,037,233 H2  -1,491,753 plac95  1,187,367 mean/sd H1 0.095->0.092 H2 0.026->-0.023  FAIL
+C3 own OI +2% & opposite OI falling (15m)    n= 1815 total   -3,386,822 H1  -2,748,701 H2    -638,121 plac95  9,215,729 mean/sd H1 0.095->0.065 H2 0.026->0.018  FAIL
+C4 sister index -1 sig against, own < 0.5    n= 1542 total   -3,410,581 H1  -1,915,513 H2  -1,495,068 plac95  8,083,220 mean/sd H1 0.095->0.064 H2 0.026->-0.027  FAIL
+C4b breadth against (< 30 % with)            n=  239 total     -545,261 H1    -213,677 H2    -331,583 plac95  1,770,959 mean/sd H1 0.095->0.090 H2 0.026->0.016  FAIL
+C5 book half +20% after 1.0x ADR range       n=  284 total   -1,055,499 H1    -523,767 H2    -531,732 plac95  1,007,144 mean/sd H1 0.095->0.107 H2 0.026->0.013  FAIL
+C6 book half +50%, rest breakeven            n=  333 total   -2,197,277 H1  -1,338,587 H2    -858,689 plac95  1,159,041 mean/sd H1 0.095->0.088 H2 0.026->0.001  FAIL
+-- sensitivity (not registered): C1 with calendar-time decay
+C1cal                                        n=    0 total            0 H1           0 H2           0 plac95          0 mean/sd H1 0.095->0.095 H2 0.026->0.026  FAIL
+-- exploratory partial booking grid
+book 0.33 at +10%, rest strategy             n= 1305 total   -1,804,920 H1  -1,558,590 H2    -246,331 plac95  2,344,912 mean/sd H1 0.095->0.078 H2 0.026->0.026  FAIL
+book 0.33 at +10%, rest breakeven            n= 1305 total   -3,843,588 H1  -4,166,988 H2     323,400 plac95  2,344,912 mean/sd H1 0.095->-0.028 H2 0.026->0.056  FAIL
+book 0.50 at +10%, rest strategy             n= 1305 total   -2,734,728 H1  -2,361,500 H2    -373,228 plac95  3,552,896 mean/sd H1 0.095->0.062 H2 0.026->0.026  FAIL
+book 0.50 at +10%, rest breakeven            n= 1305 total   -4,256,122 H1  -4,308,066 H2      51,944 plac95  3,552,896 mean/sd H1 0.095->-0.042 H2 0.026->0.053  FAIL
+book 0.33 at +20%, rest strategy             n=  835 total   -2,133,601 H1  -1,167,642 H2    -965,959 plac95  1,590,155 mean/sd H1 0.095->0.089 H2 0.026->-0.003  FAIL
+book 0.33 at +20%, rest breakeven            n=  835 total   -3,895,793 H1  -2,220,516 H2  -1,675,277 plac95  1,590,155 mean/sd H1 0.095->0.062 H2 0.026->-0.032  FAIL
+book 0.50 at +20%, rest strategy             n=  835 total   -3,232,729 H1  -1,769,154 H2  -1,463,575 plac95  2,409,326 mean/sd H1 0.095->0.082 H2 0.026->-0.026  FAIL
+book 0.50 at +20%, rest breakeven            n=  835 total   -4,547,798 H1  -2,554,881 H2  -1,992,916 plac95  2,409,326 mean/sd H1 0.095->0.057 H2 0.026->-0.052  FAIL
+book 0.33 at +30%, rest strategy             n=  590 total   -1,868,530 H1  -1,242,017 H2    -626,514 plac95  1,208,995 mean/sd H1 0.095->0.084 H2 0.026->0.010  FAIL
+book 0.33 at +30%, rest breakeven            n=  590 total   -2,280,315 H1  -1,647,780 H2    -632,535 plac95  1,208,995 mean/sd H1 0.095->0.080 H2 0.026->0.010  FAIL
+book 0.50 at +30%, rest strategy             n=  590 total   -2,831,107 H1  -1,881,843 H2    -949,263 plac95  1,831,810 mean/sd H1 0.095->0.074 H2 0.026->-0.002  FAIL
+book 0.50 at +30%, rest breakeven            n=  590 total   -3,138,408 H1  -2,184,652 H2    -953,757 plac95  1,831,810 mean/sd H1 0.095->0.068 H2 0.026->-0.003  FAIL
+book 0.33 at +50%, rest strategy             n=  333 total   -1,395,789 H1    -833,170 H2    -562,618 plac95    764,967 mean/sd H1 0.095->0.093 H2 0.026->0.012  FAIL
+book 0.33 at +50%, rest breakeven            n=  333 total   -1,506,265 H1    -935,289 H2    -570,976 plac95    764,967 mean/sd H1 0.095->0.090 H2 0.026->0.011  FAIL
+book 0.50 at +50%, rest strategy             n=  333 total   -2,114,831 H1  -1,262,379 H2    -852,452 plac95  1,159,041 mean/sd H1 0.095->0.090 H2 0.026->0.001  FAIL
+book 0.50 at +50%, rest breakeven            n=  333 total   -2,197,277 H1  -1,338,587 H2    -858,689 plac95  1,159,041 mean/sd H1 0.095->0.088 H2 0.026->0.001  FAIL
+book 0.33 at +75%, rest strategy             n=  205 total     -764,189 H1    -476,304 H2    -287,885 plac95    554,730 mean/sd H1 0.095->0.101 H2 0.026->0.020  FAIL
+book 0.33 at +75%, rest breakeven            n=  205 total     -740,841 H1    -440,449 H2    -300,392 plac95    554,730 mean/sd H1 0.095->0.102 H2 0.026->0.020  FAIL
+book 0.50 at +75%, rest strategy             n=  205 total   -1,157,862 H1    -721,673 H2    -436,189 plac95    840,499 mean/sd H1 0.095->0.103 H2 0.026->0.016  FAIL
+book 0.50 at +75%, rest breakeven            n=  205 total   -1,140,438 H1    -694,915 H2    -445,523 plac95    840,499 mean/sd H1 0.095->0.104 H2 0.026->0.016  FAIL
+book 0.33 at +100%, rest strategy            n=  120 total     -781,960 H1    -469,729 H2    -312,231 plac95    367,682 mean/sd H1 0.095->0.097 H2 0.026->0.019  FAIL
+book 0.33 at +100%, rest breakeven           n=  120 total     -922,683 H1    -521,524 H2    -401,160 plac95    367,682 mean/sd H1 0.095->0.096 H2 0.026->0.016  FAIL
+book 0.50 at +100%, rest strategy            n=  120 total   -1,184,787 H1    -711,710 H2    -473,077 plac95    557,095 mean/sd H1 0.095->0.098 H2 0.026->0.015  FAIL
+book 0.50 at +100%, rest breakeven           n=  120 total   -1,289,805 H1    -750,363 H2    -539,442 plac95    557,095 mean/sd H1 0.095->0.097 H2 0.026->0.012  FAIL
+book 0.33 at +150%, rest strategy            n=   63 total     -441,592 H1    -260,817 H2    -180,775 plac95    218,538 mean/sd H1 0.095->0.099 H2 0.026->0.023  FAIL
+book 0.33 at +150%, rest breakeven           n=   63 total     -439,265 H1    -258,491 H2    -180,775 plac95    218,538 mean/sd H1 0.095->0.099 H2 0.026->0.023  FAIL
+book 0.50 at +150%, rest strategy            n=   63 total     -669,078 H1    -395,178 H2    -273,901 plac95    331,118 mean/sd H1 0.095->0.101 H2 0.026->0.020  FAIL
+book 0.50 at +150%, rest breakeven           n=   63 total     -667,342 H1    -393,441 H2    -273,901 plac95    331,118 mean/sd H1 0.095->0.101 H2 0.026->0.020  FAIL
+-- size reference: the same book at 75 % size (mean/sd is size-free; shown for the absolute cut)

@@ -1,0 +1,121 @@
+001|kmQ20J_3K7Q|558|Call Options Explained: Options Trading for Beginners
+002|FAwDrUqpGUI|522|Put Options Explained: Buying & Selling Put Options
+003|JzFZuEUh0DQ|599|Intrinsic Value Explained: What is it & How to Calculate it
+004|XO4GXFny8gM|716|Extrinsic Value Explained: Options Trading for Beginners
+005|qlsVYBRGkPM|537|Option Premium Explained: Options Trading for Beginners
+006|PM08yjp1WHQ|685|Strike Price Explained: Options Trading Concepts
+007|zXBo-ebwAvo|644|Options - OTM vs ITM Explained: Options Trading Concepts
+008|x1c6CsO5nyk|798|Expiration of Options Explained: Options Trading Concepts
+009|PIOnNoXgtCI|804|Options Expiration Explained - Options Trading Concepts
+010|yqIgnMGzSTU|872|Holding Options Through Expiration | Options Trading Concepts
+011|f-kfY0sUr8A|844|Which is More Profitable? Buying vs Selling Options | Options Trading for Beginners
+012|l_K_QiyfHWQ|731|Option Direction Explained | Options Trading Concepts
+013|uk3bcmJZvE0|1043|Option Spreads Explained | How Spreads Work
+014|TBUplkt0jLo|764|Leverage Explained | Options Trading Concepts
+015|8xT7qeFTvo8|526|Notional Value Explained | Options Trading Concepts
+016|vPOzPPAuX5A|1060|Cost Basis Reduction Explained | Options Trading Concepts
+017|Xtm8lUeG1eQ|552|Getting Options Filled | Options Trading Concepts
+018|5y2kd0JiGo4|838|Options Assignment Explained | Options Trading Concepts
+019|XD1stzPbOTU|896|3 Important Concepts Options Traders Should Know | Options Trading Concepts
+020|12IC2leMR1E|698|Number of Occurrences Explained | Options Trading Concepts
+021|7K3navPkzlU|762|Volume & Open Interest Explained | Options Trading Concepts
+022|Y_RtP2Wjeo4|761|Bid-Ask Spread Explained | Options Trading
+023|7Qp60im9kaY|1009|Bid-Ask Spreads Explained | Options for Beginners
+024|R4_uvQYw5ic|857|Options Assignment Explained | Options Trading Concepts
+025|1xJimJTILnY|737|Options Assignment Risk | Options Trading Concepts
+026|tQU0owoUQcE|692|The Critical Value of Probability of Profit, Explained | Options for Beginners
+027|ytHPhvVXDVY|765|Break-Even Price Explained | Options Trading Concepts
+028|mOSx_3Gjjwg|676|Return on Capital Explained | Options Trading Concepts
+029|amao0pJE1XI|776|How to Find The Best Time to Trade: Implied Volatility, Explained | Options for Beginners
+030|4ktNd2twSaQ|865|How Option Prices Affect Implied Volatility & Standard Deviation
+031|KvuQGqKBh2U|850|Implied Volatility Rank vs. Implied Volatility Percentile
+032|cyt_Hsjc518|684|Standard Deviation Explained | Options Trading Concepts
+033|StEHQgvVoto|1008|Implied Volatility & Standard Deviation Explained
+034|Dta56P24RPM|820|Why Does Implied Volatility Increase as Stock Prices Drop?
+035|cVQudesBUcA|643|Volatility Skew Explained | Options Trading Concepts
+036|RNbDdXVKh54|852|Contrarian Mindset Explained | Options Trading Concepts
+037|YCWOVVSmigY|964|Implied Volatility Mean Reversion Explained
+038|532qhLCah2Y|907|Market Awareness Explained: Understanding the Importance
+039|k1B3uvJBD4g|1009|Options Delta Explained: What it is & How to Trade it
+040|ROw5ld_VtkM|993|Delta & Directional Assumption Explained
+041|t2ty3MuQ68Q|834|Gamma Explained: What is it & How to Trade it
+042|hCtTVaRxTNE|810|Theta Explained: What is it & How to Trade it
+043|XKJLkULz9bA|1051|Options Trading with Theta | Options Trading Concepts
+044|9jN7gCO0PWc|600|Vega Explained: What is it & How to Trade it
+045|wIPkx9qTP94|807|Vega's Impact On Longer Dated Options
+046|Z_M5P2YLaFM|985|Trade Relationship: Theta & Vega | Options Trading Concepts
+047|Qds-TohlxBE|929|Trade Relationship: Delta & Vega | Options Trading Concepts
+048|qZObdsQuSaA|936|Portfolio Management: Short Delta & Short Vega Explained
+049|SXO3UvJ_kmc|720|Managing Trade Delta Using SPY Explained
+050|MhysGTc0rxM|652|Stock Correlation Explained
+051|_FBD5_AQPQw|575|Beta Explained: What is it & How to Trade it
+052|_BL2Q1BA0rw|856|Four Factors for Measuring Risk: Delta, Gamma, Theta, Vega
+053|VqsFQNOocB4|699|Rolling an Options Trade Explained | Options Trading Concepts
+054|707_nD_40pg|951|Keeping Track of Rolled Options | Options Trading Strategies
+055|2imkRnyEv-k|899|Avoid Locking in Losses When Rolling Options
+056|5x1PQ02WuEg|861|Difficulty Rolling Defined Risk Trades | Options Trading Concepts
+057|CoD7cyA_Vkw|757|Option Spread Differences Explained | Options Trading Concepts
+058|yWJzxfssVF8|1047|Defined Risk Spreads Explained | Options Trading Concepts
+059|pBSw1LMyzRM|878|Trade Entry Checklist Explained | Options Trading Concepts
+060|IQ4LcLHU1sA|900|Trading Options In A Small Account | Options Trading Strategies
+061|B8Er4CsSZKI|714|Options Strategies For Beginners Explained
+062|VEWQAmjGIo8|899|Credit Strategies For Earnings
+063|q_6qqdMpFqQ|801|What Is A Covered Call & How Do I Trade It?
+064|_kLqG8E_Qkg|932|Trade Checklist: Covered Call Explained
+065|FoDxbR6H9xw|868|What is a Covered Put? | Options Trading Concepts
+066|O6l7wyVx5Gs|940|How to Trade a Covered Put
+067|i8eeZBmXdto|835|How to Trade a Covered Call
+068|ptxT5wdWfJQ|880|Vertical Debit Spreads 101
+069|-mgcScMPlJU|1143|How to Trade Vertical Debit Spreads
+070|Z9zgvuasSIM|869|Comparing Bullish Options Strategies
+071|s_hoDlvPv-k|859|Bullish Strategy Adjustments: PMCC vs Vertical Spread
+072|DOO9bDN7z8c|947|Buy Debit Spreads For Less Than Intrinsic Value
+073|LnW0GDz0nQ8|783|Why & How to Finance Spreads in Options Trading
+074|Mq_Y8RRSCA8|915|Poor Man's Covered Call Tutorial
+075|jQ6oSawgRvM|1016|How to Trade a Poor Man's Covered Call
+076|1OoRbmvCMLA|825|What is a Covered Put & How to Trade it?
+077|6drFMbMs4Hg|810|Short Put Adjustments Explained
+078|mMh7h8UiFso|804|How to Trade a Short Naked Call
+079|BwVJ62n0x24|856|Adjusting Short Call Options Tutorial
+080|dNv1UYRawB8|691|What is a Short Strangle & How do I Trade it?
+081|h6KkRM0TZQE|994|Short Strangle Trading Tutorial
+082|D7E3EKlc40g|1063|Best Short Strangle Adjustments: 3 Short Strangles
+083|qg-VEjB9NAQ|629|What is a Short Straddle & How to Trade?
+084|IGFnuxpb01I|1016|How to Trade a Short Straddle Strategy
+085|7QfablpqeQc|931|Vertical Put Credit Spread Tutorial | Options Trading Concepts
+086|k7Q9BSaF7cY|1198|What is the Iron Condor Strategy? | Options Trading Concepts
+087|Wso5V0ExamY|913|How to Trade the Iron Condor Strategy | Options Trading Concepts
+088|2M3oGJsHQtg|703|Chicken Iron Condor Strategy Tutorial | Options Trading Concepts
+089|l80e9xcc5Hk|892|How to Trade Earnings Announcements | Options Trading Concepts
+090|Uv1VcRMnKWo|1036|Iron Condor Adjustments Tutorial | Options Trading Concepts
+091|K_DVJmy89hQ|717|What is a Dynamic Iron Condor? | Options Trading Concepts
+092|2M92fnP-_g0|857|Normal vs Dynamic Iron Condor Strategy | Options Trading Concepts
+093|MqB7BGBLXYw|698|How to Trade the Iron Fly Strategy | Options Trading Concepts
+094|sjCWOmn4OgA|707|What is a Broken Wing Butterfly? | Options Trading Concepts
+095|r5GvQgbChJQ|1006|How to Close a Broken Wing Butterfly | Options Trading Concepts
+096|ZCcs2CgY-mI|903|Broken Wing Butterfly Tutorial | Options Trading Concepts
+097|OfLcqk7LpPo|796|What is a Poor Man's Covered Put? | Options Trading Concepts
+098|0kKu9p_u3Jw|918|How to Trade a Poor Man's Covered Put | Options Trading Concepts
+099|Ij_QMnAwGvk|947|Poor Man's Covered Put Tutorial | Options Trading Concepts
+100|BgP72h9V52I|884|What are Calendar Spread Strategies? | Options Trading Concepts
+101|qhnzhD1VBuA|871|How to Create a Calendar Spread | Options Trading Concepts
+102|zKkz2AM5rRA|612|What is a Jade Lizard Strategy? | Options Trading Concepts
+103|kJiKgx1T9Oo|854|Jade Lizard Strategy Tutorial | Options Trading Concepts
+104|1CgZmw0Ojlk|910|How to Make Jade Lizard Adjustments | Options Trading Concepts
+105|8tOrXpsWGg0|683|What Is a Big Lizard Strategy? | Options Trading Concepts
+106|MPZqabpnweU|840|Big Lizard Strategy Tutorial | Options Trading Concepts
+107|sUZei8q7dcY|907|Jade Lizard vs. Big Lizard Strategy
+108|7Aok7J4Gj6w|871|Put Ratio Spread Strategy Tutorial | Options Trading Concepts
+109|E_Zx4BIy2NM|919|Checklist for Managing a Trade | Options Trading Tutorial
+110|36nfafOjkTw|846|Losing Trades: 3 Considerations | Options Trading Concepts
+111|fg9WDm0jHvA|919|How to Close an Options Trade | Options Trading Concepts
+112|VtKWj0cun3s|663|How to Manage Winning Trades | Options Trading Concepts
+113|1iYQ0XOLHNU|833|How to Hedge Your Positions | Options Trading Concepts
+114|Gn_hectm2eU|570|What Is SPX Settlement? | Options Trading Concepts
+115|HW12hu92fJA|884|IRA Trades: 3 Options | Options Trading Concepts
+116|TvLjGprWaEQ|943|Wider Options Spreads: 3 Benefits | Options Trading Concepts
+117|tv0HVko4s3k|990|Naked Trading Options: 3 Benefits | Options Trading Concepts
+118|hTWTW4S8u-M|596|What Is Dividend Risk? | Options Trading Concepts
+119|BFeDvRkFHd4|743|Stock Drag Explained | Options Trading Concepts
+120|u25HXrpkrWo|879|How Pot Odds Relates to Trading | Options Trading Concepts
+121|eARvaWusu08|831|USO ETF Explained | Options Trading Concepts
