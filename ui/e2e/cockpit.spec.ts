@@ -183,7 +183,10 @@ test.describe("desktop", () => {
     await page.goto("/index/NIFTY");
     const line = page.getByRole("region", { name: "Manual trade · NIFTY" });
     await line.getByRole("button", { name: "BUY NIFTY CE" }).click();
-    await expect(line).toContainText("Buy 2 lots · 130 qty of NIFTY 25600 CE 08 DEC 26");
+    // 10 Dec 2026: one line (strike, delta, lots, stop with its loss); how it chose folded under "Why this strike and size"
+    await expect(line).toContainText("25,600 CE");
+    await expect(line).toContainText("2 lots");
+    await expect(line).toContainText("stop 25 % of premium");
     await expect(line).toContainText("How it was chosen: you pick CE or PE; the strike (delta ≈ 0.55, nearest expiry)");
     await expect(line.getByRole("button", { name: "BUY 2 lots 25600 CE" })).toBeVisible();
     expect(errors).toEqual([]);
@@ -200,7 +203,7 @@ test.describe("desktop", () => {
     await line.getByRole("button", { name: "BUY NIFTY CE" }).click();
     const armed = line.getByRole("button", { name: "BUY 2 lots 25600 CE" });
     await expect(armed).toBeVisible();                                   // the button names the order it places
-    await expect(line).toContainText("Buy 2 lots · 130 qty of NIFTY 25600 CE 08 DEC 26");
+    await expect(line).toContainText("25,600 CE");
     await expect(line).toContainText("Click BUY 2 lots 25600 CE again to buy it");
     await expect(line.getByRole("button", { name: /Confirm/ })).toHaveCount(0);
     await expect(line.getByRole("button", { name: "Cancel" })).toHaveCount(0);
@@ -213,6 +216,46 @@ test.describe("desktop", () => {
     expect(buys[0]).toEqual({ underlying: "NIFTY", side: "CE", symbol: "NIFTY 25600 CE 08 DEC 26", lots: 2, confirm: "BUY" });
     await expect(line.getByRole("button", { name: "BUY NIFTY CE" })).toBeVisible();   // the card closes after the buy
     await page.screenshot({ path: "e2e-out/cockpit_manual_second_click.png" });
+    expect(errors).toEqual([]);
+  });
+
+  // user 10 Dec 2026 ("build 1, 2 and 6"): an index stop and target typed on the card re-price the buy with them; the
+  // second click buys with those lines; the card says the stop, its loss and the R
+  test("index lines typed on the card re-price the buy and go with it", async ({ page }) => {
+    const errors = await mock(page, { manual: "paper" });
+    const quotes: string[] = [], buys: unknown[] = [];
+    await page.route("**/api/execution/accounts/5/manual/auto-quote**", (r) => {
+      const u = new URL(r.request().url());
+      quotes.push(u.search);
+      const lines = u.searchParams.get("stop") != null;
+      return r.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(lines ? { ...QUOTE, lots: 3,
+        quantity: 195, stopPct: 31.5, lossRoom: 9000, thetaPerHour: -420, plan: { mode: "INDEX", brokerStopPct: 31.5,
+          indexStop: 25570, indexTarget: 25660, stopPoints: 29, targetPoints: 61, lossPerLot: 1100, loss: 3300,
+          worstPerLot: 2600, worst: 7800, rewardPerLot: 2080, reward: 6240, rewardRisk: 1.89 } } : QUOTE) });
+    });
+    page.on("request", (r) => { if (r.method() === "POST" && r.url().endsWith("/manual/buy")) buys.push(r.postDataJSON()); });
+    await page.goto("/index/NIFTY");
+    const line = page.getByRole("region", { name: "Manual trade · NIFTY" });
+    await line.getByRole("button", { name: "BUY NIFTY CE" }).click();
+    await expect(line.getByRole("button", { name: "BUY 2 lots 25600 CE" })).toBeVisible();
+    await line.getByLabel("Index stop").fill("25570");
+    await line.getByLabel("Index target").fill("25660");
+    await line.getByRole("button", { name: "Apply" }).click();
+    await expect.poll(() => quotes.at(-1)).toContain("stop=25570");
+    expect(quotes.at(-1)).toContain("target=25660");
+    const armed = line.getByRole("button", { name: "BUY 3 lots 25600 CE" });
+    await expect(armed).toBeVisible();
+    await expect(line).toContainText("stop 25,570");
+    await expect(line).toContainText("−₹3.3 K");
+    await expect(line).toContainText("37 % of the loss room");
+    await expect(line).toContainText("1.9 R");
+    await expect(line).toContainText("broker stop 31.5 %");
+    await line.screenshot({ path: "e2e-out/cockpit_manual_index_lines.png" });
+    await page.waitForTimeout(600);
+    await armed.click();
+    await expect.poll(() => buys.length).toBe(1);
+    expect(buys[0]).toEqual({ underlying: "NIFTY", side: "CE", symbol: "NIFTY 25600 CE 08 DEC 26", lots: 3, confirm: "BUY",
+      stop: 25570, target: 25660 });
     expect(errors).toEqual([]);
   });
 

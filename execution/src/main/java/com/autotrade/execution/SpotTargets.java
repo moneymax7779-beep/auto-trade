@@ -462,7 +462,7 @@ public final class SpotTargets {
         List<String> lines = new ArrayList<>();
         List<Map<String, Object>> rows = jdbc.queryForList("select t.position_id, t.broker_account_id, t.underlying, "
                 + "t.direction, t.spot_level, t.generation, t.status, t.set_at, t.tries, t.last_result, t.by_admin, "
-                + "t.admin_reason, t.fired_at, (t.next_try_at is null or t.next_try_at <= now()) due, now() db_now, p.symbol, "
+                + "t.admin_reason, t.fired_at, t.set_by, (t.next_try_at is null or t.next_try_at <= now()) due, now() db_now, p.symbol, "
                 + "p.tenant_id from "
                 + "" + table + " t join exec.position p on p.id = t.position_id where t.status in ('WAITING', "
                 + "'SELLING') and p.status = 'OPEN' and p.quantity_open > 0 order by t.position_id");
@@ -551,7 +551,10 @@ public final class SpotTargets {
         if (claimed != 1) {
             return null;                                       // set again, removed or claimed by another worker meanwhile
         }
-        String what = kind == Kind.STOP ? "chart line's index stop" : "spot exit";     // V56's wording kept for TARGET
+        // V56's wording kept for TARGET; a manual buy's own index stop line (10 Dec 2026) is named as such
+        String what = kind != Kind.STOP ? "spot exit"
+                : ManualOrders.LINES_ACTOR.equals(r.get("set_by"))
+                        ? "manual buy's index stop" : "chart line's index stop";
         String why = spot != null ? String.format(Locale.ROOT, "%s %.2f reached the %s %.2f", underlying, spot, what, level)
                 : String.format(Locale.ROOT, "the rest of the triggered %s %s %.2f", what, underlying, level);
         Map<String, Object> detail = new LinkedHashMap<>(Map.of("spot_level", level, "underlying", underlying, "spot",

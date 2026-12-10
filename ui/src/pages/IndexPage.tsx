@@ -10,7 +10,7 @@ import { FactPanel, hasRead, MarketRead } from "../components/MarketCard";
 import { splitDecisionKey, storedScores, StrategyList, strategyShort } from "../components/strategies";
 import { IndexTape } from "../components/IndexTape";
 import { chartDayEnd } from "../components/chartView";
-import { SurgePanel, useChartExpanded, type DayNav } from "../components/SurgePanel";
+import { SurgePanel, useChartExpanded, type ChartDrawing, type DayNav } from "../components/SurgePanel";
 import { chartTrades, TradesTable } from "../components/TradesTable";
 import { PcrPanel } from "../components/PcrPanel";
 import { OiTapePanel, type TapeTrade } from "../components/OiTapePanel";
@@ -19,7 +19,7 @@ import { ErrorNote, Loading, Panel } from "../components/ui";
 import { ReplayControls } from "../components/TradeInspector";
 import { ChartOrdersPanel, useChartDesk } from "../components/ChartOrdersPanel";
 import { PhoneFold } from "../components/PhoneFold";
-import { ManualTradePanel, useManualTradeShown } from "../components/ManualTradePanel";
+import { ManualTradePanel, useManualLines, useManualTradeShown } from "../components/ManualTradePanel";
 
 export const INDICES = ["NIFTY", "SENSEX", "BANKNIFTY"] as const;
 /** Indices recorded for context only (charts, volume, PCR); no strategy trades them. */
@@ -167,10 +167,24 @@ function LiveDay({ underlying, s, nav, inspect, read, member }: { underlying: st
   // while the chart is expanded the floating buy window is the manual buy; the line steps aside (review 7 Dec 2026)
   const expanded = useChartExpanded(underlying);
   const lineOn = manualOn && !expanded;
-  const aboveChart = deskNode || lineOn ? <>{deskNode}{lineOn && <ManualTradePanel index={underlying} line />}</> : null;
+  // user 10 Dec 2026: a drawn (unarmed) line ticket's stop and target are the manual buy's index lines; the open manual
+  // positions' stop and target are drawn on the chart and move when dragged
+  const manualDraft = desk.draft ? { side: desk.draft.side, stop: desk.draft.stop, target: desk.draft.target } : null;
+  const manualLines = useManualLines(underlying, manualOn && manualShown);
+  const linesNote = manualLines.note ? (
+    <p className="mb-2 text-xs text-muted" role="status">{manualLines.note}{" "}
+      <button type="button" className="underline" onClick={manualLines.clearNote}>ok</button></p>) : null;
+  const aboveChart = deskNode || lineOn || linesNote
+    ? <>{deskNode}{lineOn && <ManualTradePanel index={underlying} line draft={manualDraft} />}{linesNote}</> : null;
+  const drawing: ChartDrawing | undefined = tradable
+    ? { ...desk.drawing, lines: [...desk.drawing.lines, ...manualLines.lines],
+        onDrag: (key, price) => { if (!manualLines.onDrag(key, price)) desk.drawing.onDrag(key, price); } }
+    : manualLines.lines.length > 0
+      ? { lines: manualLines.lines, placing: null, onPlace: () => {}, onDrag: (key, price) => { manualLines.onDrag(key, price); } }
+      : undefined;
   // expanded, these float over the chart (3 Dec 2026): the OI tape and strikes, the line orders and the manual buy
   const windows: FloatWindow[] = s.date ? [...oiWindows({ underlying, date: s.date, live: true, until, trades: tapeTrades }),
-    ...tradeWindows(underlying, deskNode, manualOn && manualShown ? <ManualTradePanel index={underlying} /> : null, s.mode === "PAPER_REPLAY")] : [];
+    ...tradeWindows(underlying, deskNode, manualOn && manualShown ? <ManualTradePanel index={underlying} draft={manualDraft} /> : null, s.mode === "PAPER_REPLAY")] : [];
   // a replay has no manual buy: its button stays in the toolbar, greyed, saying so
   const unavailable: UnavailableWindow[] = s.mode === "PAPER_REPLAY" && MANUAL_INDICES.has(underlying) && manualShown
     ? [{ label: "buy", why: "not in a replay" }] : [];
@@ -195,7 +209,7 @@ function LiveDay({ underlying, s, nav, inspect, read, member }: { underlying: st
         {/* the day's context on top, the market read and PCR at the bottom (user 3 Dec 2026, marked on a screenshot) */}
         {s.date && <DayContextPanel date={s.date} underlying={underlying} live until={until} />}
         <SurgePanel live date={s.date} underlying={underlying} nav={nav} until={until} sessionId={read ? s.session : undefined} percent={member} waiting={waiting}
-          drawing={tradable ? desk.drawing : undefined} desk={aboveChart ?? undefined}
+          drawing={drawing} desk={aboveChart ?? undefined}
           floating={windows.length ? { tools: <FloatingTools windows={windows} unavailable={unavailable} />, panels: <FloatingWindows windows={windows} /> } : undefined}
           trades={chartTrades([...open, ...closed].filter((p) => p.opened).map((p) => liveAsStored(p, s.date!)), underlying, null, strategyShort, noSpot)} />
         <PhoneFold label="OI tape and strikes">

@@ -432,12 +432,23 @@ class ExecutionService implements DisposableBean {
     }
 
     com.autotrade.execution.ManualOrders.AutoPick manualAutoQuote(long accountId, String underlying, String side) {
-        return started().manualAutoQuote(accountId, underlying, side, day());
+        return manualAutoQuote(accountId, underlying, side, null);
+    }
+
+    com.autotrade.execution.ManualOrders.AutoPick manualAutoQuote(long accountId, String underlying, String side,
+                                                                  com.autotrade.execution.ManualOrders.IndexLines lines) {
+        return started().manualAutoQuote(accountId, underlying, side, day(), lines);
     }
 
     com.autotrade.execution.ManualOrders.Placed manualAutoBuy(long accountId, String underlying, String side, String symbol,
                                                               int lots, String actor) {
-        return started().manualAutoBuy(accountId, underlying, side, symbol, lots, actor, day());
+        return manualAutoBuy(accountId, underlying, side, symbol, lots, actor, null);
+    }
+
+    com.autotrade.execution.ManualOrders.Placed manualAutoBuy(long accountId, String underlying, String side, String symbol,
+                                                              int lots, String actor,
+                                                              com.autotrade.execution.ManualOrders.IndexLines lines) {
+        return started().manualAutoBuy(accountId, underlying, side, symbol, lots, actor, day(), lines);
     }
 
     com.autotrade.execution.ManualOrders.Placed manualBuy(long accountId, String underlying, String side, String symbol,

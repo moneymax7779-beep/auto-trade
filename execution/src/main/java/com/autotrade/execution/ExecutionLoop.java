@@ -1013,9 +1013,15 @@ public final class ExecutionLoop implements AutoCloseable {
 
     /** The one-click BUY's automatic choice now (2 Dec 2026): contract by delta, lots by risk ({@link ManualOrders#autoPick}). */
     public ManualOrders.AutoPick manualAutoQuote(long accountId, String underlying, String side, LocalDate day) {
+        return manualAutoQuote(accountId, underlying, side, day, null);
+    }
+
+    /** The automatic choice with the trader's index lines (10 Dec 2026; null: the 25 % premium stop). */
+    public ManualOrders.AutoPick manualAutoQuote(long accountId, String underlying, String side, LocalDate day,
+                                                 ManualOrders.IndexLines lines) {
         BrokerAccount account = accounts.byId(accountId).orElseThrow(() -> new IllegalArgumentException("no account "
                 + accountId));
-        return manual().autoPick(account, underlying, side, day);
+        return manual().autoPick(account, underlying, side, day, lines);
     }
 
     /**
@@ -1034,10 +1040,16 @@ public final class ExecutionLoop implements AutoCloseable {
     /** The one-click BUY (2 Dec 2026): the automatic choice re-made now, {@code lots} as confirmed (never more). */
     public ManualOrders.Placed manualAutoBuy(long accountId, String underlying, String side, String expectedSymbol, int lots,
                                              String actor, LocalDate day) {
+        return manualAutoBuy(accountId, underlying, side, expectedSymbol, lots, actor, day, null);
+    }
+
+    /** As above with the trader's index lines (10 Dec 2026; null: the 25 % premium stop). */
+    public ManualOrders.Placed manualAutoBuy(long accountId, String underlying, String side, String expectedSymbol, int lots,
+                                             String actor, LocalDate day, ManualOrders.IndexLines lines) {
         BrokerAccount account = accounts.byId(accountId).orElseThrow(() -> new IllegalArgumentException("no account "
                 + accountId));
         liveManualGate(account, day);
-        return manual().buyAuto(account, manualGroup(account), underlying, side, expectedSymbol, lots, actor, day);
+        return manual().buyAuto(account, manualGroup(account), underlying, side, expectedSymbol, lots, actor, day, lines);
     }
 
     /**

@@ -145,4 +145,29 @@ class ManualTradeIT {
         assertThat(refusal(() -> api.exit("kc-alice", paper, new ManualTradeController.Exit("NIFTY", "EXIT"))))
                 .isEqualTo("409 the worker has not started");
     }
+
+    /**
+     * User 10 Dec 2026 (build 1 and 2): the journal is read by whoever sees the account; the open manual lines list only
+     * the caller's tenants' accounts; moving an index stop needs a role that may act and an open manual position; a target
+     * line without a stop line is refused.
+     */
+    @Test
+    void theJournalTheOpenLinesAndMovingAnIndexStopAreScopedLikeTheBuy() {
+        Map<String, Object> journal = api.journal("kc-alice", paper, 30);
+        assertThat(journal).containsEntry("account", "ALICE-PAPER");
+        assertThat((List<?>) journal.get("trades")).isEmpty();
+        assertThat(((Map<?, ?>) journal.get("summary")).get("buys")).isEqualTo(0);
+        assertThat(api.journal("kc-viewer", paper, null)).as("a viewer reads it").containsKey("summary");
+        assertThat(refusal(() -> api.journal("kc-bob", paper, 30))).startsWith("404");
+        assertThat(api.lines("kc-alice", "NIFTY")).isEmpty();
+        assertThat(refusal(() -> api.lines("kc-alice", "BANKNIFTY"))).startsWith("400");
+        assertThat(refusal(() -> api.indexStop("kc-viewer", paper, 1, new ManualTradeController.IndexStop(25_900.0))))
+                .startsWith("403");
+        assertThat(refusal(() -> api.indexStop("kc-alice", paper, 999_999, new ManualTradeController.IndexStop(25_900.0))))
+                .startsWith("409").contains("no open manual position");
+        assertThat(refusal(() -> api.indexStop("kc-alice", paper, 1, new ManualTradeController.IndexStop(null))))
+                .startsWith("400");
+        assertThat(refusal(() -> api.buy("kc-alice", paper, new ManualTradeController.Buy("NIFTY", "CE", "X", "BUY", 1, null,
+                25_950.0)))).startsWith("400").contains("an index target needs an index stop");
+    }
 }
