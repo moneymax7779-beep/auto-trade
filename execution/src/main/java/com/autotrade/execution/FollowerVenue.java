@@ -155,14 +155,46 @@ public interface FollowerVenue {
         return Protection.ARMED;
     }
 
+    /** G2: the broker's quote of a contract now (bid, last); null when not known (another venue, or not readable). */
+    default com.autotrade.broker.Quote quote(BrokerAccount account, String instrumentKey) {
+        return null;
+    }
+
     /** Takes the position's protective stop off before its exit. */
     default Release release(BrokerAccount account, long positionId) {
         return Release.NONE;
     }
 
-    /** Protective stops that sold at the broker since the last call. */
-    default List<StopFill> stopFills(BrokerAccount account) {
-        return List.of();
+    /**
+     * G1 (9 Dec 2026): a protective stop of an open position that ended at the broker without selling all it covered:
+     * cancelled (the broker's RMS, or by hand in the broker's app) or rejected after it was accepted. {@code unsold} is
+     * what it no longer covers. The position is re-armed the same turn and the end is audited STOP_ENDED (an alert).
+     * {@code ours}: we had cancelled it ourselves (an exit's release, a replace, a reconciliation cut) and it ended while
+     * the position is still open: its protection is checked again, without an alert.
+     */
+    record StopEnded(long positionId, String symbol, String tag, String status, String message, long unsold,
+                     boolean ours) {
+    }
+
+    /**
+     * G2 (9 Dec 2026): a protective stop the broker shows triggered (working as a limit order at {@code limit}) with
+     * {@code unfilled} still to sell. A stop-limit whose market fell through its limit stays there unfilled.
+     */
+    record StopTriggered(long positionId, String symbol, String instrumentKey, String tag, double limit, double trigger,
+                         long unfilled) {
+    }
+
+    /** One look at the account's protective stops: what sold, what ended unsold, what triggered and rests. */
+    record StopWatch(List<StopFill> fills, List<StopEnded> ended, List<StopTriggered> triggered) {
+        static final StopWatch NONE = new StopWatch(List.of(), List.of(), List.of());
+    }
+
+    /**
+     * The account's protective stops at the broker, every turn: stops that sold since the last call, stops that ended
+     * without selling (G1), and stops triggered and not yet filled (G2).
+     */
+    default StopWatch watchStops(BrokerAccount account) {
+        return StopWatch.NONE;
     }
 
     /**

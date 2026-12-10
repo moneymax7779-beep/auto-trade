@@ -444,7 +444,13 @@ public final class BrokerReconciler {
                         }                                            // not reduced: cancelled instead
                     }
                 }
-                broker.cancel(o.clientTag());
+                BrokerVenue.markCancelling(jdbc, o.clientTag());           // G1: our own cancel, not a stop that ended
+                try {
+                    broker.cancel(o.clientTag());
+                } catch (com.autotrade.broker.BrokerException e) {
+                    BrokerVenue.cancelFailed(jdbc, o.clientTag(), e);
+                    throw e;
+                }
                 cut.add(o.clientTag() + " cancelled");
                 outcome.add(cut.getLast());
             } catch (com.autotrade.broker.BrokerException e) {

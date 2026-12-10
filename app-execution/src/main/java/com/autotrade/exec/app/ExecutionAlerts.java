@@ -42,7 +42,8 @@ class ExecutionAlerts {
             "NO_MARKET_DATA", "MODE_PAPER_NO_MARKET_DATA", "MODE_PAPER_CANARY_FAILED",   // 23 Nov 2026: the broker refuses this app prices
             "ENTRY_TO_PAPER_TWIN",                // 23 Nov 2026: an entry the broker could not take went to the twin
             "SIGNAL_NOT_FILLED",                  // 24 Nov 2026: the signal's entry did not fill; this fill is kept
-            "RECONCILIATION_FAILING", "RECONCILIATION_RESTORED");   // review 2 Dec 2026: broker reads failing / back
+            "RECONCILIATION_FAILING", "RECONCILIATION_RESTORED",    // review 2 Dec 2026: broker reads failing / back
+            "STOP_ENDED", "STOP_GAPPED", "STOP_TRIGGERED_UNFILLED");  // 9 Dec 2026 (G1/G2): a stop ended unsold, a gapped stop
 
     /** One message, and the member workspace it is also for (null: the admin's only). */
     record Alert(String text, Long memberTenant) {
@@ -130,7 +131,14 @@ class ExecutionAlerts {
                     : action.equals("RECONCILIATION_FAILING") ? "\nThe broker's positions and orders cannot be read, so "
                     + "trades placed by hand cannot be seen: new entries are held; exits and broker stops continue. Check "
                     + "the broker login and the broker's own app."
-                    : action.equals("RECONCILIATION_RESTORED") ? "\nThe broker can be read again: entries resume." : ""),
+                    : action.equals("RECONCILIATION_RESTORED") ? "\nThe broker can be read again: entries resume."
+                    : action.equals("STOP_ENDED") ? "\nThe position's broker stop ended at the broker without selling "
+                    + "(cancelled or rejected there). The app places it again (see action); the third time in a day new "
+                    + "entries stop. If you cancelled it to sell by hand, use the app's Exit instead."
+                    : action.equals("STOP_GAPPED") ? "\nThe stop triggered but the price fell through its limit, so it could "
+                    + "not fill: the position was sold at the bid (see result; what is left is tried again)."
+                    : action.equals("STOP_TRIGGERED_UNFILLED") ? "\nThe stop triggered and is still resting unfilled. "
+                    + "Check the position; exit it from Positions if needed." : ""),
                     member));
         }
         // today's LIVE orders placed since the worker started that filled or were rejected: one message each
