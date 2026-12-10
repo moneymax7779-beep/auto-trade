@@ -1557,6 +1557,12 @@ public final class TradingSession {
         put(panel, "realizedVolPercentile", s.volatility().realizedVolPercentile());
         put(panel, "atrPercentile", s.volatility().atrPercentile());
         put(panel, "futuresRvol", s.futures().rvolTod());
+        // the dealer-gamma proxy (A-471) for the index tape's GEX chip: context only, no strategy reads it from here.
+        // Three decimals, not put's two: obc-v31 vetoes PE bursts above 0.06, and 0.055 rounded to 0.06 would hide that.
+        double gex = s.options().gexShare();
+        if (Double.isFinite(gex)) {
+            panel.put("gexShare", Math.round(gex * 1000) / 1000.0);
+        }
         put(panel, "expectedMoveRemaining", s.regime().expectedMoveRemaining());
         put(panel, "event", s.regime().marketEvent());
         return panel;

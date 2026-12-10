@@ -16,6 +16,34 @@ const nf = (v: number | null | undefined, d = 2) =>
   v == null || !Number.isFinite(v) ? "–" : v.toLocaleString("en-IN", { minimumFractionDigits: d, maximumFractionDigits: d });
 const num = (v: number | string | undefined) => (v == null || v === "" ? undefined : typeof v === "number" ? v : Number(v));
 
+/**
+ * obc-v31's gamma veto (config/strategy/oi-burst-cross.v31.yaml setup.gex_veto_pe / gex_veto_ce, scope entry_from /
+ * last_new_entry; A-471/A-472): no PE (CE) entry while gexShare is above the limit. Copied, not read: a new obc version
+ * with other limits must change it too.
+ */
+const OBC_GEX_VETO = { pe: 0.06, ce: 0.25, from: "09:21", until: "11:01" } as const;
+
+/** The sides obc-v31's veto would skip at this time ("" when none, or outside its entry window). */
+const gexVeto = (gex: number, time?: string) => {
+  const t = time?.slice(0, 5);
+  if (!t || t < OBC_GEX_VETO.from || t >= OBC_GEX_VETO.until) return "";
+  return gex > OBC_GEX_VETO.ce ? "CE+PE" : gex > OBC_GEX_VETO.pe ? "PE" : "";
+};
+
+const signed = (v: number, d: number) => `${v >= 0 ? "+" : "−"}${nf(Math.abs(v), d)}`;
+
+/** The GEX chip's explanation: what the number is, the convention it assumes, what A-862 found, and obc-v31's veto. */
+const GEX_TITLE = (v: number, veto: string) => [
+  `dealer-gamma proxy ${signed(v, 3)} (−1 to +1): over the ATM ± 10 strikes of the nearest expiry,`,
+  "(Σ call OI × γ − Σ put OI × γ) ÷ (the two added), once a minute; γ from the feed (rounded) or the model.",
+  "+ = call gamma dominates. It reads as dealers long (+) or short (−) gamma only under the US convention",
+  "(dealers long calls, short puts); on NSE that is uncertain.",
+  "A-862 (98 tick index-days): the sign did not change how far the index moved, gamma walls held no better",
+  "than other strikes, and the expiry close was no nearer the max-gamma strike. Context only, not a signal.",
+  `obc-v31 skips a PE burst above ${signed(OBC_GEX_VETO.pe, 2)} and a CE burst above ${signed(OBC_GEX_VETO.ce, 2)}, 09:21–11:00 (A-471/A-472).`,
+  ...(veto ? [`Now: obc-v31 would skip a ${veto} burst.`] : []),
+].join("\n");
+
 function Chip({ label, children, title, tone }: { label: string; children: ReactNode; title?: string; tone?: string }) {
   return (
     <div className="flex min-w-0 items-baseline gap-1.5 whitespace-nowrap rounded-md border border-line px-2 py-1" title={title}>
@@ -30,7 +58,7 @@ export function IndexTape({ underlying, date, live = false, until, spot: given, 
   /** a replay's clock: the day's later range, close and PCR stay hidden */
   until?: string;
   spot?: number | null; time?: string;
-  /** the latest snapshot's volatility facts (atmIvPct, ivTrend, vix, vixPercentile252d, futuresRvol) */
+  /** the latest snapshot's volatility facts (atmIvPct, ivTrend, vix, vixPercentile252d, futuresRvol, gexShare) */
   volatility?: Record<string, number | string>;
   /** this index's P&L today (the owner's view); absent for a member */
   pnl?: { net: number; open: number; closed: number };
@@ -73,6 +101,9 @@ export function IndexTape({ underlying, date, live = false, until, spot: given, 
   const iv = num(volatility?.atmIvPct), vix = num(volatility?.vix) ?? (replaying ? vixKnown : ctx?.vixDay.last ?? vixKnown),
     vixPct = num(volatility?.vixPercentile252d);
   const rvol = num(volatility?.futuresRvol);
+  // the dealer-gamma proxy (A-471, 10 Dec 2026 user: "add the GEX chip"): on the tape only while obc-v31's veto is on
+  const gexRaw = num(volatility?.gexShare), gex = gexRaw != null && Number.isFinite(gexRaw) ? gexRaw : undefined;
+  const gexOff = gex != null ? gexVeto(gex, time) : "";
   const phase = until ? `replay · ${until.slice(0, 5)}` : official ? `close · ${official.at}` : !live ? "at the close"
     : status && status !== "RUNNING" ? `${status.toLowerCase()}${time ? ` · ${time}` : ""}`
     : time && time >= "15:30" ? `closed · ${time}` : time ? `live · ${time}` : "live";
@@ -122,6 +153,9 @@ export function IndexTape({ underlying, date, live = false, until, spot: given, 
           {iv != null && <Chip label="IV" title="ATM implied volatility and its trend">{nf(iv, 1)} %{volatility?.ivTrend ? <span className="ml-1 font-normal text-muted">{String(volatility.ivTrend).toLowerCase()}</span> : null}</Chip>}
           {vix != null && <Chip label="VIX" title={`India VIX${vixPct != null ? `; above ${nf(vixPct, 0)} % of the last 252 days` : ""}`}>{nf(vix)}{vixPct != null ? <span className="ml-1 font-normal text-muted">p{nf(vixPct, 0)}</span> : null}</Chip>}
           {pcrNow != null && <Chip label="PCR" title={`put OI ÷ call OI around the money: now${pcrOpen != null ? ` / at the open ${nf(pcrOpen)}` : ""}`} tone={pcrNow < 0.8 ? "text-down" : pcrNow > 1.2 ? "text-up" : ""}>{nf(pcrNow)}{pcrOpen != null ? <span className="ml-1 font-normal text-muted">/ {nf(pcrOpen)}</span> : null}</Chip>}
+          {/* only while obc-v31's gamma veto is on (review 10 Dec 2026): A-862 found the number itself no signal, and an
+              all-day chip pushed RVOL onto a second row at 1536 px; the value stays under Details (Volatility regime) */}
+          {gex != null && gexOff && <Chip label="GEX" title={GEX_TITLE(gex, gexOff)} tone="text-warn">{signed(gex, 3)}<span className="ml-1 font-normal">obc {gexOff} off</span></Chip>}
           {rvol != null && <Chip label="RVOL" title="futures volume against its normal for the time of day">{nf(rvol)} ×</Chip>}
         </>
 
