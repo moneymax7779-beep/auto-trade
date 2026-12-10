@@ -251,7 +251,7 @@ export function AccountDetailPanel({ accountId, canManage, canAct, onClose, onDo
       exit_reason: null, realised_gross: null, charges: null, status: "OPEN" }))
     : [];
   type Form = { allocation: string; equityMode: string; loss: string; mode: string; enabled: boolean;
-    clientId: string; strategies: string[]; size: number; indices: string[] };
+    clientId: string; strategies: string[]; size: number; indices: string[]; hand: boolean };
   const [form, setForm] = useState<Form | null>(null);
   // what the form was filled with: "unsaved changes" are the user's edits against it, not the account changing on the
   // server underneath (a LIVE switch, another admin's save) while the drawer is open (review 2 Dec 2026)
@@ -261,7 +261,7 @@ export function AccountDetailPanel({ accountId, canManage, canAct, onClose, onDo
       const filledIn: Form = { allocation: String(d.allocatedCapital), equityMode: d.equityMode, loss: d.dailyLossLimit == null ? "" : String(d.dailyLossLimit),
         mode: d.mode, enabled: d.enabled, clientId: d.clientId ?? "", size: d.sizeStepPct,
         strategies: d.strategies.filter((s) => s.enabled).map((s) => s.strategy_id),
-        indices: d.underlyings ?? INDICES };
+        indices: d.underlyings ?? INDICES, hand: d.manageHandPositions ?? false };
       setForm(filledIn);
       setBase(filledIn);
     }
@@ -280,6 +280,7 @@ export function AccountDetailPanel({ accountId, canManage, canAct, onClose, onDo
       if (form.mode !== d.mode) body.mode = form.mode;
       if (form.enabled !== d.enabled) body.enabled = form.enabled;
       if (form.size !== d.sizeStepPct) body.sizeStepPct = form.size;
+      if (form.hand !== (d.manageHandPositions ?? false)) body.manageHandPositions = form.hand;
       if (!dailySwitch && d.broker === "ZERODHA" && form.clientId.trim() !== (d.clientId ?? "")) body.clientId = form.clientId.trim();
       const before = d.strategies.filter((s) => s.enabled).map((s) => s.strategy_id).sort().join(",");
       if ([...form.strategies].sort().join(",") !== before) body.strategies = form.strategies;
@@ -393,6 +394,12 @@ export function AccountDetailPanel({ accountId, canManage, canAct, onClose, onDo
                 <input type="checkbox" checked={form.enabled} onChange={(e) => setForm({ ...form, enabled: e.target.checked })} />
                 follow signals</label>
             </Field>
+            {a.broker !== "PAPER" && <Field label="Hand trades" hint="buys made in the broker's app">
+              <label className="flex items-center gap-1.5 text-sm text-text"
+                title="On: a long option bought by hand in the broker's app is adopted after two checks: it gets the account's broker stop and is sold by flatten, flatten-all, the daily loss stop and the end-of-day square-off. Entries still stop until the kill switch is released.">
+                <input type="checkbox" checked={form.hand} onChange={(e) => setForm({ ...form, hand: e.target.checked })} />
+                manage them (stop + exits)</label>
+            </Field>}
           </div>
           <div className="mt-3"><Field label="Indices it trades">
             <IndexPicker value={form.indices} traded={d?.setIndices ?? []} onChange={(v) => setForm({ ...form, indices: v })} />

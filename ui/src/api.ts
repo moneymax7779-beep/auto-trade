@@ -655,6 +655,8 @@ export interface AccountDetails {
   equityFrom: string;
   riskFile: string;
   sizeStepPct: number;
+  /** fix 2 (V82): hand trades at the broker adopted and managed (broker stop, platform exits) */
+  manageHandPositions?: boolean;
   clientId: string | null;
   credentialProfile: string | null;
   /** rupees; null = the risk file's percentage */

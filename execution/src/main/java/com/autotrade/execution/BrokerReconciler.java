@@ -48,16 +48,26 @@ public final class BrokerReconciler {
 
     private static final ZoneId IST = ZoneId.of("Asia/Kolkata");
 
-    /** {@code skipped}: why nothing was judged (an exit ran on the account during the check), else null. */
-    public record Check(boolean matched, List<String> differences, String skipped) {
+    /**
+     * {@code skipped}: why nothing was judged (an exit ran on the account during the check), else null. {@code adopted}:
+     * hand positions adopted by this check (fix 2, V82): their broker stops are placed by the account's next turn.
+     */
+    public record Check(boolean matched, List<String> differences, String skipped, int adopted) {
         public Check(boolean matched, List<String> differences) {
-            this(matched, differences, null);
+            this(matched, differences, null, 0);
+        }
+
+        public Check(boolean matched, List<String> differences, String skipped) {
+            this(matched, differences, skipped, 0);
         }
 
         static Check skipped(String why) {
             return new Check(true, List.of(), why);
         }
     }
+
+    /** The strategy of a position adopted from a hand trade (fix 2, V82); {@link FanOut} never copies it. */
+    public static final String HAND = "hand";
 
     /**
      * The broker's positions (our product) as read at {@code at} by the last {@link #check} (review 2 Dec 2026: the
@@ -81,6 +91,7 @@ public final class BrokerReconciler {
     private final AccountStore accounts;
     private final KillSwitches kills;
     private final CostModel costs;
+    private final org.springframework.transaction.support.TransactionTemplate transactions;
     /**
      * The contracts that differed at each account's last check (a contract must differ twice in a row), each with the
      * time of the check before it first differed (null: none since the start): a hand sale came after that.
@@ -92,6 +103,8 @@ public final class BrokerReconciler {
     private final Map<String, String> lastSplit = new java.util.concurrent.ConcurrentHashMap<>();
     /** The last NET_SHORT audited per account and contract (the same one is audited once a day). */
     private final Map<String, String> lastNetShort = new java.util.concurrent.ConcurrentHashMap<>();
+    /** The last HAND_POSITION_NOT_ADOPTED audited per account and contract (the same reason once a day). */
+    private final Map<String, String> lastNotAdopted = new java.util.concurrent.ConcurrentHashMap<>();
     /** The last RECONCILIATION_ACCEPTED audited per account (the same one is audited once a day). */
     private final Map<Long, String> lastAccepted = new java.util.concurrent.ConcurrentHashMap<>();
     private static final String MANUAL_NOTE = " (not ours: a manual trade?)";
@@ -105,6 +118,8 @@ public final class BrokerReconciler {
         this.accounts = new AccountStore(dataSource);
         this.kills = new KillSwitches(dataSource);
         this.costs = costs;
+        this.transactions = new org.springframework.transaction.support.TransactionTemplate(
+                new org.springframework.jdbc.datasource.DataSourceTransactionManager(dataSource));
     }
 
     public Check check(BrokerAccount account, BrokerConnection broker) {
@@ -162,6 +177,8 @@ public final class BrokerReconciler {
         // review 16 Nov 2026: only "the broker holds more than ours" can be accepted by a release (a hand buy, the 16 Nov
         // case); the broker holding less means our stop or exit could oversell into a short, and engages every time
         java.util.Set<String> acceptable = new java.util.HashSet<>();
+        boolean manageHand = managesHandPositions(account);
+        int adopted = 0;
         for (String key : union(ours, theirs)) {
             long o = ours.getOrDefault(key, 0L), t = theirs.getOrDefault(key, 0L);
             if (o == t) {
@@ -174,6 +191,12 @@ public final class BrokerReconciler {
             Instant since = again ? before.get(key) : previous;
             // ours open, the broker flat: sold by hand? (a stop's own fill is ours, booked by the next turn)
             if (again && o > 0 && t == 0 && bookHandSale(account, books, key, since)) {
+                continue;
+            }
+            // fix 2 (V82): the broker holds more than ours for the second check in a row: a hand buy, adopted when the
+            // account's switch is on and today's fills that are not ours explain it (else it stands, as before)
+            if (again && manageHand && t > o && o >= 0 && adoptHandPosition(account, books, key, t - o, positions, broker.product())) {
+                adopted++;
                 continue;
             }
             differing.put(key, since);
@@ -209,7 +232,143 @@ public final class BrokerReconciler {
         }
         splitProducts(account, broker, books, ours.keySet());
         netShorts(account, books);
-        return new Check(differences.isEmpty(), differences);
+        return new Check(differences.isEmpty(), differences, null, adopted);
+    }
+
+    /** The account's V82 switch: hand positions adopted and managed (false when the column or account is not there). */
+    private boolean managesHandPositions(BrokerAccount account) {
+        try {
+            return jdbc.queryForList("select manage_hand_positions from acct.broker_account where id = ?", Boolean.class,
+                    account.id()).stream().findFirst().orElse(false);
+        } catch (org.springframework.dao.DataAccessException e) {
+            return false;
+        }
+    }
+
+    /**
+     * Fix 2 (user 10 Dec 2026, "Build fix 2"; firefighting audit: a hand position had no stop and no platform exit). The
+     * broker holds {@code excess} more of option {@code key} (our product) than our positions, at two checks in a row.
+     * It is adopted as a position of strategy {@link #HAND} when today's fills of the contract that are not ours (not our
+     * order ids, not our tags) net to at least that much: a fill of ours the books have not caught up with is never taken
+     * for a hand trade. The position is written as a RECOVERY batch with an EXECUTED intent (nothing is sent), at the
+     * average of those hand buys (else the broker's average), with no stop % of its own: the account's default broker
+     * stop is placed by the next turn, and every exit path (flatten, flatten-all, daily-loss flatten, square-off) sells
+     * it. The account's kill switch is engaged as for any hand trade: entries wait until a person releases it. Returns
+     * false (and audits why, once a day) when it is not adopted; the difference then stands as before.
+     */
+    private boolean adoptHandPosition(BrokerAccount account, BrokerBooks books, String key, long excess,
+                                      List<BrokerPosition> positions, String product) {
+        String why = adoptionRefusal(account, books, key, excess, positions, product);
+        if (why == null) {
+            return true;
+        }
+        String said = LocalDate.now(IST) + " " + why;
+        if (!said.equals(lastNotAdopted.put(account.id() + ":" + key, said))) {
+            kills.audit(account, "reconciler", "HAND_POSITION_NOT_ADOPTED", Map.of("instrument_key", key, "quantity",
+                    excess, "why", why));
+        }
+        return false;
+    }
+
+    /** Adopts the hand position (see {@link #adoptHandPosition}); null when adopted, else why not. */
+    private String adoptionRefusal(BrokerAccount account, BrokerBooks books, String key, long excess,
+                                   List<BrokerPosition> positions, String product) {
+        Map<String, Object> instrument = jdbc.queryForList("select i.type, i.underlying, i.lot_size, i.trading_symbol "
+                + "from ref.instrument i join ref.instrument_snapshot s on s.id = i.snapshot_id where i.instrument_key = ? "
+                + "order by s.snapshot_date desc, s.id desc limit 1", key).stream().findFirst().orElse(null);
+        if (instrument == null) {
+            return "the contract is not in the instrument master";
+        }
+        String side = (String) instrument.get("type");
+        if (!"CE".equals(side) && !"PE".equals(side)) {
+            return "not an option (" + side + "): only long options are adopted";
+        }
+        int lotSize = ((Number) instrument.get("lot_size")).intValue();
+        if (lotSize <= 0 || excess % lotSize != 0) {
+            return "the quantity " + excess + " is not whole lots of " + lotSize;
+        }
+        long token = InstrumentKeys.token(key);
+        if (token < 0) {
+            return "no capture token for " + key;
+        }
+        Long group = jdbc.queryForList("select copy_group_id from acct.strategy_subscription where broker_account_id = ? "
+                + "order by enabled desc, copy_group_id limit 1", Long.class, account.id()).stream().findFirst().orElse(null);
+        if (group == null) {
+            return "the account follows no copy group";
+        }
+        List<BrokerTrade> hand;
+        try {
+            java.util.Set<String> ourOrders = ourOrderIds(account, books);
+            // only fills of our product explain a holding of our product (a hand NRML buy of the same contract does not)
+            java.util.Set<String> otherProduct = new java.util.HashSet<>();
+            books.orders().stream().filter(o -> !o.ofProduct(product)).forEach(o -> otherProduct.add(o.brokerOrderId()));
+            hand = books.trades().stream().filter(t -> key.equals(t.instrumentKey())
+                    && !ourOrders.contains(t.brokerOrderId()) && !otherProduct.contains(t.brokerOrderId())).toList();
+        } catch (com.autotrade.broker.BrokerException e) {
+            return "the trade book is unreadable (" + e.getMessage() + ")";
+        }
+        long bought = hand.stream().filter(t -> t.side() == OrderSide.BUY).mapToLong(BrokerTrade::quantity).sum();
+        long sold = hand.stream().filter(t -> t.side() == OrderSide.SELL).mapToLong(BrokerTrade::quantity).sum();
+        if (bought - sold < excess) {
+            return "today's fills that are not ours net " + (bought - sold) + ", not the " + excess + " held beyond ours";
+        }
+        double value = hand.stream().filter(t -> t.side() == OrderSide.BUY).mapToDouble(t -> t.quantity() * t.price()).sum();
+        double average = bought > 0 ? value / bought : positions.stream().filter(p -> key.equals(p.instrumentKey()))
+                .mapToDouble(BrokerPosition::averagePrice).findFirst().orElse(Double.NaN);
+        if (!(average > 0)) {
+            return "no buy price";
+        }
+        Instant opened = hand.stream().filter(t -> t.side() == OrderSide.BUY && t.time() != null).map(BrokerTrade::time)
+                .min(Instant::compareTo).orElse(Instant.now());
+        String underlying = (String) instrument.get("underlying");
+        String symbol = (String) instrument.get("trading_symbol");
+        LocalDate day = LocalDate.now(IST);
+        double charges = costs.costs(day, "SENSEX".equals(underlying) ? "BSE" : "NSE", Side.BUY, average, excess).total();
+        String idempotency = "hand:" + account.id() + ":" + key + ":" + Instant.now().toEpochMilli();
+        long lots = excess / lotSize;
+        long position = transactions.execute(tx -> {
+            new SignalDecisionStore(jdbc.getDataSource()).insert(new SignalDecision(group, 0, day, Instant.now(), HAND, 0,
+                    underlying, SignalDecision.Action.ENTER, side, null, "HAND", "adopted hand trade", token, key, symbol,
+                    lotSize, average, excess * average, Double.NaN, (int) lots, idempotency,
+                    Map.of("fixed_lots", (double) lots, "strategy_lots", (double) lots, "intended_lots", (double) lots)));
+            long decision = jdbc.queryForObject("select id from exec.signal_decision where idempotency_key = ?", Long.class,
+                    idempotency);
+            long batch = jdbc.queryForObject("insert into exec.trade_batch (tenant_id, copy_group_id, signal_decision_id, "
+                    + "source, idempotency_key, status) values (?, ?, ?, 'RECOVERY', ?, 'DONE') returning id", Long.class,
+                    account.tenantId(), group, decision, idempotency);
+            long intent = jdbc.queryForObject("insert into exec.trade_intent (tenant_id, trade_batch_id, broker_account_id, "
+                    + "broker_type, execution_mode, strategy_id, priority, underlying, action, option_side, instrument_token, "
+                    + "symbol, quantity, state, idempotency_key) values (?, ?, ?, ?, ?, ?, 0, ?, 'ENTER', ?, ?, ?, ?, "
+                    + "'EXECUTED', ?) returning id", Long.class, account.tenantId(), batch, account.id(),
+                    account.brokerType().name(), account.tradeMode().name(), HAND, underlying, side, token, symbol, excess,
+                    idempotency + ":" + account.id());
+            return jdbc.queryForObject("insert into exec.position (tenant_id, broker_account_id, entry_trade_intent_id, "
+                    + "strategy_id, underlying, option_side, instrument_token, instrument_key, symbol, quantity_open, "
+                    + "average_entry, opened_at, charges, status) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN') "
+                    + "returning id", Long.class, account.tenantId(), account.id(), intent, HAND, underlying, side, token, key,
+                    symbol, excess, average, java.sql.Timestamp.from(opened), charges);
+        });
+        Map<String, Object> detail = new java.util.LinkedHashMap<>();
+        detail.put("position", position);
+        detail.put("symbol", symbol);
+        detail.put("quantity", excess);
+        detail.put("average", Math.round(average * 100) / 100.0);
+        detail.put("trades", hand.stream().map(BrokerTrade::tradeId).toList());
+        detail.put("rule", "the broker holds more than ours twice in a row, explained by fills that are not ours");
+        kills.audit(account, "reconciler", "HAND_POSITION_ADOPTED", detail);
+        kills.engageAccount(account, "HAND_POSITION_ADOPTED: " + symbol + " x" + excess + " (now has the account's broker "
+                + "stop and the platform's exits; release to resume entries)", "reconciler");
+        return null;
+    }
+
+    /** Our order ids at the broker: those we recorded and those in its book with a tag of ours. */
+    private java.util.Set<String> ourOrderIds(BrokerAccount account, BrokerBooks books) {
+        java.util.Set<String> ourOrders = new java.util.HashSet<>(jdbc.queryForList("select broker_order_id from "
+                + "exec.order_execution where broker_account_id = ? and broker_order_id is not null", String.class,
+                account.id()));
+        books.orders().stream().filter(o -> o.clientTag() != null && OUR_TAG.matcher(o.clientTag()).matches())
+                .forEach(o -> ourOrders.add(o.brokerOrderId()));
+        return ourOrders;
     }
 
     /**
@@ -344,11 +503,7 @@ public final class BrokerReconciler {
             }
         }
         Instant opened = ((java.sql.Timestamp) positions.getFirst().get("opened_at")).toInstant();
-        java.util.Set<String> ourOrders = new java.util.HashSet<>(jdbc.queryForList("select broker_order_id from "
-                + "exec.order_execution where broker_account_id = ? and broker_order_id is not null", String.class,
-                account.id()));
-        books.orders().stream().filter(o -> o.clientTag() != null && OUR_TAG.matcher(o.clientTag()).matches())
-                .forEach(o -> ourOrders.add(o.brokerOrderId()));
+        java.util.Set<String> ourOrders = ourOrderIds(account, books);
         java.util.Set<String> used = new java.util.HashSet<>(jdbc.queryForList("select jsonb_array_elements_text(detail "
                 + "-> 'trades') from exec.audit_log where broker_account_id = ? and action = 'MANUAL_EXIT' and at > now() "
                 + "- interval '2 days'", String.class, account.id()));

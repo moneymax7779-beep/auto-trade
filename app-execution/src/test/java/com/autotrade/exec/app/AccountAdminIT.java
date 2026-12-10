@@ -230,6 +230,20 @@ class AccountAdminIT {
                 null, null, 0.0))).as("back to one lot on any file").containsEntry("sizeStepPct", 0.0);
     }
 
+    /** Fix 2 (V82, user 10 Dec 2026): the hand-trade switch is off by default and only an OWNER or ADMIN turns it on. */
+    @Test
+    void theHandTradeSwitchIsOffByDefaultAndAnOwnersToTurnOn() {
+        long id = ((Number) api.create("local-owner", zerodha("ZERODHA-HAND", "AB7777", 100_000, 10_000.0)).get("id"))
+                .longValue();
+        assertThat(api.details("local-owner", id)).containsEntry("manageHandPositions", false);
+        AccountAdminController.Settings on = new AccountAdminController.Settings(null, null, null, null, null, null, null,
+                null, null, null, true);
+        assertThat(status(() -> api.settings("kc-trader", id, on))).as("a trader does not change it").isEqualTo(403);
+        assertThat(api.settings("local-owner", id, on)).containsEntry("manageHandPositions", true);
+        assertThat(jdbc.queryForObject("select detail ->> 'manageHandPositions' from exec.audit_log where broker_account_id "
+                + "= ? and action = 'ACCOUNT_SETTINGS' order by id desc limit 1", String.class, id)).isEqualTo("true");
+    }
+
     /**
      * V35 (user 11 Nov 2026): an OFF strategy does not appear on a follower or demo account (its details, the strategies
      * it may take, a workspace's list); saving the account's strategies keeps its OFF subscription as it was, so it is

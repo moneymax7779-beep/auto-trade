@@ -67,6 +67,7 @@ public final class FanOut {
                 + "union select s.copy_group_id, s.tenant_id from acct.copy_group_share s) t on t.id = d.copy_group_id "
                 + "where d.copy_group_id = ? and d.session_date = ? and d.strategy_id <> '" + ManualOrders.STRATEGY + "' "
                 + "and d.strategy_id <> '" + DeskOrders.STRATEGY + "' "
+                + "and d.strategy_id <> '" + BrokerReconciler.HAND + "' "               // fix 2: an adopted hand trade
                 + "on conflict (tenant_id, idempotency_key) do nothing", copyGroupId, date);
         // one intent per subscribed, eligible follower
         // the accounts that may take a decision of the group's day (the switch rules of a DAILY_SWITCH entry come after)

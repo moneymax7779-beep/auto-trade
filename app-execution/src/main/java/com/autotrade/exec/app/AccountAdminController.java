@@ -116,6 +116,8 @@ class AccountAdminController {
         out.put("equityFrom", a.equityFrom().toString());
         out.put("riskFile", a.riskFile());
         out.put("sizeStepPct", a.sizeStepPct());
+        out.put("manageHandPositions", jdbc.queryForObject("select manage_hand_positions from acct.broker_account where "
+                + "id = ?", Boolean.class, id));                                 // fix 2 (V82)
         // V65 (user 1 Dec 2026): the account's indices (null: every index the live set trades) and what the set trades
         com.autotrade.execution.AccountIndices indices = new com.autotrade.execution.AccountIndices(jdbc.getDataSource());
         out.put("underlyings", indices.chosen(a.paperOf() != null ? a.paperOf() : a.id()));
@@ -444,7 +446,15 @@ class AccountAdminController {
      * (live.max_lots_per_order above 1, follower-risk v11).
      */
     record Settings(Double allocation, String equityMode, Double dailyLossLimit, Boolean clearDailyLossLimit, String mode,
-                    Boolean enabled, String clientId, List<String> strategies, Double sizeStepPct, List<String> underlyings) {
+                    Boolean enabled, String clientId, List<String> strategies, Double sizeStepPct, List<String> underlyings,
+                    Boolean manageHandPositions) {
+
+        /** Without the hand-position switch (V82): unchanged. */
+        Settings(Double allocation, String equityMode, Double dailyLossLimit, Boolean clearDailyLossLimit, String mode,
+                 Boolean enabled, String clientId, List<String> strategies, Double sizeStepPct, List<String> underlyings) {
+            this(allocation, equityMode, dailyLossLimit, clearDailyLossLimit, mode, enabled, clientId, strategies, sizeStepPct,
+                    underlyings, null);
+        }
 
         /** Without the indices (V65): unchanged. */
         Settings(Double allocation, String equityMode, Double dailyLossLimit, Boolean clearDailyLossLimit, String mode,
@@ -537,6 +547,12 @@ class AccountAdminController {
                 }
                 jdbc.update("update acct.broker_account set size_step_pct = ?, updated_at = now() where id = ?", step, id);
                 changed.put("sizeStepPct", step);
+            }
+            if (body.manageHandPositions() != null) {
+                // fix 2 (V82, user 10 Dec 2026): hand trades at the broker adopted and managed (broker stop, platform exits)
+                jdbc.update("update acct.broker_account set manage_hand_positions = ?, updated_at = now() where id = ?",
+                        body.manageHandPositions(), id);
+                changed.put("manageHandPositions", body.manageHandPositions());
             }
             if (body.mode() != null) {
                 require(!daily, "a member's account trades by the day's PAPER/LIVE switch, not a mode of its own");
