@@ -146,6 +146,21 @@ class ChartLineFollowerIT {
                 + "'chart-line'", Double.class, dry)).as("the old stop kept").isEqualTo(18.5);
         assertThat(jdbc.queryForObject(stopRow, String.class, dry)).as("the index stop still moves").isEqualTo("DOWN 23096 2");
 
+        // fix 1 (10 Dec 2026): a LIVE line's owner may loosen its stop (D2: only by confirming LIVE again); it moves, and
+        // the audit says who and from what
+        store.insert(new SignalDecision(group, 9102, DAY, ist("10:14:00"), ChartLineStore.STRATEGY, 8, "NIFTY",
+                SignalDecision.Action.RESTOP, "CE", null, null, "chart #2 stop 23062", 7, "NSE_FO|7", "NIFTY 23100 CE", 65,
+                104, Double.NaN, 500_000, 4, group + ":chart:2:5:RESTOP", Map.of("stop_pct", 22.0, "chart_line_id", 2.0,
+                        "line_live", 1.0, "index_stop", 23_060.0)));
+        fanOut.fanOut(group, DAY);
+        assertThat(simulator.run(account, group, DAY).reasons()).containsEntry("EXECUTED", 1);
+        assertThat(jdbc.queryForObject("select stop_pct from exec.position where broker_account_id = ? and strategy_id = "
+                + "'chart-line'", Double.class, dry)).isEqualTo(22.0);
+        assertThat(jdbc.queryForObject(stopRow, String.class, dry)).isEqualTo("DOWN 23060 2");
+        assertThat(jdbc.queryForObject("select detail->>'from_pct' || '->' || (detail->>'to_pct') from exec.audit_log "
+                + "where broker_account_id = ? and action = 'STOP_LOOSENED_BY_OWNER'", String.class, dry))
+                .isEqualTo("18.5->22.0");
+
         // review 28 Nov 2026 (critical): the signal's EXIT carries no line_live; it must still reach the DRY_RUN account
         store.insert(new SignalDecision(group, 9102, DAY, ist("10:20:00"), ChartLineStore.STRATEGY, 8, "NIFTY",
                 SignalDecision.Action.EXIT, "CE", null, null, "CHART_TARGET", 7, "NSE_FO|7", "NIFTY 23100 CE", 65, 120,

@@ -183,6 +183,16 @@ public final class SpotTargets {
      */
     public boolean setStop(long accountId, long positionId, String underlying, String optionSide, double level,
                            Long chartLineId, String actor) {
+        return setStop(accountId, positionId, underlying, optionSide, level, chartLineId, actor, false);
+    }
+
+    /**
+     * As {@link #setStop(long, long, String, String, double, Long, String)}; with {@code tightenOnly} (fix 1, 10 Dec 2026:
+     * a signal's RESTOP never widens a stop) a stop already waiting is moved only toward the index (a CE's up, a PE's down),
+     * else left as it is and false returned.
+     */
+    public boolean setStop(long accountId, long positionId, String underlying, String optionSide, double level,
+                           Long chartLineId, String actor, boolean tightenOnly) {
         if (kind != Kind.STOP) {
             throw new IllegalStateException("setStop is the STOP watcher's");
         }
@@ -199,8 +209,11 @@ public final class SpotTargets {
                 + "excluded.spot_level, generation = " + table + ".generation + 1, status = 'WAITING', set_by = "
                 + "excluded.set_by, set_at = now(), spot_at_set = excluded.spot_at_set, chart_line_id = excluded.chart_line_id, "
                 + "fired_at = null, fired_spot = null, last_try_at = null, next_try_at = null, tries = 0, last_result = null, "
-                + "updated_at = now() where " + table + ".status not in ('FIRING', 'SELLING')", positionId, accountId,
-                underlying, d.name(), rounded, actor, latest == null ? null : latest.price(), chartLineId);
+                + "updated_at = now() where " + table + ".status not in ('FIRING', 'SELLING') and (not ? or " + table
+                + ".direction <> excluded.direction or (excluded.direction = 'DOWN' and excluded.spot_level >= " + table
+                + ".spot_level) or (excluded.direction = 'UP' and excluded.spot_level <= " + table + ".spot_level))",
+                positionId, accountId, underlying, d.name(), rounded, actor, latest == null ? null : latest.price(),
+                chartLineId, tightenOnly);
         if (changed == 1) {
             lookedTo.remove(positionId);
         }
