@@ -161,3 +161,59 @@ def test_newey_west_matches_iid_without_autocorrelation():
     x = rng.normal(0.0, 1.0, 5000)
     r = stats.newey_west_t(x, lags=0)
     assert r['t'] == pytest.approx(x.mean() / (x.std(ddof=0) / math.sqrt(5000)), rel=1e-9)
+
+
+# ---- review fixes (10 Dec 2026) ----------------------------------------------------------------------------------------
+def test_hedged_pnl_short():
+    from atr import vrp
+    # straddle 100 -> 130 while the forward rises 50 with delta 0.2: the hedge earns 10, the short loses 30
+    assert vrp.hedged_pnl_short(100, 130, 24000, 24050, 0.2) == pytest.approx(-20.0)
+    # no move, one day of decay: the short earns the decay
+    f, k = 24000.0, 24000.0
+    v0, v1 = black76.straddle(f, k, 3 / 252, 0.13), black76.straddle(f, k, 2 / 252, 0.13)
+    assert vrp.hedged_pnl_short(v0, v1, f, f, black76.straddle_delta(f, k, 3 / 252, 0.13)) == pytest.approx(v0 - v1)
+
+
+def test_registry_differences_cover_dates_and_spec():
+    stored = {'family': 'R2-vrp', 'hypothesis': 'h', 'kind': 'MEASUREMENT', 'design_from': dt.date(2024, 1, 1),
+              'design_to': dt.date(2025, 6, 30), 'validation_from': dt.date(2025, 7, 1),
+              'validation_to': dt.date(2025, 12, 31), 'holdout_from': dt.date(2026, 1, 1),
+              'holdout_to': dt.date(2026, 12, 9), 'family_trials': 1,
+              'spec': {'a': 1, 'forced_reread_20261210': 'reason'}}
+    same = {k: v for k, v in stored.items() if k != 'spec'} | {'spec': {'a': 1}}
+    assert registry.differences(stored, same) == []
+    assert registry.differences(stored, same | {'holdout_from': dt.date(2025, 12, 1)}) == ['holdout_from']
+    assert registry.differences(stored, same | {'spec': {'a': 2}}) == ['spec']
+
+
+UDIFF_HEAD = ('TradDt,BizDt,Sgmt,Src,FinInstrmTp,FinInstrmId,ISIN,TckrSymb,SctySrs,XpryDt,FininstrmActlXpryDt,StrkPric,'
+              'OptnTp,FinInstrmNm,OpnPric,HghPric,LwPric,ClsPric,LastPric,PrvsClsgPric,UndrlygPric,SttlmPric,OpnIntrst,'
+              'ChngInOpnIntrst,TtlTradgVol,TtlTrfVal,TtlNbOfTxsExctd,SsnId,NewBrdLotQty,Rmks,Rsvd1,Rsvd2,Rsvd3,Rsvd4\n')
+
+
+def udiff_row(tp, sym, exp, strike, cp, close, settle_px):
+    return (f'2026-02-03,2026-02-03,FO,NSE,{tp},1,,{sym},,{exp},{exp},{strike},{cp},x,1,1,1,{close},{close},1,25727.55,'
+            f'{settle_px},10,0,5,100,3,F1,65,,,,,\n')
+
+
+def test_bhavcopy_rows_parse_and_check(tmp_path):
+    import sys
+    sys.path.insert(0, '/work/scripts')
+    import load_bhavcopy as lb
+    body = (UDIFF_HEAD
+            + udiff_row('IDO', 'NIFTY', '2026-02-03', '25100', 'CE', 628.05, 25727.55)
+            + udiff_row('IDO', 'NIFTY', '2026-02-03', '25100', 'PE', 0.25, 25727.55)
+            + udiff_row('IDF', 'NIFTY', '2026-02-24', '', '', 25800, 25790)
+            + udiff_row('IDO', 'BANKNIFTY', '2026-02-24', '60000', 'CE', 10, 10))
+    p = tmp_path / 'f.csv'
+    p.write_text(body)
+    rows, problems = lb.rows_of(str(p), 'NSE')
+    assert len(rows) == 3 and problems == []                   # BANKNIFTY dropped, settlement agrees
+    fut = [r for r in rows if r[3] == 'IDF'][0]
+    assert fut[5] == 0.0 and fut[6] == 'FUT' and fut[20] == 65
+    p.write_text(body.replace('0.25,0.25,1,25727.55,25727.55', '0.25,0.25,1,25727.55,25727.60'))
+    _, problems = lb.rows_of(str(p), 'NSE')
+    assert problems                                            # two settlement prices on one expiry are reported
+    p.write_text(body + udiff_row('IDO', 'NIFTY', '2026-02-03', '25100', 'CE', 1, 25727.55))
+    with pytest.raises(ValueError):
+        lb.rows_of(str(p), 'NSE')                              # duplicate key

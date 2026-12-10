@@ -1,0 +1,31 @@
+{
+ "source": "own-capture min1 bars, 15:00-15:29, ATM strike nearest the 15:20 index close",
+ "options": {
+  "NIFTY:1": {
+   "days": 38,
+   "from": "2026-09-28 00:00:00",
+   "to": "2026-12-09 00:00:00",
+   "straddle_halfspread_frac_median": 0.0010578836583894132,
+   "straddle_halfspread_frac_p75": 0.0011056033563461324,
+   "straddle_halfspread_pts_median": 0.29375000000000023
+  },
+  "SENSEX:1": {
+   "days": 39,
+   "from": "2026-09-28 00:00:00",
+   "to": "2026-12-09 00:00:00",
+   "straddle_halfspread_frac_median": 0.001192019761770349,
+   "straddle_halfspread_frac_p75": 0.001236870528108439,
+   "straddle_halfspread_pts_median": 1.0508333333333315
+  }
+ },
+ "futures": {
+  "NIFTY": {
+   "days": 47,
+   "halfspread_frac_median": 8.169635299958602e-05
+  },
+  "SENSEX": {
+   "days": 47,
+   "halfspread_frac_median": 0.00020171746524763525
+  }
+ }
+}

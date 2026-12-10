@@ -29,16 +29,30 @@ def check_holdout(holdout_read_at, force=False):
         raise HoldoutAlreadyRead(f'hold-out already read at {holdout_read_at}; a second read needs force=True and a reason')
 
 
+FROZEN = ['family', 'hypothesis', 'kind', 'design_from', 'design_to', 'validation_from', 'validation_to', 'holdout_from',
+          'holdout_to', 'family_trials']
+
+
+def differences(stored, trial):
+    """Fields of a registered trial (stored: column -> value, spec as parsed JSON) that a new definition changes.
+    Forced re-read notes (spec keys forced_reread_*) are the registry's own and are ignored."""
+    out = [k for k in FROZEN if k in trial and str(stored.get(k)) != str(trial[k])]
+    spec_a = {k: v for k, v in (stored.get('spec') or {}).items() if not k.startswith('forced_reread_')}
+    if json.dumps(spec_a, sort_keys=True, default=str) != json.dumps(trial.get('spec', {}), sort_keys=True, default=str):
+        out.append('spec')
+    return out
+
+
 def register(conn, trial):
-    keys = ['id', 'family', 'hypothesis', 'kind', 'design_from', 'design_to', 'validation_from', 'validation_to',
-            'holdout_from', 'holdout_to', 'planned_n', 'pilot_sd', 'mde', 'plausible_effect', 'family_trials']
+    keys = ['id'] + FROZEN + ['planned_n', 'pilot_sd', 'mde', 'plausible_effect']
     with conn.cursor() as cur:
-        cur.execute('select spec from research.trial where id = %s', (trial['id'],))
+        cur.execute(f"select {', '.join(FROZEN)}, spec from research.trial where id = %s", (trial['id'],))
         row = cur.fetchone()
         spec = json.dumps(trial.get('spec', {}), sort_keys=True, default=str)
         if row is not None:
-            if json.dumps(row[0], sort_keys=True, default=str) != spec:
-                raise RuntimeError(f"trial {trial['id']} is registered with another spec; register a new id")
+            diff = differences(dict(zip(FROZEN + ['spec'], row)), trial)
+            if diff:
+                raise RuntimeError(f"trial {trial['id']} is registered with other {diff}; register a new id")
             return False
         cols = [k for k in keys if k in trial]
         cur.execute(f"insert into research.trial ({', '.join(cols)}, spec) values ({', '.join(['%s'] * len(cols))}, %s)",

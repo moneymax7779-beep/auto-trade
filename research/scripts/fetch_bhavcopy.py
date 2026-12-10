@@ -83,8 +83,12 @@ def main():
                        'path': '', 'note': ''}
                 try:
                     body = get(url, ref)
-                    if not valid(body, ext):
-                        row.update(status='NO_SESSION', note='not a bhavcopy (HTML page): no session')
+                    if not valid(body, ext) and ex == 'BSE':     # BSE serves an HTML page on holidays
+                        row.update(status='NO_SESSION', note='not a bhavcopy (HTML page): no session; '
+                                                             'load_bhavcopy checks it against NSE')
+                    elif not valid(body, ext):
+                        row.update(status='ERROR', note='not a bhavcopy (HTML page) on NSE: retried')
+                        refusals += 1
                     else:
                         rel = os.path.join(ex, f'{d:%Y}', f'BhavCopy_{ex}_FO_{d:%Y%m%d}.{ext}')
                         os.makedirs(os.path.join(out, os.path.dirname(rel)), exist_ok=True)
@@ -93,7 +97,8 @@ def main():
                             f.write(body)
                         os.replace(tmp, os.path.join(out, rel))
                         row.update(status='LOADED', bytes=len(body), sha256=hashlib.sha256(body).hexdigest(), path=rel)
-                    refusals = 0
+                    if row['status'] != 'ERROR':
+                        refusals = 0
                 except urllib.error.HTTPError as e:
                     if e.code == 404:
                         row.update(status='NO_SESSION', note='404')

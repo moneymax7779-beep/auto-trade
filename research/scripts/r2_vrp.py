@@ -20,13 +20,14 @@ import pandas as pd
 
 sys.path.insert(0, '/work')
 sys.path.insert(0, '/work/scripts')
-from atr import black76, costs, db, har, power, registry, settle, stats  # noqa: E402
+from atr import black76, costs, db, har, power, registry, settle, stats, vrp  # noqa: E402
 import r3_har  # noqa: E402
 import trials  # noqa: E402
 
 T = trials.A867
 SYMS = ['NIFTY', 'SENSEX']
 LOTS = 10
+SPREADS = '/work/config/a867-spreads.v1.json'   # measure_spreads.py output of 10 Dec 2026, frozen
 IRREGULAR_EXTRA = {dt.date(2024, 11, 1)}      # Muhurat 2024 (no 1-minute bars in our data, so name it here)
 
 
@@ -121,7 +122,7 @@ def build_panel(conn, und, spreads):
                 if c1.empty or p1.empty:
                     continue
                 v1, f1 = float(c1.iloc[0]) + float(p1.iloc[0]), k + float(c1.iloc[0]) - float(p1.iloc[0])
-            pnl = -((v1 - v) - delta * (f1 - f))
+            pnl = vrp.hedged_pnl_short(v, v1, f, f1, delta)
             # costs, points per unit: the sale of the straddle amortised over the sessions to expiry, plus the hedge
             qty = lot * LOTS
             hs = hs1 * (1.0 if rank == 1 else 1.5)
@@ -208,7 +209,7 @@ def split(panel, a, b):
 def main():
     holdout = '--holdout' in sys.argv
     conn = db.connect()
-    spreads = json.load(open('/out/a867-spreads.json'))
+    spreads = json.load(open(SPREADS))
     panel = pd.concat([build_panel(conn, u, spreads) for u in SYMS], ignore_index=True)
     panel = add_signal(conn, panel)
     if '--check' in sys.argv:                       # sanity only: no power, no verdict, nothing written

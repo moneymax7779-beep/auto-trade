@@ -1,6 +1,8 @@
 """Inference for research tests: dependence-aware, because trading days are not independent observations.
 
-- cluster_bootstrap_mean: resample whole clusters (a day, an expiry cycle) with replacement.
+- cluster_bootstrap_mean: resample whole clusters (a day, an expiry cycle) with replacement. Its p_mean_le_0 is the
+  share of bootstrap means <= 0 (percentile bootstrap), an approximation of a one-sided p-value, not an exact null
+  test; clusters are treated as independent, so serial dependence between adjacent cycles is not covered.
 - block_bootstrap_mean: circular moving-block bootstrap for a serially dependent series.
 - newey_west_t: t statistic of a mean with HAC (Bartlett) standard error.
 - diebold_mariano: equal predictive accuracy of two forecasts from their loss series (HAC variance).

@@ -47,7 +47,7 @@ def rows_of(path, exchange):
             continue
         trade = r['TradDt'].strip()
         expiry = (r.get('FininstrmActlXpryDt') or '').strip() or r['XpryDt'].strip()
-        strike = num(r['StrkPric']) or 0.0 if tp == 'IDO' else 0.0
+        strike = (num(r['StrkPric']) or 0.0) if tp == 'IDO' else 0.0
         cp = r['OptnTp'].strip() if tp == 'IDO' else 'FUT'
         key = (trade, und, expiry, round(strike, 2), cp)
         if key in seen:
@@ -106,6 +106,15 @@ def main():
             print('WARN', p, flush=True)
     conn.commit()
     print(f'loaded {loaded} files, {skipped} unchanged or not downloaded', flush=True)
+    # BSE answers a holiday with an HTML page, not a 404, so a BSE NO_SESSION is only trusted when NSE agrees
+    with conn.cursor() as cur:
+        cur.execute("select a.trade_date, a.exchange, a.status, b.status from ref.bhavcopy_file a join ref.bhavcopy_file b "
+                    "on a.trade_date = b.trade_date and a.exchange < b.exchange where a.status <> b.status")
+        bad = cur.fetchall()
+    for d, ex, sa, sb in bad:
+        print(f'ERROR calendar: {d} is {sa} on {ex} but {sb} on the other exchange (re-fetch it)', flush=True)
+    if bad:
+        sys.exit(2)
 
 
 if __name__ == '__main__':
