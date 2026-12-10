@@ -30,6 +30,9 @@ const gexVeto = (gex: number, time?: string) => {
   return gex > OBC_GEX_VETO.ce ? "CE+PE" : gex > OBC_GEX_VETO.pe ? "PE" : "";
 };
 
+/** The IV trend as an arrow (the word is in the chip's title; UNKNOWN shows nothing). */
+const IV_ARROW: Record<string, string> = { RISING: "↑", FALLING: "↓", FLAT: "→" };
+
 const signed = (v: number, d: number) => `${v >= 0 ? "+" : "−"}${nf(Math.abs(v), d)}`;
 
 /** The GEX chip's explanation: what the number is, the convention it assumes, what A-862 found, and obc-v31's veto. */
@@ -39,14 +42,15 @@ const GEX_TITLE = (v: number, veto: string) => [
   "+ = call gamma dominates. It reads as dealers long (+) or short (−) gamma only under the US convention",
   "(dealers long calls, short puts); on NSE that is uncertain.",
   "A-862 (98 tick index-days): the sign did not change how far the index moved, gamma walls held no better",
-  "than other strikes, and the expiry close was no nearer the max-gamma strike. Context only, not a signal.",
+  "than other strikes, and the expiry close was no nearer the max-gamma strike; A-864: nor which way it went",
+  "(30-min return toward a CE / PE lean −1.2 bp, hit 46 %). Context only: no side to buy.",
   `obc-v31 skips a PE burst above ${signed(OBC_GEX_VETO.pe, 2)} and a CE burst above ${signed(OBC_GEX_VETO.ce, 2)}, 09:21–11:00 (A-471/A-472).`,
   ...(veto ? [`Now: obc-v31 would skip a ${veto} burst.`] : []),
 ].join("\n");
 
 function Chip({ label, children, title, tone }: { label: string; children: ReactNode; title?: string; tone?: string }) {
   return (
-    <div className="flex min-w-0 items-baseline gap-1.5 whitespace-nowrap rounded-md border border-line px-2 py-1" title={title}>
+    <div className="flex min-w-0 items-baseline gap-1 whitespace-nowrap rounded-md border border-line px-1.5 py-1" title={title}>
       <span className="text-[10.5px] uppercase tracking-wide text-muted">{label}</span>
       <span className={`num text-sm font-semibold ${tone ?? ""}`}>{children}</span>
     </div>
@@ -101,7 +105,8 @@ export function IndexTape({ underlying, date, live = false, until, spot: given, 
   const iv = num(volatility?.atmIvPct), vix = num(volatility?.vix) ?? (replaying ? vixKnown : ctx?.vixDay.last ?? vixKnown),
     vixPct = num(volatility?.vixPercentile252d);
   const rvol = num(volatility?.futuresRvol);
-  // the dealer-gamma proxy (A-471, 10 Dec 2026 user: "add the GEX chip"): on the tape only while obc-v31's veto is on
+  const ivTrend = volatility?.ivTrend != null ? String(volatility.ivTrend) : undefined;
+  // the dealer-gamma proxy (A-471, 10 Dec 2026 user: "add the GEX chip", "show it all day"): context, no side
   const gexRaw = num(volatility?.gexShare), gex = gexRaw != null && Number.isFinite(gexRaw) ? gexRaw : undefined;
   const gexOff = gex != null ? gexVeto(gex, time) : "";
   const phase = until ? `replay · ${until.slice(0, 5)}` : official ? `close · ${official.at}` : !live ? "at the close"
@@ -111,7 +116,8 @@ export function IndexTape({ underlying, date, live = false, until, spot: given, 
   return (
     <section aria-label={`${underlying} now`}
       className="z-[11] -mx-1 rounded-lg border border-line bg-panel/95 px-3 py-2 backdrop-blur md:sticky md:top-[calc(3.6rem+env(safe-area-inset-top))]">
-      <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+      {/* gaps and chips a little tighter since the all-day GEX chip (10 Dec 2026): the tape stays one row at 1536 px */}
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-2">
         <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-1">
           <span className="text-sm font-semibold text-muted">{underlying}</span>
           <span className="num text-2xl font-semibold tracking-tight">{nf(spot)}</span>
@@ -150,13 +156,13 @@ export function IndexTape({ underlying, date, live = false, until, spot: given, 
         {/* each chip wraps on its own (a group wrapped whole onto a second row though most of it fitted) */}
         <>
           {ctx?.expiry && <Chip label="Exp" title="nearest option expiry, days to it" tone={ctx.expiry.expiryDay ? "text-warn" : ""}>{ctx.expiry.expiryDay ? "EXPIRY DAY" : `${ctx.expiry.expiry.slice(5)} · ${ctx.expiry.calendarDays} d`}</Chip>}
-          {iv != null && <Chip label="IV" title="ATM implied volatility and its trend">{nf(iv, 1)} %{volatility?.ivTrend ? <span className="ml-1 font-normal text-muted">{String(volatility.ivTrend).toLowerCase()}</span> : null}</Chip>}
+          {iv != null && <Chip label="IV" title={`ATM implied volatility${ivTrend ? `, ${ivTrend.toLowerCase()} over 5 minutes` : ""}`}>{nf(iv, 1)} %{ivTrend && IV_ARROW[ivTrend] ? <span className="ml-1 font-normal text-muted">{IV_ARROW[ivTrend]}</span> : null}</Chip>}
           {vix != null && <Chip label="VIX" title={`India VIX${vixPct != null ? `; above ${nf(vixPct, 0)} % of the last 252 days` : ""}`}>{nf(vix)}{vixPct != null ? <span className="ml-1 font-normal text-muted">p{nf(vixPct, 0)}</span> : null}</Chip>}
           {pcrNow != null && <Chip label="PCR" title={`put OI ÷ call OI around the money: now${pcrOpen != null ? ` / at the open ${nf(pcrOpen)}` : ""}`} tone={pcrNow < 0.8 ? "text-down" : pcrNow > 1.2 ? "text-up" : ""}>{nf(pcrNow)}{pcrOpen != null ? <span className="ml-1 font-normal text-muted">/ {nf(pcrOpen)}</span> : null}</Chip>}
-          {/* only while obc-v31's gamma veto is on (review 10 Dec 2026): A-862 found the number itself no signal, and an
-              all-day chip pushed RVOL onto a second row at 1536 px; the value stays under Details (Volatility regime) */}
-          {gex != null && gexOff && <Chip label="GEX" title={GEX_TITLE(gex, gexOff)} tone="text-warn">{signed(gex, 3)}<span className="ml-1 font-normal">obc {gexOff} off</span></Chip>}
           {rvol != null && <Chip label="RVOL" title="futures volume against its normal for the time of day">{nf(rvol)} ×</Chip>}
+          {/* all day (user 10 Dec 2026: "show it all day"); no side and no colour for the sign (A-862: no move size, A-864: no
+              direction on our tick days); amber with "obc PE off" only while obc-v31's gamma veto is on; last, so on a full tape it is the one that wraps */}
+          {gex != null && <Chip label="GEX" title={GEX_TITLE(gex, gexOff)} tone={gexOff ? "text-warn" : ""}>{signed(gex, 2)}{gexOff ? <span className="ml-1 font-normal">obc {gexOff} off</span> : null}</Chip>}
         </>
 
       </div>

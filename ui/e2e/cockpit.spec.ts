@@ -115,14 +115,16 @@ test.describe("desktop", () => {
     await expect(tape).toContainText("0.65");                         // PCR now
     await expect(tape).toContainText("/ 1.05");
     await expect(tape).toContainText("1.35 ×");                       // futures RVOL
-    await expect(tape).not.toContainText("GEX");                      // gexShare −0.12 at 14:13: obc-v31's veto is off, no chip
+    await expect(tape).toContainText("GEX−0.12");                     // the GEX chip all day, no side
+    await expect(tape).not.toContainText("obc PE off");               // 14:13: after obc-v31's entry window
     await expect(tape).toContainText("1 open");
     await expect(tape).toContainText("OR 25,655–25,810");
     await tape.screenshot({ path: "e2e-out/cockpit_tape.png" });
     expect((await tape.boundingBox())!.height).toBeLessThan(110);   // one row at 1536 px: it follows the page
     // ... and every chip on it (two rows measured 108 px and passed the height check; review 10 Dec 2026)
     const rowTop = async (label: string) => (await tape.getByText(label, { exact: true }).boundingBox())!.y;
-    expect(Math.abs((await rowTop("RVOL")) - (await rowTop("Exp")))).toBeLessThan(4);
+    // GEX is last: on a full tape (P&L, a long status) it may wrap alone; the core chips never
+    for (const chip of ["RVOL"]) expect(Math.abs((await rowTop(chip)) - (await rowTop("Exp")))).toBeLessThan(4);
 
     const side = page.getByRole("complementary", { name: "NIFTY: position" });
     const bottom = page.getByRole("region", { name: "NIFTY: market read and PCR" });
@@ -313,7 +315,7 @@ test.describe("desktop", () => {
     await expect(tape).not.toContainText("H 25,816");                  // nor its range
     await expect(tape).toContainText("1.05");                          // PCR known by then (09:15), not the 14:13 0.65
     await expect(tape).not.toContainText("0.65");
-    await expect(tape).toContainText("GEX+0.083obc PE off");           // obc-v31 would skip a PE burst now
+    await expect(tape).toContainText("GEX+0.08obc PE off");           // obc-v31 would skip a PE burst now
     // the PCR panel under Details too (review 2 Dec 2026: it drew the replayed day's whole curve)
     await page.getByText("Volatility regime · closing auction · PCR").click();
     const pcr = page.getByRole("heading", { name: "PCR · NIFTY" }).locator("xpath=ancestor::section[1]");
