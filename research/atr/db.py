@@ -1,5 +1,5 @@
 """Connection to autotrade-postgres from the research container (docker network autotrade_default).
-Research writes only to the ref.* backfill tables and research.* tables of V81; it reads md.*, hist.*, ref.*."""
+Research writes only to the ref.* backfill tables and research.* tables of V84 (first V81); it reads md.*, hist.*, ref.*."""
 import os
 
 import psycopg

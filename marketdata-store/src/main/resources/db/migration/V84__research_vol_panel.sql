@@ -1,4 +1,4 @@
--- V81 (10 Dec 2026): research data for R1-R3 of the quant research assessment
+-- V84 (10 Dec 2026; written as V81, renumbered 11 Dec after main took V83): research data for R1-R3 of the quant research assessment
 -- (docs/plans/2026-12-10-quant-research-architecture-assessment.md; account holder: "Now do R1-R3 with the backfill").
 -- New tables only; nothing existing changes and no engine reads them. Written idempotently (if not exists) because the
 -- Mac research database is behind on Flyway and gets this file by hand; Flyway applies it normally elsewhere.
