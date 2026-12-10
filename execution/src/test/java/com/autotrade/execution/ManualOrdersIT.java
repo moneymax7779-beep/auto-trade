@@ -457,9 +457,16 @@ class ManualOrdersIT {
         assertThat(one.warnings()).as("one lot is within the budget").isEmpty();
 
         assertThatThrownBy(() -> manual().autoPick(s.account(), "NIFTY", "CE", DAY, null, 0))
-                .hasMessageContaining("lots: 1 to " + ManualOrders.MAX_LOTS);
-        assertThatThrownBy(() -> manual().autoPick(s.account(), "NIFTY", "CE", DAY, null, ManualOrders.MAX_LOTS + 1))
-                .hasMessageContaining("lots: 1 to " + ManualOrders.MAX_LOTS);
+                .hasMessageContaining("lots: 1 or more");
+
+        // user 10 Dec 2026: "maximum lots should be on the capital": no fixed 10; more than the capital pays for is cut
+        double lotCost = own.pick().chosen().ask() * own.pick().chosen().lotSize();
+        assertThat(own.maxLots()).isEqualTo((int) Math.floor(own.capital() / lotCost)).isGreaterThan(10);
+        ManualOrders.AutoPick eleven = manual().autoPick(s.account(), "NIFTY", "CE", DAY, null, 11);
+        assertThat(eleven.lots()).as("11 lots, over the old fixed 10").isEqualTo(11);
+        ManualOrders.AutoPick huge = manual().autoPick(s.account(), "NIFTY", "CE", DAY, null, own.maxLots() + 5);
+        assertThat(huge.lots()).isEqualTo(own.maxLots());
+        assertThat(huge.sizing()).contains("cut to " + own.maxLots()).contains("the account's capital");
 
         ManualOrders.Placed placed = manual().buyAuto(s.account(), s.group(), "NIFTY", "CE",
                 own.pick().chosen().symbol(), want, "kc", DAY, null, true);
@@ -468,13 +475,13 @@ class ManualOrdersIT {
                 placed.decisionId())).contains(want + " lot(s), the trader's");
     }
 
-    /** The most lots a trader's own size can buy: the cash, the ask's lots and {@link ManualOrders#MAX_LOTS}. */
+    /** The most lots a trader's own size can buy (user 10 Dec 2026): what the capital pays for, no fixed ceiling. */
     @Test
-    void theTradersOwnLotsStayWithinTheCashTheBookAndTheCap() {
-        assertThat(ManualOrders.capLots(10_000, 1_000_000, 100_000, 75)).isEqualTo(ManualOrders.MAX_LOTS);
-        assertThat(ManualOrders.capLots(10_000, 50_000, 100_000, 75)).as("90 % of 50 K pays for 4").isEqualTo(4);
-        assertThat(ManualOrders.capLots(10_000, 1_000_000, 225, 75)).as("3 lots offered").isEqualTo(3);
-        assertThat(ManualOrders.capLots(10_000, Double.POSITIVE_INFINITY, 750, 75)).as("no funds reading").isEqualTo(10);
+    void theTradersOwnLotsStayWithinTheCapital() {
+        assertThat(ManualOrders.capitalLots(10_000, 1_000_000)).isEqualTo(100);
+        assertThat(ManualOrders.capitalLots(10_000, 50_000)).isEqualTo(5);
+        assertThat(ManualOrders.capitalLots(10_000, 9_999)).isZero();
+        assertThat(ManualOrders.capitalLots(10_000, Double.POSITIVE_INFINITY)).isEqualTo(Integer.MAX_VALUE);
     }
 
     /**
@@ -595,23 +602,28 @@ class ManualOrdersIT {
     }
 
     /**
-     * User 9 Dec 2026: on a broker account the quote's cash is the broker's funds as last read today
-     * (exec.broker_funds_reading), not the allocation: Rs 3,000 allocated still quotes a lot of Rs 6,500 while the broker
-     * holds Rs 8 L, and a reading of Rs 5,000 refuses it with the figures.
+     * User 10 Dec 2026 ("maximum lots should be on the capital"; 9 Dec it was the broker's funds alone): a broker account's
+     * manual buy is sized on the account's capital, within the broker's usable funds as last read today
+     * (exec.broker_funds_reading): Rs 3,000 of capital does not pay for a lot of about Rs 5,000 even with Rs 8 L at the
+     * broker; Rs 2 L of capital does, and a reading of Rs 5,000 still refuses it with the figures.
      */
     @Test
-    void theQuoteSizesABrokerAccountByTheBrokersFundsNotTheAllocation() {
+    void theQuoteSizesABrokerAccountByItsCapitalWithinTheBrokersFunds() {
         Setup s = setup(BrokerType.ZERODHA, TradeMode.LIVE, V29);
         jdbc.update("update acct.broker_account set allocated_capital = 3000, daily_loss_limit = 50000 where id = ?",
                 s.account().id());
         BrokerAccount small = new AccountStore(dataSource).byId(s.account().id()).orElseThrow();
-        assertThat(manual().autoPick(small, "NIFTY", "CE", DAY).lots()).as("no reading: the turn checks the broker")
-                .isEqualTo(1);
         jdbc.update("insert into exec.broker_funds_reading (broker_account_id, available, read_at) values (?, 800000, ?)",
                 small.id(), Timestamp.from(MORNING.instant()));
-        assertThat(manual().autoPick(small, "NIFTY", "CE", DAY).lots()).isPositive();
+        assertThatThrownBy(() -> manual().autoPick(small, "NIFTY", "CE", DAY)).hasMessageContaining("capital 3000");
+        jdbc.update("update acct.broker_account set allocated_capital = 200000 where id = ?", small.id());
+        BrokerAccount funded = new AccountStore(dataSource).byId(small.id()).orElseThrow();
+        ManualOrders.AutoPick pick = manual().autoPick(funded, "NIFTY", "CE", DAY, null, 1000);
+        double lotCost = pick.pick().chosen().ask() * pick.pick().chosen().lotSize();
+        assertThat(pick.maxLots()).as("the capital, not the Rs 8 L at the broker")
+                .isEqualTo((int) Math.floor(pick.capital() / lotCost));
         jdbc.update("update exec.broker_funds_reading set available = 5000 where broker_account_id = ?", small.id());
-        assertThatThrownBy(() -> manual().autoPick(small, "NIFTY", "CE", DAY))
+        assertThatThrownBy(() -> manual().autoPick(funded, "NIFTY", "CE", DAY))
                 .hasMessageContaining("over the broker's usable funds 4500 (free 5000 less 10 %");
         // a worker tick in a later test serves every enabled account: this LIVE one (its Kite closed) is not left to it
         jdbc.update("update acct.broker_account set enabled = false where id = ?", small.id());
@@ -753,43 +765,83 @@ class ManualOrdersIT {
 
     /**
      * User 7 Dec 2026: "even the manual trade should be eligible for LIVE trade". On follower-risk v29 a LIVE manual buy
-     * passes (9 Dec 2026: whatever the account's chosen LIVE strategies), is sent to the broker (Kite simulator), and once the account's manual loss today reaches the file's Rs 10,000
-     * the next buy is refused before anything is written, and by the follower if one is written anyway.
+     * passes (9 Dec 2026: whatever the account's chosen LIVE strategies) and is sent to the broker (Kite simulator). User 10
+     * Dec 2026 ("any LIVE real account - manual trades should only honor the stop loss set for that account"): the file's
+     * Rs 10,000 manual day loss no longer stops it; the account's own loss limit does, before anything is written and in
+     * the follower.
      */
     @Test
-    void aLiveManualBuyOnV29PassesItsGatesUntilTheManualDayLoss() {
+    void aLiveManualBuyOnV29PassesItsGatesUntilTheAccountsOwnLossLimit() {
         Setup s = setup(BrokerType.ZERODHA, TradeMode.LIVE, V29);
+        jdbc.update("update acct.broker_account set daily_loss_limit = 50000 where id = ?", s.account().id());
+        BrokerAccount a = new AccountStore(dataSource).byId(s.account().id()).orElseThrow();
         QuoteSource none = (d, u, t, at) -> Double.NaN;
         try (ExecutionLoop loop = new ExecutionLoop(dataSource, "ignored", "*", "worker-v29", costs, none, 1e9)
                 .manualClock(MORNING)) {
             // user 9 Dec 2026: manual is not one of the strategies chosen for LIVE: an account whose own choice leaves
             // it out (and the file's defaults, which do not hold it) still takes the trader's buy
-            jdbc.update("update acct.broker_account set live_strategies = array['ma-cross'] where id = ?",
-                    s.account().id());
-            assertThat(ManualOrders.liveRefusal(dataSource, s.account(), FollowerRisk.load(Path.of(V29)), DAY)).isNull();
-            ManualOrders.Placed placed = loop.manualBuy(s.account().id(), "NIFTY", "CE", best("CE"), "kc-trader", DAY);
+            jdbc.update("update acct.broker_account set live_strategies = array['ma-cross'] where id = ?", a.id());
+            assertThat(ManualOrders.liveRefusal(dataSource, a, FollowerRisk.load(Path.of(V29)), DAY)).isNull();
+            ManualOrders.Placed placed = loop.manualBuy(a.id(), "NIFTY", "CE", best("CE"), "kc-trader", DAY);
             assertThat(placed.mode()).isEqualTo("LIVE");
             try (BrokerConnections registry = registry()) {
-                follower(registry, s.account()).run(s.account(), s.group(), DAY);
+                follower(registry, a).run(a, s.group(), DAY);
             }
             assertThat(intentState(placed.intentId())).isEqualTo("EXECUTED");
             assertThat(kite.requests("place")).as("the entry and its resting stop reached the Kite simulator").isEqualTo(2);
 
-            // the position closed at a Rs 10,400 loss today: no new manual buy today
+            // the position closed at a Rs 10,400 loss today, past the file's manual Rs 10,000 but well inside the account's
+            // Rs 50,000: the next manual buy is taken
             jdbc.update("update exec.position set status = 'CLOSED', quantity_open = 0, realised_gross = -10400, charges = 0, "
                     + "closed_at = ? where broker_account_id = ? and strategy_id = 'manual'",
-                    Timestamp.from(MORNING.instant()), s.account().id());
-            assertThatThrownBy(() -> loop.manualBuy(s.account().id(), "NIFTY", "PE", best("PE"), "kc-trader", DAY))
-                    .hasMessageContaining("manual lost Rs 10,400 today").hasMessageContaining("nothing sent");
+                    Timestamp.from(MORNING.instant()), a.id());
+            assertThat(ManualOrders.liveRefusal(dataSource, a, FollowerRisk.load(Path.of(V29)), DAY)).isNull();
+            ManualOrders.Placed second = loop.manualBuy(a.id(), "NIFTY", "PE", best("PE"), "kc-trader", DAY);
+            try (BrokerConnections registry = registry()) {
+                follower(registry, a).run(a, s.group(), DAY);
+            }
+            assertThat(intentState(second.intentId())).as("past the file's manual day loss").isEqualTo("EXECUTED");
         }
-        // one written anyway (an older worker): the follower refuses it on the same limit, nothing sent
+        // the account's own limit reached (Rs 60,000 lost today): the follower refuses the next one, nothing sent
+        jdbc.update("update exec.position set status = 'CLOSED', quantity_open = 0, realised_gross = -30000, charges = 0, "
+                + "closed_at = ? where broker_account_id = ? and strategy_id = 'manual'",
+                Timestamp.from(MORNING.instant()), a.id());
         int sent = kite.requests("place");
-        ManualOrders.Placed second = manual().buy(s.account(), s.group(), "NIFTY", "PE", best("PE"), "kc-trader", DAY);
+        ManualOrders.Placed third = manual().buy(a, s.group(), "NIFTY", "CE", best("CE"), "kc-trader", DAY);
         try (BrokerConnections registry = registry()) {
-            follower(registry, s.account()).run(s.account(), s.group(), DAY);
+            follower(registry, a).run(a, s.group(), DAY);
         }
-        assertThat(intentState(second.intentId())).isEqualTo("REJECTED_STRATEGY_DAILY_LOSS");
+        // the account's limit refuses it: past the day's loss, or (first) no stop-risk room left under that same limit
+        assertThat(intentState(third.intentId())).isIn("REJECTED_DAILY_LOSS", "REJECTED_STOP_RISK");
+        assertThat(jdbc.queryForObject("select reject_reason from exec.trade_intent where id = ?", String.class,
+                third.intentId())).doesNotContain("manual lost");
         assertThat(kite.requests("place")).isEqualTo(sent);
+    }
+
+    /**
+     * User 10 Dec 2026: a LIVE manual buy is not refused by the file's open-position cap (v29: 3 positions held here).
+     */
+    @Test
+    void aLiveManualBuyIsNotRefusedByTheOpenPositionCap() {
+        for (TradeMode mode : new TradeMode[] {TradeMode.LIVE}) {
+            Setup s = setup(BrokerType.ZERODHA, mode, V29);
+            // an intent the held positions hang on (never run: marked done)
+            long seed = manual().buy(s.account(), s.group(), "NIFTY", "PE", best("PE"), "kc-trader", DAY).intentId();
+            jdbc.update("update exec.trade_intent set state = 'EXECUTED' where id = ?", seed);
+            for (int i = 0; i < 3; i++) {                     // three positions of the account's strategies held
+                jdbc.update("insert into exec.position (tenant_id, broker_account_id, entry_trade_intent_id, strategy_id, "
+                        + "underlying, option_side, instrument_token, symbol, quantity_open, average_entry, opened_at, "
+                        + "realised_gross, charges, status, instrument_key) select tenant_id, id, ?, 'ma-cross', 'SENSEX', 'CE', "
+                        + "?, ?, 20, 100, ?, 0, 0, 'OPEN', ? from acct.broker_account where id = ?", seed, 900_000L + i,
+                        "SENSEX 8" + i + "000 CE", Timestamp.from(MORNING.instant()), "BSE_FO|" + (900_000 + i), s.account().id());
+            }
+            ManualOrders.Placed placed = manual().buy(s.account(), s.group(), "NIFTY", "CE", best("CE"), "kc-trader", DAY);
+            try (BrokerConnections registry = registry()) {
+                follower(registry, s.account()).run(s.account(), s.group(), DAY);
+            }
+            assertThat(intentState(placed.intentId())).as(mode.name())
+                    .isEqualTo("EXECUTED");
+        }
     }
 
     @Test

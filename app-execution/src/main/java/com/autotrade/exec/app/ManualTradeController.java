@@ -316,7 +316,7 @@ class ManualTradeController {
         out.put("lots", a.lots());
         out.put("autoLots", a.autoLots());                    // user 10 Dec 2026: the automatic size beside the trader's own
         out.put("ownLots", a.ownLots());
-        out.put("maxLots", ManualOrders.MAX_LOTS);
+        out.put("maxLots", a.maxLots());                      // user 10 Dec 2026: what the capital pays for, no fixed 10
         out.put("quantity", (long) a.lots() * a.pick().chosen().lotSize());
         out.put("cost", Math.round(a.lots() * a.pick().chosen().ask() * a.pick().chosen().lotSize()));
         out.put("riskPerLot", Math.round(a.riskPerLot()));

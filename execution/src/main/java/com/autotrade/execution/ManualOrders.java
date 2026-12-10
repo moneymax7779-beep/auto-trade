@@ -85,8 +85,8 @@ public final class ManualOrders {
      * Why a LIVE manual buy on {@code account} would be refused now, or null (user 7 Dec 2026: "even the manual trade
      * should be eligible for LIVE trade"; 9 Dec 2026: "manual trading is always allowed by any trader account"). The
      * LIVE gates of {@link FollowerSimulator}'s check, so the panel's reason and the buy's refusal say what the follower
-     * would: the risk file has LIVE limits, manual is not turned OFF by the owner, and the file's manual day loss
-     * (follower-risk v29/v30: Rs 10,000) is not reached. A manual buy is not one of the strategies chosen for LIVE (the
+     * would: the risk file has LIVE limits and manual is not turned OFF by the owner (10 Dec 2026: the file's manual day
+     * loss no longer applies on LIVE; only the account's own loss limit, which the account's turn checks). A manual buy is not one of the strategies chosen for LIVE (the
      * file's list, the owner's global list, the account's or today's plan's choice): those choose the system's trades.
      * The day loss counted here is the closed manual positions' net today; the follower's check also marks an open one at
      * the bid (one per index, so a second buy on the other index can still be refused there).
@@ -100,18 +100,8 @@ public final class ManualOrders {
         if (live.off().contains(STRATEGY)) {
             return "manual is turned OFF by the owner (Strategies)";
         }
-        double limit = risk.strategyLimits().dailyLossFor(STRATEGY);
-        if (Double.isFinite(limit)) {
-            Double net = new JdbcTemplate(dataSource).queryForObject("select coalesce(sum(realised_gross - charges), 0) "
-                    + "from exec.position where broker_account_id = ? and strategy_id = ? and status = 'CLOSED' "
-                    + "and (closed_at at time zone 'Asia/Kolkata')::date = ?", Double.class, account.id(), STRATEGY,
-                    Date.valueOf(day));
-            double lost = net == null ? 0 : -net;
-            if (lost >= limit) {
-                return String.format("manual lost Rs %,.0f today on this account, at or past its own limit of Rs %,.0f "
-                        + "(%s): no new manual buy today; exits still work", lost, limit, file);
-            }
-        }
+        // user 10 Dec 2026: a LIVE account's manual buy honors only the account's own loss limit (the account's turn
+        // checks it), not the file's manual day loss (follower-risk v29/v30: Rs 10,000)
         return null;
     }
 
@@ -262,7 +252,7 @@ public final class ManualOrders {
      */
     public record AutoPick(Pick pick, Map<Long, Greeks> greeks, int lots, double riskPerLot, double riskBudget,
                            double riskPct, double capital, String sizing, List<String> warnings, Plan plan,
-                           Double lossRoom, int autoLots, boolean ownLots) {
+                           Double lossRoom, int autoLots, boolean ownLots, int maxLots) {
 
         public Greeks chosenGreeks() {
             return greeks.getOrDefault(pick.chosen().token(), Greeks.NONE);
@@ -402,14 +392,14 @@ public final class ManualOrders {
      * As above. With {@code lines} (user 10 Dec 2026) the size is budgeted on the loss at the index stop (its move by the
      * contract's delta, plus the spread paid), and the broker stop under it ({@link #backstopPct}) is what the account's
      * stop-risk room is checked against; without them, the 25 % broker stop is both. {@code want} (user 10 Dec 2026;
-     * null: the automatic size) is the trader's own lots, 1 to {@link #MAX_LOTS}: bought as asked within what can be
-     * bought at all (the cash and the lots offered at the ask, {@link #capLots}) and the account's stop-risk room, never
-     * cut to the risk budget; a size over the budget is said in the warnings.
+     * null: the automatic size) is the trader's own lots, 1 or more: bought as asked up to what the account's capital
+     * pays for ({@link #capitalLots}; user 10 Dec 2026: "maximum lots should be on the capital", no fixed ceiling) and
+     * the account's stop-risk room, never cut to the risk budget; a size over the budget is said in the warnings.
      */
     AutoPick autoPick(BrokerAccount account, String underlying, String side, LocalDate day, String confirmed,
                       IndexLines lines, Integer want) {
-        if (want != null && (want < 1 || want > MAX_LOTS)) {
-            throw new IllegalArgumentException("lots: 1 to " + MAX_LOTS);
+        if (want != null && want < 1) {
+            throw new IllegalArgumentException("lots: 1 or more");
         }
         String u = checkUnderlying(underlying);
         String s = checkSide(side);
@@ -440,8 +430,8 @@ public final class ManualOrders {
         if (kept != null) {
             best = kept;
         }
-        // the size: what keeps the loss at the 25 % broker stop within the risk budget; 1 to MAX_LOTS lots, within the
-        // capital (90 %, the broker funds' buffer) and what is offered on the ask
+        // the size: what keeps the loss at the 25 % broker stop within the risk budget; at least 1 lot, within the
+        // capital (within the broker's usable funds) and what is offered on the ask
         // the equity the account's turn sizes from (capital movements; realised net when compounding), not the bare capital
         double capital = com.autotrade.account.CapitalPolicy.equity(account,
                 new com.autotrade.account.AccountStore(dataSource).capitalMovements(account.id(), day),
@@ -489,26 +479,32 @@ public final class ManualOrders {
         Funds funds = account.tradeMode().needsBrokerFunds() ? brokerFunds(account.id(), day) : null;
         double buffer = risk == null ? 10 : risk.limits().brokerFundsBufferPct();
         double cash = account.tradeMode().needsBrokerFunds()
-                ? (funds == null ? Double.POSITIVE_INFINITY : funds.available() * (1 - buffer / 100) / 0.9)
+                ? (funds == null ? Double.POSITIVE_INFINITY : funds.available() * (1 - buffer / 100))
                 : capital;
-        int lots = lots(lotCost, riskPerLot, budget, cash, best.askQuantity(), best.lotSize());
+        double spendable = Math.min(capital, cash);                    // the capital, within the broker's usable funds
+        int maxLots = capitalLots(lotCost, spendable);
+        int lots = lots(lotCost, riskPerLot, budget, spendable, best.askQuantity(), best.lotSize());
         if (lots < 1) {
-            throw new IllegalArgumentException(funds != null
+            throw new IllegalArgumentException(funds != null && cash < capital
                     ? String.format("one lot of %s costs %.0f, over the broker's usable funds %.0f (free %.0f less %.0f %%, "
                     + "read %s IST): nothing bought", best.symbol(), lotCost, funds.available() * (1 - buffer / 100),
                     funds.available(), buffer, hhmm(funds.at()))
-                    : String.format("one lot of %s costs %.0f, over 90 %% of %s's capital %.0f: nothing bought",
+                    : String.format("one lot of %s costs %.0f, over %s's capital %.0f: nothing bought",
                     best.symbol(), lotCost, account.displayName(), capital));
         }
         List<String> warnings = new ArrayList<>();
         int autoLots = lots;
         if (want != null) {
-            int cap = capLots(lotCost, cash, best.askQuantity(), best.lotSize());
+            int cap = maxLots;
             lots = Math.min(want, cap);
             sizing = want <= cap ? String.format("your %d lot(s) (the automatic size would be %d)", want, autoLots)
-                    : String.format("your %d lots cut to %d: %s", want, cap, cap >= MAX_LOTS ? MAX_LOTS + " lots at most"
-                    : Math.floor(0.9 * cash / lotCost) <= cap ? "what the " + (funds != null ? "broker's usable funds" : "capital")
-                    + " can pay for" : "the lots offered at the ask");
+                    : String.format("your %d lots cut to %d: what %s pays for (Rs %,.0f, one lot Rs %,.0f)", want, cap,
+                    capital <= cash ? "the account's capital" : "the broker's usable funds", spendable, lotCost);
+            if (lots > best.askQuantity() / Math.max(1, best.lotSize())) {
+                warnings.add(String.format("%d lot(s) is more than the %d lot(s) offered at the ask now: the order is sliced "
+                        + "and what is not bought within the entry timeout is cancelled", lots,
+                        best.askQuantity() / Math.max(1, best.lotSize())));
+            }
             if (lots * riskPerLot > budget) {
                 warnings.add(String.format("%d lot(s) lose about Rs %,.0f at the %s: over the Rs %,.0f (%s %% of the "
                         + "capital) that the automatic size of %d lot(s) keeps to", lots, lots * riskPerLot,
@@ -574,7 +570,7 @@ public final class ManualOrders {
                     reward);
         }
         return new AutoPick(pick, greeks, lots, riskPerLot, budget, riskPct, capital, sizing, List.copyOf(warnings), plan,
-                lossRoom, autoLots, want != null);
+                lossRoom, autoLots, want != null, maxLots);
     }
 
     /** The tightest broker stop a buy is fitted to: the file's floor, with index lines never inside the line's own move. */
@@ -704,27 +700,29 @@ public final class ManualOrders {
     }
 
     /**
-     * The lots of an automatic buy: as many as keep the loss at the stop within {@code budget}, at least 1, at most
-     * {@link #MAX_LOTS}, within 90 % of {@code capital} and the ask's quantity. 0: one lot costs over 90 % of the capital.
+     * The lots of an automatic buy: as many as keep the loss at the stop within {@code budget}, at least 1, within what
+     * {@code capital} pays for ({@link #capitalLots}) and the ask's quantity. 0: one lot costs more than the capital.
      */
     static int lots(double lotCost, double riskPerLot, double budget, double capital, long askQuantity, int lotSize) {
-        int byCash = (int) Math.floor(0.9 * capital / lotCost);
+        int byCash = capitalLots(lotCost, capital);
         if (byCash < 1) {
             return 0;
         }
         int byRisk = (int) Math.floor(budget / riskPerLot);
-        int byBook = (int) Math.min(MAX_LOTS, askQuantity / Math.max(1, lotSize));
-        return Math.max(1, Math.min(MAX_LOTS, Math.min(byRisk, Math.min(byCash, byBook))));
+        long byBook = askQuantity / Math.max(1, lotSize);
+        return (int) Math.max(1, Math.min(byRisk, Math.min(byCash, byBook)));
     }
 
     /**
-     * The most lots that can be bought at all (user 10 Dec 2026, the trader's own lots): within 90 % of {@code cash}, the
-     * lots offered at the ask and {@link #MAX_LOTS}; at least 1 (the caller has checked one lot is payable).
+     * The most lots a manual buy takes (user 10 Dec 2026: "maximum lots should be on the capital"): what {@code capital}
+     * (the account's capital, within the broker's usable funds) pays for at the ask; no fixed ceiling. 0: not one lot.
      */
-    static int capLots(double lotCost, double cash, long askQuantity, int lotSize) {
-        long byCash = (long) Math.floor(0.9 * cash / lotCost);
-        long byBook = askQuantity / Math.max(1, lotSize);
-        return (int) Math.max(1, Math.min(MAX_LOTS, Math.min(byCash, byBook)));
+    static int capitalLots(double lotCost, double capital) {
+        if (!(lotCost > 0)) {
+            return 0;
+        }
+        double lots = Math.floor(capital / lotCost);
+        return lots >= Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) Math.max(0, lots);
     }
 
     /** How far a delta is from {@link #TARGET_DELTA}, to 0.01: deltas closer than that are a tie (the spread decides). */
@@ -959,7 +957,7 @@ public final class ManualOrders {
 
     /**
      * The buy, as the panel's buy and a chart order's entry ({@link ChartOrderEngine}, 14 Nov 2026) write it: {@code lots}
-     * lots ({@link #MAX_LOTS} at most), the broker stop {@code stopPct} % below the price paid, {@code reason} on the
+     * lots (what the capital pays for, checked by the quote and the account's turn), the broker stop {@code stopPct} % below the price paid, {@code reason} on the
      * decision (the position's entry note), {@code idempotencyKey} the decision's key (a chart order's entry is written
      * once: a second write of the same key fails and writes nothing).
      */
@@ -976,8 +974,8 @@ public final class ManualOrders {
     private Placed buy(BrokerAccount account, long copyGroupId, String underlying, String side, String expectedSymbol,
                        String actor, LocalDate day, int lots, double stopPct, String reason, String idempotencyKey,
                        Pick chosen, Map<String, Double> extra) {
-        if (lots < 1 || lots > MAX_LOTS) {
-            throw new IllegalArgumentException("lots: 1 to " + MAX_LOTS);
+        if (lots < 1) {
+            throw new IllegalArgumentException("lots: 1 or more");
         }
         if (!(stopPct > 0) || stopPct >= 100) {
             throw new IllegalArgumentException("the broker stop must be between 0 and 100 % below the price paid");

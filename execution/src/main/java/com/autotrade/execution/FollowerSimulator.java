@@ -1198,7 +1198,7 @@ public final class FollowerSimulator {
             return resumable ? resumeEntry(day, p) : reject(p, "SIZE", "no price to buy at");
         }
         long lots = p.fixedLots();
-        Integer strategyCap = strategyLotCap(p);                                       // v22 (D3)
+        Integer strategyCap = manualLive(day, p) ? null : strategyLotCap(p);           // v22 (D3)
         if (strategyCap != null) {
             lots = Math.min(lots, strategyCap);
         }
@@ -1244,7 +1244,9 @@ public final class FollowerSimulator {
         if (refused != null) {
             return resumable ? resumeEntry(day, p) : refused;
         }
-        FollowerVenue.Fill fill = order(day.account, p, "ENTRY", "BUY", quantity, price, 1);
+        FollowerVenue.Fill fill = manualLive(day, p)
+                ? LiveGuard.manual(() -> order(day.account, p, "ENTRY", "BUY", quantity, price, 1))
+                : order(day.account, p, "ENTRY", "BUY", quantity, price, 1);
         if (fill.quantity() == 0) {
             return notFilled(day, p, fill);
         }
@@ -1295,7 +1297,8 @@ public final class FollowerSimulator {
      * any entry). {@link CapitalPolicy#checkEntry} is a pure check, asked with fewer lots until it passes.
      */
     private long upToFit(Day day, Pending p, double price, long lots) {
-        long fit = Math.min(lots, Math.max(1, risk.maxLotsPerUnderlying() - lotsHeld(day.account.id(), p.underlying())));
+        long fit = manualLive(day, p) ? lots
+                : Math.min(lots, Math.max(1, risk.maxLotsPerUnderlying() - lotsHeld(day.account.id(), p.underlying())));
         double open = openPremium(day.account.id()), funds = funds(day.account, p.mode()), net = day.todayNet();
         while (fit > 1) {
             EntryDecision d = day.policy.checkEntry(TradeMode.valueOf(p.mode()), day.equity, fit * p.lotSize() * price, open,
@@ -1499,6 +1502,17 @@ public final class FollowerSimulator {
         return ManualOrders.STRATEGY.equals(p.strategyId());
     }
 
+    /**
+     * A trader's manual buy on a LIVE account (user 10 Dec 2026: "any LIVE real account - manual trades should only honor
+     * the stop loss set for that account"): only the account's own loss limit applies (the day's loss, the stop-risk room
+     * under it), with the broker's funds, the broker's last entry time and the kill switches; none of the trading limits
+     * (open positions, lots per index, lots per contract across accounts, the file's manual day loss and lot caps, the
+     * LIVE guard's contracts cap).
+     */
+    private static boolean manualLive(Day day, Pending p) {
+        return manual(p) && (day.account.tradeMode() == TradeMode.LIVE || TradeMode.LIVE.name().equals(p.mode()));
+    }
+
     private String check(Day day, Pending p, boolean add, int newPositions, long lots, double premium) {
         String killed = kills.engaged(day.account, p.strategyId(), p.instrumentKey());
         if (killed != null) {
@@ -1525,7 +1539,7 @@ public final class FollowerSimulator {
             return reject(p, "LINE_PAPER_ONLY", "a PAPER chart line trades PAPER books only");
         }
         // v22 (D5): the strategy's own day loss on this account stops its new entries and adds; the others keep trading
-        double strategyLimit = risk.strategyLimits().dailyLossFor(p.strategyId());
+        double strategyLimit = manualLive(day, p) ? Double.NaN : risk.strategyLimits().dailyLossFor(p.strategyId());
         if (Double.isFinite(strategyLimit)) {
             double lost = -strategyNetToday(day, p.strategyId());
             if (lost >= strategyLimit) {
@@ -1588,10 +1602,10 @@ public final class FollowerSimulator {
             day.dailyLossLatched = true;
             return reject(p, capital.code(), capital.reason());
         }
-        if (!add && openPositions(day.account.id()) + newPositions > risk.maxOpenPositions()) {
+        if (!add && !manualLive(day, p) && openPositions(day.account.id()) + newPositions > risk.maxOpenPositions()) {
             return reject(p, "MAX_POSITIONS", "max open positions " + risk.maxOpenPositions());
         }
-        if (lotsHeld(day.account.id(), p.underlying()) + lots > risk.maxLotsPerUnderlying()) {
+        if (!manualLive(day, p) && lotsHeld(day.account.id(), p.underlying()) + lots > risk.maxLotsPerUnderlying()) {
             return reject(p, "MAX_LOTS", "max lots per underlying " + risk.maxLotsPerUnderlying());
         }
         if (!capital.approved()) {
@@ -1667,7 +1681,7 @@ public final class FollowerSimulator {
                     + "is over %.0f", inUse, premium, allowed);
         }
         long heldLots = ((Number) t.get("contract_quantity")).longValue() / Math.max(1, p.lotSize());
-        if (heldLots + lots > c.maxLotsPerContract()) {
+        if (!manualLive(day, p) && heldLots + lots > c.maxLotsPerContract()) {
             return "COMBINED_LOTS: " + heldLots + " lots of " + p.symbol() + " held across the tenant's accounts, + " + lots
                     + " is over " + c.maxLotsPerContract();
         }

@@ -59,6 +59,23 @@ public final class LiveGuard implements BrokerConnection {
     // code review 7 Dec 2026: fair, so a person's exit waiting here is next, never overtaken by the turn's next stop
     private final java.util.concurrent.locks.ReentrantLock sells = new java.util.concurrent.locks.ReentrantLock(true);
 
+    /**
+     * User 10 Dec 2026: a trader's manual buy on a LIVE account honors only the account's loss limit (checked before the
+     * order), so the contracts cap ({@code live.max_open_positions}) does not refuse it. Set on the account turn's thread
+     * for the buy's place only; every other check here (limit orders, lots per order, never short) stays.
+     */
+    private static final ThreadLocal<Boolean> MANUAL_BUY = ThreadLocal.withInitial(() -> false);
+
+    /** Runs {@code place} as a trader's manual LIVE buy (see {@link #MANUAL_BUY}). */
+    public static <T> T manual(java.util.function.Supplier<T> place) {
+        MANUAL_BUY.set(true);
+        try {
+            return place.get();
+        } finally {
+            MANUAL_BUY.remove();
+        }
+    }
+
     @Override
     public void place(OrderRequest r) {
         if (r.side() != OrderSide.SELL) {
@@ -92,7 +109,7 @@ public final class LiveGuard implements BrokerConnection {
                         + "what this buys could not be sold again");
             }
             Set<String> held = ourContracts(book, product);
-            if (!held.contains(r.instrumentKey()) && held.size() >= limits.maxOpenPositions()) {
+            if (!MANUAL_BUY.get() && !held.contains(r.instrumentKey()) && held.size() >= limits.maxOpenPositions()) {
                 throw refused("max " + limits.maxOpenPositions() + " contracts of ours held or being bought: " + held);
             }
         } else {

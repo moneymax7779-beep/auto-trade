@@ -50,8 +50,10 @@ class ManualOrdersAutoTest {
         double lotCost = 6_500, perLot = lotCost * (1 - 0.75 * 0.95);
         assertThat(ManualOrders.lots(lotCost, perLot, 10_000, 500_000, 6_500, 65)).isEqualTo(5);
         assertThat(ManualOrders.lots(lotCost, perLot, 10_000, 500_000, 130, 65)).as("only 2 lots on the ask").isEqualTo(2);
-        assertThat(ManualOrders.lots(lotCost, perLot, 1_000_000, 50_000_000, 1_000_000, 65)).as("never over the cap")
-                .isEqualTo(ManualOrders.MAX_LOTS);
+        assertThat(ManualOrders.lots(lotCost, perLot, 1_000_000, 50_000_000, 1_000_000, 65))
+                .as("user 10 Dec 2026: no fixed ceiling, the risk budget decides").isEqualTo(535);
+        assertThat(ManualOrders.lots(lotCost, perLot, 1_000_000, 65_000, 1_000_000, 65)).as("the capital pays for 10")
+                .isEqualTo(10);
     }
 
     @Test
@@ -59,7 +61,7 @@ class ManualOrdersAutoTest {
         double lotCost = 6_500, perLot = lotCost * (1 - 0.75 * 0.95);
         assertThat(ManualOrders.lots(lotCost, perLot, 400, 20_000, 6_500, 65)).as("budget under a lot: one lot, the least")
                 .isEqualTo(1);
-        assertThat(ManualOrders.lots(lotCost, perLot, 140, 7_000, 6_500, 65)).as("one lot over 90 % of capital").isZero();
+        assertThat(ManualOrders.lots(lotCost, perLot, 140, 6_000, 6_500, 65)).as("one lot over the capital").isZero();
         assertThat(ManualOrders.lots(lotCost, perLot, 3_000, 15_000, 6_500, 65)).as("cash allows 2, risk 1").isEqualTo(1);
     }
 
