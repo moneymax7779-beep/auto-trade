@@ -454,6 +454,48 @@ class ManualOrdersIT {
         assertThat(position(s.account()).get("quantity_open")).as("cut to the one lot that fits").isEqualTo((long) LOT);
     }
 
+    /**
+     * User 9 Dec 2026 (myzerodha: 18 manual buys refused STOP_RISK after a Rs 2,004 loss left Rs 1,496 of its Rs 3,500
+     * limit): when one lot at the 25 % stop does not fit the room, the buy takes one lot with its broker stop tightened
+     * so that, filled at the stop's limit with the round trip's charges, it loses at most the room; under a 10 % stop
+     * it is refused as before.
+     */
+    @Test
+    void aManualBuyTooBigForTheRoomAtItsStopTakesOneLotWithAFittedStop() throws Exception {
+        Setup s = setup(BrokerType.PAPER, TradeMode.PAPER, "../config/risk/follower-risk.v14.yaml");
+        ManualOrders.AutoPick auto = manual().autoPick(s.account(), "NIFTY", "CE", DAY);
+        double limit = 0.7 * auto.riskPerLot();
+        jdbc.update("update acct.broker_account set daily_loss_limit = ? where id = ?", limit, s.account().id());
+        ManualOrders.Placed placed = manual().buyAuto(s.account(), s.group(), "NIFTY", "CE", auto.pick().chosen().symbol(),
+                auto.lots(), "kc-trader", DAY);
+        new FollowerSimulator(dataSource, costs, FollowerRisk.load(Path.of(s.account().riskFile())), 1e9)
+                .withBrokerRules(RULES).withClock(MORNING).run(s.account(), s.group(), DAY);
+        assertThat(intentState(placed.intentId())).isEqualTo("EXECUTED");
+        Map<String, Object> pos = jdbc.queryForMap("select quantity_open, average_entry, stop_pct from exec.position "
+                + "where broker_account_id = ? order by id desc limit 1", s.account().id());
+        long quantity = ((Number) pos.get("quantity_open")).longValue();
+        double average = ((Number) pos.get("average_entry")).doubleValue();
+        double stop = ((Number) pos.get("stop_pct")).doubleValue();
+        assertThat(quantity).as("one lot").isEqualTo((long) LOT);
+        assertThat(stop).as("tightened, not under the 10 % floor").isLessThan(25).isGreaterThanOrEqualTo(10);
+        assertThat(quantity * average * FollowerSimulator.lossShare(stop, 5)).as("within the room at the stop's limit")
+                .isLessThanOrEqualTo(limit);
+
+        Setup t = setup(BrokerType.PAPER, TradeMode.PAPER, "../config/risk/follower-risk.v14.yaml");
+        ManualOrders.AutoPick auto2 = manual().autoPick(t.account(), "NIFTY", "CE", DAY);
+        jdbc.update("update acct.broker_account set daily_loss_limit = ? where id = ?", 0.4 * auto2.riskPerLot(),
+                t.account().id());
+        ManualOrders.Placed refused = manual().buyAuto(t.account(), t.group(), "NIFTY", "CE",
+                auto2.pick().chosen().symbol(), auto2.lots(), "kc-trader", DAY);
+        new FollowerSimulator(dataSource, costs, FollowerRisk.load(Path.of(t.account().riskFile())), 1e9)
+                .withBrokerRules(RULES).withClock(MORNING).run(t.account(), t.group(), DAY);
+        assertThat(intentState(refused.intentId())).isEqualTo("REJECTED_STOP_RISK");
+        assertThat(jdbc.queryForObject("select reject_reason from exec.trade_intent where id = ?", String.class,
+                refused.intentId())).endsWith("(even with the broker stop at 10.0 %)");
+        // a worker tick in a later test serves every enabled account: these are not left to it
+        jdbc.update("update acct.broker_account set enabled = false where id in (?, ?)", s.account().id(), t.account().id());
+    }
+
     /** Review 2 Dec 2026: the same for the capital check: equity cut to under two lots' premium after the choice. */
     @Test
     void anAutomaticBuyIsCutToTheCapitalNotRefused() {
@@ -485,9 +527,19 @@ class ManualOrdersIT {
                 s.account().id());
         ManualOrders.AutoPick tight = manual().autoPick(s.account(), "NIFTY", "CE", DAY);
         assertThat(tight.lots()).as("still quoted: the trader decides").isPositive();
-        assertThat(tight.warnings()).singleElement().satisfies(w -> assertThat(w)
+        assertThat(tight.warnings()).as("half a lot's risk: even a 10 % stop (14.4 % lost) is more").singleElement()
+                .satisfies(w -> assertThat(w)
                 .contains(String.format("one lot risks Rs %,.0f", tight.riskPerLot()))
+                .contains("not enough even with the broker stop at 10.0 %")
                 .contains("this buy would be refused").contains("Raise the loss limit to at least Rs"));
+        // user 9 Dec 2026: 70 % of a lot's risk fits one lot with a tighter broker stop: quoted as that, said first
+        jdbc.update("update acct.broker_account set daily_loss_limit = ? where id = ?", 0.7 * roomy.riskPerLot(),
+                s.account().id());
+        ManualOrders.AutoPick fitted = manual().autoPick(s.account(), "NIFTY", "CE", DAY);
+        assertThat(fitted.lots()).isEqualTo(1);
+        assertThat(fitted.warnings()).singleElement().satisfies(w -> assertThat(w)
+                .contains("one lot only, with its broker stop at about 15.5 % instead of 25 %")
+                .contains("for the full stop"));
         jdbc.update("update acct.broker_account set daily_loss_limit = 50000 where id = ?", s.account().id());
         jdbc.update("insert into exec.audit_log (tenant_id, broker_account_id, actor, action, detail, at) values (?, ?, "
                 + "'execution', 'DAILY_LOSS_STOP', '{}', ?)", s.tenant(), s.account().id(),

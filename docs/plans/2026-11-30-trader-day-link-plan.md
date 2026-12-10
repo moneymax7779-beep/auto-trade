@@ -34,6 +34,12 @@ outside market hours.
    ever strategy triggers first open that position"):* follower-risk v32 = v31 + v28's pool (Rs 1 L or less: 97 % on
    the first signal, one position, broker stop fitted to the day's loss room, sized down under a 10 % stop); V77 moves
    real accounts of Rs 1 L or less on v29-v31 and their paper twins to v32 (audited SMALL_ACCOUNT_POOL).
+   *Same evening ("move My Upstox to v32 too, which ever having the capital 1 lac or less should use the same"):* V78
+   moves every real broker follower account of Rs 1 L or less on any older follower-risk file (vN, N < 32), enabled or
+   not, and its twin (My Upstox and venkatreddy on v9, two disabled Zerodha accounts on v3); from then on the rule is
+   kept by the application (`SmallAccounts`): an account created, or saved on the Accounts page or in the trader's day
+   plan, at Rs 1 L or less on an older file is put on v32 (audited SMALL_ACCOUNT_POOL). A later file, a paper book and a
+   removed account are left alone; an account raised above Rs 1 L stays on v32, which trades as v31 above it.
 
 ## What exists (main a9e89a42) and is reused
 

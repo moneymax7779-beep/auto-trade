@@ -327,6 +327,57 @@ class AccountAdminIT {
                 null, null, null)))).as("nothing to change").isEqualTo(400);
     }
 
+    /**
+     * User 9 Dec 2026: "which ever having the capital 1 lac or less should use the same" (follower-risk v32, the
+     * small-account pool): a real account created at Rs 1 L or less starts on v32; one saved at Rs 1 L or less on an older
+     * file moves to v32 (audited SMALL_ACCOUNT_POOL, in the settings audit too); a larger one, a later file and a PAPER
+     * book stay as they are, and an account raised above Rs 1 L keeps v32 (it trades as v31 above it).
+     */
+    @Test
+    void anAccountOfOneLakhOrLessIsPutOnTheSmallAccountPool() {
+        long small = idOf(api.create("local-owner", zerodha("SMALL-1", "QZ7001", 50_000, null)));
+        assertThat(api.details("local-owner", small).get("riskFile").toString()).endsWith("follower-risk.v32.yaml");
+        assertThat(jdbc.queryForObject("select detail ->> 'riskFile' from exec.audit_log where broker_account_id = ? and "
+                + "action = 'ACCOUNT_CREATED'", String.class, small)).endsWith("follower-risk.v32.yaml");
+        long big = idOf(api.create("local-owner", zerodha("BIG-1", "QZ7002", 150_000, null)));
+        assertThat(api.details("local-owner", big).get("riskFile").toString()).endsWith("follower-risk.v3.yaml");
+
+        // lowered to Rs 1 L: moves (and the setting is the account's)
+        jdbc.update("update acct.broker_account set risk_file = '../config/risk/follower-risk.v9.yaml' where id = ?", big);
+        api.settings("local-owner", big, new AccountAdminController.Settings(100_000.0, null, null, null, null, null, null,
+                null, null));
+        assertThat(api.details("local-owner", big).get("riskFile")).isEqualTo("../config/risk/follower-risk.v32.yaml");
+        assertThat(jdbc.queryForObject("select detail ->> 'riskFileBefore' from exec.audit_log where broker_account_id = ? "
+                + "and action = 'SMALL_ACCOUNT_POOL'", String.class, big)).isEqualTo("../config/risk/follower-risk.v9.yaml");
+        assertThat(jdbc.queryForObject("select detail ->> 'riskFile' from exec.audit_log where broker_account_id = ? and "
+                + "action = 'ACCOUNT_SETTINGS' order by id desc limit 1", String.class, big))
+                .isEqualTo("../config/risk/follower-risk.v32.yaml");
+        // raised above Rs 1 L: stays on v32 (the pool is off above it)
+        api.settings("local-owner", big, new AccountAdminController.Settings(300_000.0, null, null, null, null, null, null,
+                null, null));
+        assertThat(api.details("local-owner", big).get("riskFile")).isEqualTo("../config/risk/follower-risk.v32.yaml");
+
+        // any save of a small account on an older file moves it, not only a capital change
+        jdbc.update("update acct.broker_account set risk_file = '../config/risk/follower-risk.v29.yaml' where id = ?", small);
+        api.settings("local-owner", small, new AccountAdminController.Settings(null, null, 5_000.0, null, null, null, null,
+                null, null));
+        assertThat(api.details("local-owner", small).get("riskFile")).isEqualTo("../config/risk/follower-risk.v32.yaml");
+        // a later file is left as chosen
+        jdbc.update("update acct.broker_account set risk_file = '../config/risk/follower-risk.v33.yaml' where id = ?", small);
+        api.settings("local-owner", small, new AccountAdminController.Settings(60_000.0, null, null, null, null, null, null,
+                null, null));
+        assertThat(api.details("local-owner", small).get("riskFile")).isEqualTo("../config/risk/follower-risk.v33.yaml");
+
+        // a PAPER book is not a broker account: as created
+        long paper = idOf(api.create("local-owner", new AccountAdminController.NewAccount("SMALL-PAPER", "PAPER", null, null,
+                null, 50_000.0, "FIXED", null, null, List.of(), true, null)));
+        assertThat(api.details("local-owner", paper).get("riskFile").toString()).endsWith("follower-risk.v3.yaml");
+        for (long id : new long[] {small, big, paper}) {
+            api.settings("local-owner", id, new AccountAdminController.Settings(null, null, null, null, null, false, null,
+                    null, null));
+        }
+    }
+
     @Test
     void anotherTenantsAccountIsNotFound() {
         assertThat(status(() -> api.details("local-owner", otherTenantAccount))).isEqualTo(404);

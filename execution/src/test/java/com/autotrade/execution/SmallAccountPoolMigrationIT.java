@@ -24,7 +24,10 @@ import com.zaxxer.hikari.HikariDataSource;
  * V77 (user 9 Dec 2026: "budget below 1 lac rupees should use the full capital and trade, honoring the stop loss limit,
  * which ever strategy triggers first open that position"): the accounts of 9 Dec are made on V76, then V77 runs. The
  * real accounts of Rs 1 L or less on v29-v31 (Ravali's Kotak on v29, myzerodha on v30) and myzerodha's paper twin (v24)
- * move to v32, audited; ZERODHA-1 (Rs 5 L), the PAPER-1 book, a disabled account and one on another file stay.
+ * move to v32, audited; ZERODHA-1 (Rs 5 L), the PAPER-1 book, a disabled account and one on another file stay. Then
+ * V78 ("which ever having the capital 1 lac or less should use the same"): every real account of Rs 1 L or less on an
+ * older follower-risk file (My Upstox on v9, a disabled one, one on v19) and its twin move too; a removed account, a
+ * later file, the paper books and the signal source stay.
  */
 @Testcontainers(disabledWithoutDocker = true)
 class SmallAccountPoolMigrationIT {
@@ -103,5 +106,41 @@ class SmallAccountPoolMigrationIT {
                 + "action = 'SMALL_ACCOUNT_POOL' order by 1", Long.class)).containsExactly(ravali, myzerodha, twin);
         assertThat(jdbc.queryForObject("select detail->>'riskFileBefore' from exec.audit_log where actor = 'migration V77' "
                 + "and broker_account_id = ?", String.class, twin)).isEqualTo(RISK + "v24.yaml");
+
+        // V78 (user 9 Dec 2026: "move My Upstox to v32 too, which ever having the capital 1 lac or less should use the
+        // same"): every real account of Rs 1 L or less on an older follower-risk file, enabled or not, and its twin
+        long upstox = accounts.createFollowerAccount(memberTenant, member, "My Upstox", BrokerType.UPSTOX, TradeMode.PAPER,
+                50_000, EquityMode.FIXED, DAY, RISK + "v9.yaml", 0);
+        long upstoxTwin = accounts.ensurePaperTwin(upstox);
+        long tiny = accounts.createFollowerAccount(memberTenant, member, "venkat", BrokerType.ZERODHA, TradeMode.PAPER,
+                10_000, EquityMode.FIXED, DAY, "../" + RISK + "v3.yaml", 0);
+        long removed = accounts.createFollowerAccount(memberTenant, member, "removed", BrokerType.UPSTOX, TradeMode.PAPER,
+                35_000, EquityMode.FIXED, DAY, RISK + "v19.yaml", 0);
+        jdbc.update("update acct.broker_account set account_role = 'DISABLED', enabled = false where id = ?", removed);
+        long later = accounts.createFollowerAccount(memberTenant, member, "later", BrokerType.ZERODHA, TradeMode.DRY_RUN,
+                60_000, EquityMode.FIXED, DAY, RISK + "v33.yaml", 100);
+        long research = accounts.createFollowerAccount(ownerTenant, owner, "PAPER-40", BrokerType.PAPER, TradeMode.PAPER,
+                100_000, EquityMode.FIXED, DAY, RISK + "v11.yaml", 40);
+        long signal = accounts.ensureSignalSourceAccount(ownerTenant, owner, "SIGNAL-1", 50_000, DAY,
+                "config/risk/signal-source.v2.yaml");
+
+        flyway("78").migrate();
+
+        assertThat(file(upstox)).isEqualTo(RISK + "v32.yaml");
+        assertThat(file(upstoxTwin)).isEqualTo(RISK + "v32.yaml");
+        assertThat(file(tiny)).as("same folder").isEqualTo("../" + RISK + "v32.yaml");
+        assertThat(file(disabled)).as("disabled, still Rs 1 L or less").isEqualTo(RISK + "v32.yaml");
+        assertThat(file(otherFile)).as("any older follower-risk file").isEqualTo(RISK + "v32.yaml");
+        assertThat(file(zerodha1)).isEqualTo(RISK + "v29.yaml");
+        assertThat(file(paper1)).isEqualTo(RISK + "v29.yaml");
+        assertThat(file(removed)).as("a removed account").isEqualTo(RISK + "v19.yaml");
+        assertThat(file(later)).as("a later file").isEqualTo(RISK + "v33.yaml");
+        assertThat(file(research)).as("a paper book").isEqualTo(RISK + "v11.yaml");
+        assertThat(file(signal)).isEqualTo("config/risk/signal-source.v2.yaml");
+        assertThat(jdbc.queryForList("select broker_account_id from exec.audit_log where actor = 'migration V78' and "
+                + "action = 'SMALL_ACCOUNT_POOL' order by 1", Long.class))
+                .containsExactlyInAnyOrder(disabled, otherFile, upstox, upstoxTwin, tiny);
+        assertThat(jdbc.queryForObject("select detail->>'riskFileBefore' from exec.audit_log where actor = 'migration V78' "
+                + "and broker_account_id = ?", String.class, upstoxTwin)).isEqualTo(RISK + "v9.yaml");
     }
 }

@@ -402,8 +402,11 @@ class AccountAdminController {
             }
             long owner = owner(user, tenant);
             boolean member = daily && broker != BrokerType.PAPER;
+            // user 9 Dec 2026: a real broker account of Rs 1 L or less starts on the small-account pool (v32)
+            String riskFile = com.autotrade.account.SmallAccounts.riskFile(member ? MEMBER_BROKER_RISK : DEFAULT_RISK,
+                    allocation, broker);
             long created = accounts.createFollowerAccount(tenant, owner, name, broker, mode, allocation, equityMode, from,
-                    member ? MEMBER_BROKER_RISK : DEFAULT_RISK, member ? 0 : 100);
+                    riskFile, member ? 0 : 100);
             jdbc.update("update acct.broker_account set credential_profile_id = ?, external_broker_user_id = ?, "
                     + "daily_loss_limit = ?, enabled = ?, updated_at = now() where id = ?", profileId, clientId, loss,
                     !Boolean.FALSE.equals(body.enabled()), created);
@@ -430,6 +433,7 @@ class AccountAdminController {
         detail.put("dailyLossLimit", loss);
         detail.put("clientId", clientId);
         detail.put("strategies", strategies);
+        detail.put("riskFile", account.riskFile());
         audit.audit(account, user.subject(), "ACCOUNT_CREATED", detail);
         return Map.of("id", id, "name", name);
     }
@@ -494,6 +498,8 @@ class AccountAdminController {
                 .stream().findFirst().orElse(null);
         Map<String, Object> before = details(subject, id);
         Map<String, Object> changed = new LinkedHashMap<>();
+        @SuppressWarnings("unchecked")
+        Map<String, Object>[] pooled = new Map[1];
         tx.executeWithoutResult(t -> {
             if (body.allocation() != null) {
                 double allocation = capital(body.allocation(), "allocation");
@@ -622,10 +628,29 @@ class AccountAdminController {
                         id);
                 changed.put("underlyings", wanted);
             }
+            // user 9 Dec 2026: an account of Rs 1 L or less trades from one pool (follower-risk v32), checked at every
+            // save, so a capital lowered to Rs 1 L or under (the Accounts page or the trader's day plan) takes it too
+            Map<String, Object> row = jdbc.queryForMap("select allocated_capital, risk_file from acct.broker_account "
+                    + "where id = ?", id);
+            String fileBefore = (String) row.get("risk_file");
+            String file = com.autotrade.account.SmallAccounts.riskFile(fileBefore,
+                    ((Number) row.get("allocated_capital")).doubleValue(), a.brokerType());
+            if (file != null && !file.equals(fileBefore)) {
+                jdbc.update("update acct.broker_account set risk_file = ?, updated_at = now() where id = ?", file, id);
+                if (!changed.isEmpty()) {
+                    changed.put("riskFile", file);
+                    changed.put("riskFileBefore", fileBefore);
+                }
+                pooled[0] = Map.of("riskFile", file, "riskFileBefore", fileBefore, "reason",
+                        "accounts of Rs 1 L or less put the full capital on the first signal (user 9 Dec 2026)");
+            }
             if (twin != null) {
                 accounts.syncPaperTwin(id);                    // the twin follows every change, in the same transaction
             }
         });
+        if (pooled[0] != null) {
+            audit.audit(accounts.byId(id).orElseThrow(), user.subject(), "SMALL_ACCOUNT_POOL", pooled[0]);
+        }
         require(!changed.isEmpty(), "nothing to change");
         Map<String, Object> detail = new LinkedHashMap<>(changed);
         detail.put("before", Map.of("allocation", before.get("allocatedCapital"), "equityMode", before.get("equityMode"),

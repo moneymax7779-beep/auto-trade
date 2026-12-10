@@ -26,10 +26,16 @@ final class BrokerLoginPage {
         return page(broker, ok ? "<meta http-equiv=\"refresh\" content=\"3; url=" + HOME + "\">" : "", body);
     }
 
+    /**
+     * Every broker login page (the forward to the broker, the result after its redirect) sends no Referer (user 9 Dec
+     * 2026): the broker's login page is not told the site's address the browser came from.
+     */
     static ResponseEntity<String> page(String broker, String head, String body) {
         return ResponseEntity.ok().contentType(new MediaType("text", "html", java.nio.charset.StandardCharsets.UTF_8))
                 .header("Cache-Control", "no-store")
-                .body("<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" "
+                .header("Referrer-Policy", "no-referrer")
+                .body("<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"referrer\" content=\"no-referrer\">"
+                        + "<meta name=\"viewport\" "
                         + "content=\"width=device-width, initial-scale=1\"><title>auto-trade: " + broker + " login</title>"
                         + head + "</head><body style=\"font-family:sans-serif;max-width:40em;margin:2em auto;padding:0 1em\">"
                         + body + "</body></html>");
