@@ -295,3 +295,28 @@ day reported "up to date" and changed nothing.
 
 **Reading the record.** The promotion framework (audit §8) needs at least 30 forward cycles before any arm can be
 discussed; for the weekly flies that is about 15 weeks per underlying. Until then the record is collected, not read.
+
+## 9. lab.v3, 10 Dec 2026 (account holder: "Now do lab.v3 retiring the 12 arms")
+
+Decision 2 of the quant research and architecture assessment (`docs/plans/2026-12-10-quant-research-architecture-assessment.md`
+§4). **Config only**: `config/lab/lab.v3.yaml` keeps v2's six arms with the same rules, labels, guard references and §1a
+pool, and drops twelve. v1 and v2 are unchanged; the retired arms' code stays in the module.
+
+| Kept (all SHADOW-LAB) | Why |
+|---|---|
+| `if-w2-sl15`, `if-w2-sl20` | Forward observation of the fly family; sl20 cross-checks the A-848 tracker |
+| `ccs-k1-w05`, `pcs-k1-w05` | Direction controls: their difference measures index drift |
+| `ic-k1-w2` | Control for R5 (adaptive selling), if R5 runs |
+| `exp-fly-w1` | Re-tested only under R4 (CAS 2.0 settlement) |
+
+Retired: `if-w2-sl15-recenter`, `if-w2-sl15-hedge`, `ic-k1-w2-adj` (A-852), `oi-wall-ccs`, `oi-wall-pcs` (A-495 / A-769,
+D-16), and all seven futures arms (`fut-basis-follow` out of sample −₹1.80 L / 23, PF 0.15; the A-846 five; `fut-trend-60`,
+A-851). Each failed its registered test and every extra arm is one more trial in the family count.
+
+Test: `LabEngineTest.labV3RetiresTwelveArmsAndKeepsTheOtherSixUnchanged`.
+
+**Nightly.** The sync's lab-forward step names `lab.v3` (same image `lab-4b7b01bc`, no code change). A new lab file
+version is a new LIVE run in `autotrade_lab`; it starts at 9 Dec like the v2 run (`--from`, first night only). The v2 run
+stops at 10 Dec (2 sessions); its structures still open stay unmanaged, and lab-forward logs how many each night.
+Switch-over on 10 Dec after the sync: install from git, v3's first night by hand, and 48-day lab replays on v2 and v3 to
+show the kept arms identical (`.local/lab-v3/progress.txt`). Rollback: point the step back to `lab.v2.yaml`.

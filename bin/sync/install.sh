@@ -28,6 +28,8 @@ for f in 2026-10-24-weekly-strangle-ticks.py 2026-10-24-mac-vix-forward.py; do p
 # the sync's helpers (10 Dec 2026): research Parquet cache, replay-decision prune, and the in-sync replay gate that the
 # trackers call (this copy does not wait for the sync, which is its caller; bin/replay-slot is the one for other callers)
 for f in "$REPO"/bin/sync/bin/*; do put "$f" "$DEST/bin/$(basename "$f")" 755; done
+# the lab file the nightly lab-forward step names (10 Dec 2026: lab.v3) into the lab's config snapshot
+mkdir -p "$DEST/lab/config/lab"; put "$REPO/config/lab/lab.v3.yaml" "$DEST/lab/config/lab/lab.v3.yaml" 644
 mkdir -p "$DEST/a197" "$DEST/a209"
 if [ -f "$REPO/.local/telegram/bot.env" ]; then put "$REPO/.local/telegram/bot.env" "$DEST/bot.env" 600; fi
 PLIST="$HOME/Library/LaunchAgents/com.autotrade.daily-sync.plist"; [ "$DRY" = 1 ] && PLIST="$DEST/com.autotrade.daily-sync.plist"

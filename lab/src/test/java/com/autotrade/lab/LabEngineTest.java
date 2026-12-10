@@ -458,6 +458,32 @@ class LabEngineTest {
         assertThat(sink.structures.getFirst().book()).isEqualTo(Structure.Book.SHADOW_LAB);
     }
 
+    @Test
+    void labV3RetiresTwelveArmsAndKeepsTheOtherSixUnchanged() throws Exception {
+        Path v2 = Path.of("..", "config", "lab", "lab.v2.yaml"), v3 = Path.of("..", "config", "lab", "lab.v3.yaml");
+        if (!Files.exists(v3)) {
+            return;
+        }
+        LabConfig b = LabConfig.load(v2), c = LabConfig.load(v3);
+        List<String> kept = List.of("if-w2-sl15", "if-w2-sl20", "ccs-k1-w05", "pcs-k1-w05", "ic-k1-w2", "exp-fly-w1");
+        assertThat(c.arms.stream().map(Arm::id).toList()).isEqualTo(kept);
+        assertThat(b.arms.stream().map(Arm::id).filter(id -> !kept.contains(id)).toList()).containsExactly(
+                "if-w2-sl15-recenter", "if-w2-sl15-hedge", "ic-k1-w2-adj", "oi-wall-ccs", "oi-wall-pcs",
+                "fut-basis-follow", "fut-momentum", "fut-orb15", "fut-vwap", "fut-ema", "fut-fii-oi", "fut-trend-60");
+        assertThat(c.arms).allMatch(x -> x instanceof com.autotrade.lab.arms.OptionSellArm);   // no futures arm left
+        assertThat(c.arms).noneMatch(x -> x.label() == Structure.Label.CANDIDATE);             // all SHADOW_LAB
+        // the kept arms: same rules, labels, underlyings and guard references as in v2
+        for (Arm y : c.arms) {
+            Arm x = b.arms.stream().filter(a -> a.id().equals(y.id())).findFirst().orElseThrow();
+            assertThat(y.label()).isEqualTo(x.label());
+            assertThat(y.underlyings()).isEqualTo(x.underlyings());
+            assertThat(((com.autotrade.lab.arms.OptionSellArm) y).params()).usingRecursiveComparison()
+                    .isEqualTo(((com.autotrade.lab.arms.OptionSellArm) x).params());
+            assertThat(c.guards.get(y.id())).usingRecursiveComparison().isEqualTo(b.guards.get(y.id()));
+        }
+        assertThat(c.pool()).usingRecursiveComparison().isEqualTo(b.pool());                    // section 1a unchanged
+    }
+
     /** A fly held from ENTRY to EXPIRY, settled on 26,150 (−100 points vs a 249 credit); the pool it books into. */
     private PoolGuard settledFly(LabSink.Memory sink, double settle) {
         LabConfig cfg = config(FLY);

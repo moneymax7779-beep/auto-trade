@@ -1,0 +1,110 @@
+# PAPER strategy lab, v3 (10 Dec 2026, account holder: "Now do lab.v3 retiring the 12 arms", decision 2 of the quant
+# research and architecture assessment, docs/plans/2026-12-10-quant-research-architecture-assessment.md section 4).
+# Read only by the lab module (com.autotrade.lab). PAPER only: the lab never sends an order to any broker. A change is a
+# new vN file; v1 and v2 stay as they are.
+#
+# v3 vs v2: the same 6 kept arms with the same rules, labels and guard references; 12 arms retired (removed from the
+# file; their code stays in the lab module):
+#   options selling (5): if-w2-sl15-recenter, if-w2-sl15-hedge (A-852 FAIL), ic-k1-w2-adj (adjustment family, A-852),
+#                        oi-wall-ccs, oi-wall-pcs (A-495 / A-769; audit D-16 band-edge artefact)
+#   index futures (7):   fut-basis-follow (out of sample on the lab tick days -1.80 L / 23, PF 0.15; D-13), fut-momentum,
+#                        fut-orb15, fut-vwap, fut-ema, fut-fii-oi (A-846 FAIL, all paused on the tick days),
+#                        fut-trend-60 (A-851 FAIL; overnight futures not approved)
+# Why: each retired arm failed its registered test, none asks a new question, and every extra arm is one more trial in
+# the family count the deflated Sharpe has to pay for. Futures research continues only through R8 (edge-vs-horizon map).
+# Kept, all in the SHADOW-LAB book (no CANDIDATE: nothing to PAPER-SELL / PAPER-FUT, the pool takes nothing):
+#   if-w2-sl15, if-w2-sl20 (forward observation of the fly family; sl20 cross-checks the A-848 tracker),
+#   ccs-k1-w05, pcs-k1-w05 (direction controls: their difference measures index drift),
+#   ic-k1-w2 (control for R5), exp-fly-w1 (re-test only under R4, CAS 2.0 settlement).
+#
+# Labels (design section 0): CANDIDATE passed a hold-out (unproven); COMPARISON is a control or an adjustment test
+# for the candidate; RESEARCH_FAILED failed its registered test and runs only in the SHADOW-LAB book (virtual 1 lot,
+# never on the pool).
+#
+# guard: the arm-kill's backtest reference per trade (net rupees, 1 lot), unchanged from v2: mean, sd, worst drawdown.
+# An arm with mean <= 0 has no SPRT; its drawdown and streak kills still apply.
+version: lab-v3
+name: lab
+status: UNCALIBRATED
+
+underlyings: [NIFTY, SENSEX]
+steps: {NIFTY: 50, SENSEX: 100}
+
+# Phase 0 section 1a, approved by the account holder 9 Dec 2026 ("approve as proposed").
+pool:
+  capital: 2500000
+  hard_drawdown_pct: 15
+  size_cut_drawdown_pct: 10
+  per_trade_max_loss: 25000
+  daily_loss_global_pct: 2
+  daily_loss_engine_pct: 1.5
+  weekly_loss_pct: 4
+  margin_selling: 750000
+  margin_futures: 500000
+  max_selling_structures: 3
+  max_futures_lots_per_index: 1
+  max_consecutive_losses: 4
+
+arm_guard:
+  dd_mult: 1.5
+  streak_selling: 6
+  streak_futures: 8
+
+arms:
+  # ---------------- options selling (defined risk only) ----------------
+  - id: if-w2-sl15                 # A-850 FAIL after re-settlement: H +10.8 K / 34, PF 1.08, t 0.19 (was CANDIDATE in v1)
+    label: RESEARCH_FAILED
+    type: option_sell
+    shape: IRON_FLY
+    wing_pct: 2.0
+    sessions_before: 4
+    entry: "10:00"
+    stop_mult: 1.5
+    guard: {mean: 536, sd: 9741, worst_dd: 80452}       # 151 cycles D+V+T+H; mean re-settled (audit §7), sd and worst as v1
+  - id: if-w2-sl20                 # A-848 tracker rule (50 % take, 2x stop); A-847 corrected ~0
+    label: COMPARISON
+    type: option_sell
+    shape: IRON_FLY
+    wing_pct: 2.0
+    sessions_before: 4
+    entry: "10:00"
+    take_profit_pct: 50
+    stop_mult: 2.0
+    guard: {mean: 163, sd: 9529, worst_dd: 109478}      # 117 cycles D+V+T
+  - id: ccs-k1-w05                 # A-847 FAIL (DSR 0.02)
+    label: RESEARCH_FAILED
+    type: option_sell
+    shape: CALL_SPREAD
+    short_pct: 1.0
+    wing_pct: 0.5
+    sessions_before: 4
+    entry: "10:00"
+    guard: {mean: 224, sd: 2799, worst_dd: 41316}
+  - id: pcs-k1-w05                 # A-847 FAIL
+    label: RESEARCH_FAILED
+    type: option_sell
+    shape: PUT_SPREAD
+    short_pct: 1.0
+    wing_pct: 0.5
+    sessions_before: 4
+    entry: "10:00"
+    guard: {mean: -566, sd: 3181, worst_dd: 89378}
+  - id: ic-k1-w2                   # A-512 FAIL. Condors: wing_pct is the long strikes' distance from ATM (shorts ± 1 %, longs ± 2 %)
+    label: RESEARCH_FAILED
+    type: option_sell
+    shape: IRON_CONDOR
+    short_pct: 1.0
+    wing_pct: 2.0
+    sessions_before: 4
+    entry: "10:00"
+    take_profit_pct: 50
+    stop_mult: 2.0
+  - id: exp-fly-w1                 # A-292/293/515: edge gone in 2026; re-test after ~30 CAS 2.0 expiries
+    label: RESEARCH_FAILED
+    type: option_sell
+    shape: IRON_FLY
+    wing_pct: 1.0
+    expiry_day: true
+    entry: "12:00"
+    stop_mult: 1.5
+    close_by: "15:00"

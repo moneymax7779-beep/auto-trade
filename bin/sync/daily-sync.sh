@@ -351,6 +351,10 @@ case ",$PARTS," in *,own,*)
   # lab-forward, config snapshot in lab/config). Every lab.v2 arm is SHADOW_LAB: no PAPER order, no pool. Picks up
   # where the run stopped (a missed night is caught up), loads trackers/fsp.csv for CAS 2.0 expiries. Inside the sync,
   # so no replay competes (bin/replay-slot would wait for this very sync, hence plain docker run).
+  # From the night after 10 Dec 2026 (user: "Now do lab.v3 retiring the 12 arms"): lab.v3 = v2's 6 kept arms, same
+  # rules (no code change, same image). A new lab file version is a new LIVE run; --from only applies to its first night,
+  # so it starts at 9 Dec like the v2 run (2 sessions, 9-10 Dec), whose structures still open stay unmanaged (the log
+  # says how many); v2's kept arms and v3's are the same rules on the same days.
   if [ "$PROBLEMS" -eq 0 ] && docker image inspect autotrade-trading-core:lab-4b7b01bc >/dev/null 2>&1; then
     mkdir -p "$HOME_DIR/lab/logs"
     if docker run --rm --network autotrade_default -e TZ=Asia/Kolkata \
@@ -359,6 +363,7 @@ case ",$PARTS," in *,own,*)
         -e ZT_SOURCE_PASSWORD=autotrade -e ZT_SOURCE_PASSWORD_FILE=/nonexistent \
         -v "$HOME_DIR/lab/config":/app/config:ro -v "$HOME_DIR/trackers/fsp.csv":/fsp/fsp.csv:ro \
         autotrade-trading-core:lab-4b7b01bc --mode=lab-forward --fsp-file=/fsp/fsp.csv \
+        --lab-file=config/lab/lab.v3.yaml --from=2026-12-09 \
         --autotrade.lab.db-url=jdbc:postgresql://postgres:5432/autotrade_lab --spring.flyway.enabled=false \
         --server.port=0 > "$HOME_DIR/lab/logs/forward-$DAY.log" 2>&1 < /dev/null; then
       log "Lab forward: $(grep -E 'lab-forward run|is up to date' "$HOME_DIR/lab/logs/forward-$DAY.log" | tail -1 | sed 's/.*INFO  //')"
