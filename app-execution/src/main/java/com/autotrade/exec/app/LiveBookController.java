@@ -133,6 +133,16 @@ class LiveBookController {
         }
         // a paper account's book is its PAPER entries; a broker account's is its LIVE ones (never a DRY_RUN rehearsal)
         String bookMode = a.brokerType() == com.autotrade.account.BrokerType.PAPER ? "PAPER" : "LIVE";
+        return book(user, a, window, bookMode);
+    }
+
+    /**
+     * One account's book of {@code bookMode} entries (LIVE or PAPER): the live-book endpoint's own, and the trader
+     * Overview's (10 Dec 2026), which also shows a broker account's PAPER entries (its PAPER days, a strategy's PAPER
+     * override). The caller has checked that {@code user} sees the account.
+     */
+    Map<String, Object> book(Access.User user, BrokerAccount a, int window, String bookMode) {
+        long id = a.id();
         List<Map<String, Object>> rows = jdbc.queryForList("select p.id, p.strategy_id, p.underlying, p.option_side, p.symbol, "
                 + "p.instrument_key, p.instrument_token, p.entry_trade_intent_id, p.quantity_open, p.average_entry, p.opened_at, p.closed_at, p.exit_reason, p.realised_gross, "
                 + "p.charges, p.status, "
@@ -177,6 +187,7 @@ class LiveBookController {
             long bought = ((Number) r.get("bought")).longValue();
             Map<String, Object> out = new LinkedHashMap<>();
             out.put("id", r.get("id"));
+            out.put("entryIntent", r.get("entry_trade_intent_id"));   // the trader Overview's signal match
             out.put("strategy", r.get("strategy_id"));
             out.put("underlying", r.get("underlying"));
             out.put("side", r.get("option_side"));
