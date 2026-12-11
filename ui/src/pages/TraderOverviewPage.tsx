@@ -3,12 +3,14 @@
 // the money now, the risk now (the day's worst case if every open stop is hit, against the loss limit), today's trades
 // (the strategies' and the trader's own apart), each signal that reached the account and what became of it, and the last
 // 30 days. Read-only except the exit buttons every position already has; LIVE and PAPER are never added together.
+// 11 Dec 2026: each one-click exit is logged at the foot of the page with its answer and its fill, also after its row has
+// gone (a 100 % sale closes it), reached from the "Today" panel's title line (nothing appears above the positions).
 import { useQuery } from "@tanstack/react-query";
 import { type ReactNode, useState } from "react";
 import { Link } from "react-router";
 import { get, type LiveClosedPosition, type LiveOpenPosition } from "../api";
 import { ADMIN_DEFAULT_REASON } from "../components/LiveBookPanel";
-import { QuickExitButtons } from "../components/QuickExit";
+import { type ExitClick, ExitLog, ExitLogLink, QuickExitButtons, useExitLog } from "../components/QuickExit";
 import { ErrorNote, Loading, Panel, Pnl, Stat, Table } from "../components/ui";
 
 export interface OverviewBook {
@@ -114,7 +116,11 @@ const CODES: Record<string, string> = {
 };
 const codeText = (c: string | null | undefined) => (c ? CODES[c] ?? c.toLowerCase().replaceAll("_", " ") : "");
 
+/** Logs one click of a position's exit buttons (the page's {@link useExitLog}). */
+type OnLog = (what: { account: string; symbol: string; mode: string }, c: ExitClick) => void;
+
 export function TraderOverviewPage() {
+  const { log, onLog, clear } = useExitLog();
   const q = useQuery({
     queryKey: ["trader-overview"],
     queryFn: () => get<TraderOverview>("/api/execution/overview?days=30"),
@@ -135,13 +141,14 @@ export function TraderOverviewPage() {
   }
   return (
     <div className="space-y-4" data-testid="trader-overview">
-      <Totals accounts={accounts} />
+      <Totals accounts={accounts} right={<ExitLogLink log={log} />} />
       {(workspaces ?? []).map((w) => <WorkspaceLimit key={w.tenantId} w={w} />)}
       {accounts.map((a) => a.error
         ? <section key={a.id} aria-label={`Account ${a.name}`} data-testid={`account-${a.id}`}>
             <Panel title={<span className="flex items-center gap-2">{a.name} <ModeBadge mode={a.mode} /></span>}>
               <p className="text-sm text-warn">{a.name} {a.error}.</p></Panel></section>
-        : <AccountCard key={a.id} a={a} days={q.data.days} />)}
+        : <AccountCard key={a.id} a={a} days={q.data.days} onLog={onLog} />)}
+      <ExitLog log={log} onClear={clear} />
       <p className="text-xs text-muted">
         A signal's result is on the strategy's own reference prices (what it saw when it decided), not a fill: it shows where
         the hand or the fill differed. The worst case counts each open position at its working broker stop's trigger (a
@@ -154,7 +161,7 @@ export function TraderOverviewPage() {
 }
 
 /** Today across the accounts: LIVE and PAPER apart, never one figure. */
-function Totals({ accounts }: { accounts: OverviewAccount[] }) {
+function Totals({ accounts, right }: { accounts: OverviewAccount[]; right?: ReactNode }) {
   const books = accounts.flatMap((a) => a.books ?? []);
   const sum = (mode: "LIVE" | "PAPER") => books.filter((b) => b.mode === mode)
     .reduce((t, b) => ({ realised: t.realised + b.realised + b.bookedOnOpen, open: t.open + b.openPnl,
@@ -163,7 +170,7 @@ function Totals({ accounts }: { accounts: OverviewAccount[] }) {
   const hasLive = books.some((b) => b.mode === "LIVE");
   const hasPaper = books.some((b) => b.mode === "PAPER");
   return (
-    <Panel title="Today">
+    <Panel title="Today" right={right}>
       <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
         {hasLive && <Stat label="LIVE (real money) today" value={<Pnl value={live.realised + live.open} />} />}
         {hasLive && <Stat label="LIVE open positions" value={live.n} />}
@@ -196,7 +203,7 @@ function WorkspaceLimit({ w }: { w: OverviewWorkspace }) {
   );
 }
 
-function AccountCard({ a, days }: { a: OverviewAccount; days: number }) {
+function AccountCard({ a, days, onLog }: { a: OverviewAccount; days: number; onLog: OnLog }) {
   const t = a.today;
   const books = a.books ?? [];
   const lossLimit = a.lossLimit ?? null;
@@ -257,7 +264,7 @@ function AccountCard({ a, days }: { a: OverviewAccount; days: number }) {
                 {" "}· if every stop hits <Pnl value={b.worstCase} /></span>
             </h3>
           )}
-          <OpenTable a={a} b={b} />
+          <OpenTable a={a} b={b} onLog={onLog} />
           <ClosedTable b={b} />
         </div>
       ))}
@@ -268,7 +275,7 @@ function AccountCard({ a, days }: { a: OverviewAccount; days: number }) {
   );
 }
 
-function OpenTable({ a, b }: { a: OverviewAccount; b: OverviewBook }) {
+function OpenTable({ a, b, onLog }: { a: OverviewAccount; b: OverviewBook; onLog: OnLog }) {
   if (b.open.length === 0) return <p className="text-sm text-muted">No open position{(a.books ?? []).length > 1 ? ` (${b.mode})` : ""}.</p>;
   return (
     <div>
@@ -282,7 +289,7 @@ function OpenTable({ a, b }: { a: OverviewAccount; b: OverviewBook }) {
         { key: "st", label: "Broker stop", align: "right", render: (p) => p.stop == null ? <span className="text-warn">none</span>
           : <span className={p.stopWorking ? "" : "text-warn"} title={p.stopStatus ?? undefined}>{price(p.stop)}{p.stopWorking ? "" : " (not working)"}</span> },
         { key: "at", label: "At the stop", align: "right", render: (p) => <Pnl value={p.atStop} /> },
-        { key: "x", label: "", render: (p) => <ExitCell a={a} b={b} p={p} /> },
+        { key: "x", label: "", render: (p) => <ExitCell a={a} b={b} p={p} onLog={onLog} /> },
       ]} />
     </div>
   );
@@ -293,7 +300,7 @@ function OpenTable({ a, b }: { a: OverviewAccount; b: OverviewBook }) {
  * PAPER on an account trading LIVE is refused at exit) and the broker still holds it (one sold by hand outside the app is
  * booked on Today, never sold again).
  */
-function ExitCell({ a, b, p }: { a: OverviewAccount; b: OverviewBook; p: OverviewBook["open"][number] }) {
+function ExitCell({ a, b, p, onLog }: { a: OverviewAccount; b: OverviewBook; p: OverviewBook["open"][number]; onLog: OnLog }) {
   if (!a.canExit) return null;
   if (p.notAtBroker) {
     return <span className="text-xs text-warn">Not at the broker (sold outside the app): book it on{" "}
@@ -304,7 +311,8 @@ function ExitCell({ a, b, p }: { a: OverviewAccount; b: OverviewBook; p: Overvie
       <Link className="underline" to="/today">Today</Link>.</span>;
   }
   return <QuickExitButtons accountId={a.id} positionId={p.id} symbol={p.symbol} quantity={p.quantity} lotSize={p.lotSize}
-    askReason={a.reasonRequired} reasonDefault={a.reasonRequired ? ADMIN_DEFAULT_REASON : null} />;
+    askReason={a.reasonRequired} reasonDefault={a.reasonRequired ? ADMIN_DEFAULT_REASON : null}
+    onView={(c) => onLog({ account: a.name, symbol: p.symbol, mode: b.mode }, c)} />;
 }
 
 type Col<T> = { key: string; label: string; render: (row: T) => ReactNode; align?: "right" };

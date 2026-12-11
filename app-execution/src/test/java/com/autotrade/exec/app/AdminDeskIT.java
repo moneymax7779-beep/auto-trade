@@ -323,6 +323,37 @@ class AdminDeskIT {
                 .containsEntry("quantity", 130L).containsEntry("quoteStale", true).containsEntry("premiumAtRisk", 15_600.0);
         assertThat(rows.get(1)).as("bob's: a tenant the admin is not a member of").containsEntry("group", "PAPER")
                 .containsEntry("tenant", "t-bob").containsEntry("loggedIn", null);
+        // the owner's view (11 Dec 2026): no working stop, so the whole premium is at stake; no quote, no rupees per point
+        assertThat(rows.getFirst()).containsEntry("stopWorking", false).containsEntry("atStop", -15_600.0)
+                .containsEntry("perPoint", null);
+        // each account holding a position, with its day and its loss limit as the Overview counts them
+        jdbc.update("update acct.broker_account set daily_loss_limit = 5000 where id = ?", kite1);
+        List<Map<String, Object>> days = (List<Map<String, Object>>) desk.openPositions("kc-admin").get("accounts");
+        assertThat(days).filteredOn(d -> d.get("accountId").equals(kite1)).singleElement().satisfies(d -> assertThat(d)
+                .containsEntry("account", "ALICE-KITE").containsEntry("tenant", "t-alice").containsEntry("closedToday", 0.0)
+                .containsEntry("lossLimit", 5000.0).containsEntry("lossLimitFrom", "account"));
+        assertThat(days).extracting(d -> d.get("accountId")).contains(bobPaper);
+        // the one-click exits' rules, as the Overview's (11 Dec 2026): the admin may exit both, with a reason (SUPPORT in
+        // alice's workspace, no member in bob's); alice's LIVE entry is on an account trading DRY_RUN now, so its exit
+        // would be refused (FollowerSimulator.routeMismatch): no quick exit; bob's paper one is exitable
+        assertThat(rows.getFirst()).containsEntry("canExit", true).containsEntry("reasonRequired", true)
+                .containsEntry("notAtBroker", false).containsEntry("exitable", false);
+        assertThat(rows.get(1)).containsEntry("canExit", true).containsEntry("reasonRequired", true)
+                .containsEntry("notAtBroker", false).containsEntry("exitable", true);
+        // a position the reconciliation found the broker no longer holds ("KEY: ours N, broker 0") is not exitable
+        String bobKey = jdbc.queryForObject("select instrument_key from exec.position where id = ?", String.class, b);
+        jdbc.update("insert into exec.kill_switch (tenant_id, scope, broker_account_id, reason, engaged_by) values "
+                + "(?, 'ACCOUNT', ?, ?, 'it')", bobTenant, bobPaper, "reconcile: " + bobKey + ": ours 130, broker 0");
+        Map<String, Object> bobNow = ((List<Map<String, Object>>) desk.openPositions("kc-admin").get("positions")).stream()
+                .filter(r -> r.get("positionId").equals(b)).findFirst().orElseThrow();
+        assertThat(bobNow).containsEntry("notAtBroker", true).containsEntry("exitable", false);
+        // one our record and the broker's disagree on: the exit sells only OPEN positions, so no quick exit either
+        long c = position(bobTenant, bobPaper, bobGroup, "PAPER", 70);
+        jdbc.update("update exec.position set status = 'RECONCILIATION_REQUIRED' where id = ?", c);
+        Map<String, Object> cNow = ((List<Map<String, Object>>) desk.openPositions("kc-admin").get("positions")).stream()
+                .filter(r -> r.get("positionId").equals(c)).findFirst().orElseThrow();
+        assertThat(cNow).containsEntry("status", "RECONCILIATION_REQUIRED").containsEntry("notAtBroker", false)
+                .containsEntry("routeLive", false).containsEntry("exitable", false);
         assertThat((List<Map<String, Object>>) all.get("mirrors")).singleElement()
                 .satisfies(m -> assertThat(m).containsEntry("account", "DEMO-1").containsEntry("mirror_of", "PAPER-1"));
         // nobody else: a tenant's OWNER, a VIEWER, another tenant's OWNER
@@ -514,7 +545,7 @@ class AdminDeskIT {
                 .withAdminExits(recordingExits())
                 .withExitRunner((AccountsController.AuditedExitRunner) (account, position, actor, day, quantity, byAdmin,
                                                                        audit) -> {
-                    single.add(new Ran(account, position, byAdmin, audit));
+                    single.add(new Ran(account, position, byAdmin, audit, quantity));
                     return List.of("NIFTY: 130 sold at 101.00");
                 });
         // SUPPORT (the admin in alice's workspace) and the admin in bob's (not a member): a reason is required
@@ -532,6 +563,23 @@ class AdminDeskIT {
                 "member unreachable").containsEntry("actor_role", "SUPPORT").containsKey("consent");
         assertThat(told).containsExactly("ALICE-KITE|member unreachable|NIFTY: 130 sold at 101.00",
                 "BOB-PAPER|drill|NIFTY: 130 sold at 101.00");
+
+        // the Open positions page's one-click 50 % (user 11 Dec 2026): a part of a member's position in whole lots, with
+        // the admin's default reason, is the admin's exit of exactly that quantity
+        single.clear();
+        told.clear();
+        long c = position(bobTenant, bobPaper, bobGroup, "PAPER", 90);
+        assertThat(api.exitPosition("kc-admin", bobPaper, c, new AccountsController.PositionExit("EXIT", 65L, "k3",
+                "Exited by admin"))).containsKey("result");
+        assertThat(single).singleElement().satisfies(r -> {
+            assertThat(r.position()).isEqualTo(c);
+            assertThat(r.quantity()).isEqualTo(65L);
+            assertThat(r.byAdmin()).isTrue();
+            assertThat(r.audit()).containsEntry("by_admin", true).containsEntry("admin_reason", "Exited by admin")
+                    .containsEntry("actor_role", "PLATFORM_ADMIN");
+        });
+        assertThat(code(() -> api.exitPosition("kc-admin", bobPaper, c, new AccountsController.PositionExit("EXIT", 0L,
+                "k4", "x")))).isEqualTo(400);
 
         // the owner exits their own as before: no reason, not an admin exit, nobody told
         told.clear();

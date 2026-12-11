@@ -234,6 +234,8 @@ class AdminDeskController implements org.springframework.beans.factory.Disposabl
     private OrderPacer pacer = new OrderPacer(OrderPacer.DEFAULT_PER_SECOND);
     private BatchRunner runner;
 
+    private final AccountDayLimit dayLimit;
+
     AdminDeskController(Access access, DataSource dataSource, ExecutionService service, AdminExits adminExits) {
         this.access = access;
         this.accounts = new AccountStore(dataSource);
@@ -243,6 +245,7 @@ class AdminDeskController implements org.springframework.beans.factory.Disposabl
         this.quotes = new ContractQuotes(jdbc);
         this.kills = new KillSwitches(dataSource);
         this.targets = new com.autotrade.execution.PositionTargets(dataSource);
+        this.dayLimit = new AccountDayLimit(dataSource);
     }
 
     /** Tests: the exits run by {@code runner} instead of the worker. */
@@ -295,6 +298,13 @@ class AdminDeskController implements org.springframework.beans.factory.Disposabl
         List<Map<String, Object>> rows = new ArrayList<>();
         Map<Long, Map<String, Object>> consents = new LinkedHashMap<>();
         Map<Long, Map<Long, com.autotrade.execution.PositionTargets.View>> byAccount = new LinkedHashMap<>();
+        // the accounts' engaged kill switches: one saying "KEY: ours N, broker 0" marks a position sold outside the app
+        Map<Long, List<String>> accountKills = new LinkedHashMap<>();
+        for (Map<String, Object> k : jdbc.queryForList("select broker_account_id, reason from exec.kill_switch where "
+                + "released_at is null and scope = 'ACCOUNT' and broker_account_id is not null")) {
+            accountKills.computeIfAbsent(((Number) k.get("broker_account_id")).longValue(), x -> new ArrayList<>())
+                    .add((String) k.get("reason"));
+        }
         for (Map<String, Object> r : jdbc.queryForList(OPEN + " order by i.execution_mode = 'LIVE' desc, t.name, "
                 + "a.display_name, p.opened_at")) {
             long tenant = ((Number) r.get("tenant_id")).longValue();
@@ -306,15 +316,78 @@ class AdminDeskController implements org.springframework.beans.factory.Disposabl
                     "broker_account_id")).longValue(), targets::forAccount).get(((Number) r.get("id")).longValue());
             row.put("manualTarget", target == null ? null : target.toMap());
             row.put("targetNeedsReason", user.byAdmin(tenant));
+            // the one-click exits (user 11 Dec 2026: "everything exit related has to be done from Open Positions page"),
+            // offered as the Overview offers them (TraderOverviewController): only where the caller may exit, the exit's
+            // reason as the server will ask it (an exit from outside the workspace needs one: AccountsController), never on
+            // a position the broker no longer holds, and only where the account's route now reaches the entry's book
+            // (FollowerSimulator.routeMismatch: a PAPER entry on an account trading LIVE, or a LIVE one on an account no
+            // longer trading LIVE, is refused at exit)
+            long accountId = ((Number) r.get("broker_account_id")).longValue();
+            String key = (String) r.get("instrument_key");
+            boolean notAtBroker = accountKills.getOrDefault(accountId, List.of()).stream()
+                    .anyMatch(reason -> LiveBookController.soldOutsideApp(key, reason));
+            boolean routeLive = !"PAPER".equals(r.get("broker_type")) && "LIVE".equals(r.get("account_mode"));
+            boolean routed = "LIVE".equals(r.get("execution_mode")) == routeLive;
+            // RECONCILIATION_REQUIRED: our record and the broker's disagree; the exit sells only OPEN positions
+            // (FollowerSimulator.flatten), so a click would sell nothing
+            boolean open = "OPEN".equals(r.get("status"));
+            row.put("canExit", user.mayExit(tenant));
+            row.put("reasonRequired", user.byAdmin(tenant));
+            row.put("notAtBroker", notAtBroker);
+            row.put("routeLive", routeLive);
+            row.put("exitable", routed && open && !notAtBroker);
             rows.add(row);
         }
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("at", Instant.now().toString());
         out.put("staleQuoteSec", STALE_QUOTE_SEC);
         out.put("positions", rows);
+        out.put("accounts", dayAccounts(rows));
         out.put("mirrors", jdbc.queryForList("select a.id account_id, a.display_name account, a.tenant_id, t.name tenant, "
                 + "a.mirror_of from acct.broker_account a join acct.tenant t on t.id = a.tenant_id where a.mirror_of is not "
                 + "null and a.enabled order by t.name, a.display_name"));
+        return out;
+    }
+
+    /**
+     * The accounts the owner's view adds up (11 Dec 2026): every account holding an open position on the desk and every
+     * enabled broker account trading LIVE (a flat one's booked day still counts), each with its trades closed today and its
+     * daily loss limit as its turn counts them ({@link AccountDayLimit}, the Overview's numbers). One account that cannot
+     * be read says so; the others are given.
+     */
+    private List<Map<String, Object>> dayAccounts(List<Map<String, Object>> rows) {
+        LocalDate today = LocalDate.now(AccountDayLimit.IST);
+        Set<Long> ids = new LinkedHashSet<>();
+        rows.forEach(r -> ids.add(((Number) r.get("accountId")).longValue()));
+        ids.addAll(jdbc.queryForList("select id from acct.broker_account where enabled and broker_type <> 'PAPER' "
+                + "and trade_mode = 'LIVE' and mirror_of is null order by id", Long.class));
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (long id : ids) {
+            Optional<BrokerAccount> found = accounts.byId(id);
+            if (found.isEmpty()) {
+                continue;
+            }
+            BrokerAccount a = found.get();
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("accountId", id);
+            m.put("account", a.displayName());
+            m.put("tenantId", a.tenantId());
+            m.put("tenant", jdbc.queryForList("select name from acct.tenant where id = ?", String.class, a.tenantId())
+                    .stream().findFirst().orElse(""));
+            m.put("broker", a.brokerType().name());
+            m.put("mode", a.tradeMode().name());
+            try {
+                AccountDayLimit.Limit limit = dayLimit.limit(a, dayLimit.equity(a, today));
+                m.put("closedToday", round(dayLimit.closedToday(id, today)));
+                m.put("lossLimit", limit.amount() == null ? null : round(limit.amount()));
+                m.put("lossLimitFrom", limit.from());
+                m.put("limitSellsOpen", limit.sellsOpen());
+            } catch (RuntimeException e) {
+                log.warn("desk: account {} day could not be read", id, e);
+                m.put("error", "its day could not be read just now");
+            }
+            out.add(m);
+        }
         return out;
     }
 
@@ -367,8 +440,16 @@ class AdminDeskController implements org.springframework.beans.factory.Disposabl
         out.put("quoteStale", age == null || age > STALE_QUOTE_SEC);
         out.put("pnl", bid == null ? null : round((bid - entry) * qty));
         out.put("premiumAtRisk", round((bid != null ? bid : entry) * qty));
-        out.put("stop", r.get("stop_trigger") == null ? null : num(r.get("stop_trigger")));
+        Double stop = r.get("stop_trigger") == null ? null : num(r.get("stop_trigger"));
+        out.put("stop", stop);
         out.put("stopStatus", r.get("stop_status"));
+        // the owner's view (11 Dec 2026), as the Overview counts them: a stop resting at the broker, the P&L if it fills
+        // (never better than the bid: a gapped stop-limit; without one, the whole premium), rupees per index point
+        boolean working = stop != null && LiveBookController.STOP_WORKING.contains((String) r.get("stop_status"));
+        out.put("stopWorking", working);
+        out.put("atStop", round(working ? ((bid == null ? stop : Math.min(stop, bid)) - entry) * qty : -entry * qty));
+        Object delta = q == null ? null : q.get("delta");
+        out.put("perPoint", delta == null ? null : round(((Number) delta).doubleValue() * qty));
         out.put("consent", consent);
         return out;
     }

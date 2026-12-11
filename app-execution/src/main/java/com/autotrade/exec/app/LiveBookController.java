@@ -44,7 +44,7 @@ class LiveBookController {
     /** A quote older than this is not shown as current (the capture may have stopped). */
     static final int QUOTE_MAX_AGE_MIN = 10;
     /** A stop protects the position only in these states (CREATED is not sent yet; CANCEL_PENDING / UNKNOWN may not hold). */
-    private static final List<String> STOP_WORKING = List.of("SUBMITTED", "ACKNOWLEDGED", "OPEN", "PARTIALLY_FILLED");
+    static final List<String> STOP_WORKING = List.of("SUBMITTED", "ACKNOWLEDGED", "OPEN", "PARTIALLY_FILLED");
     /** A strategy EXIT this old with the position still open is not a working exit (they fill or retry within a minute). */
     static final int EXIT_SETTLE_SEC = 120;
     /** An entry intent made this long after its signal is a late join. */
@@ -673,6 +673,16 @@ class LiveBookController {
     }
 
     /**
+     * Whether an account kill switch's reason says the broker holds none of {@code key} while we hold some (the
+     * reconciliation's "KEY: ours N, broker 0"): the position was sold outside the app and is booked, never sold again.
+     * Also read by the exit desk (AdminDeskController), so its quick exits are not offered on such a position.
+     */
+    static boolean soldOutsideApp(String key, Object killReason) {
+        return key != null && killReason != null && String.valueOf(killReason).matches(
+                "(?s).*" + java.util.regex.Pattern.quote(key) + ": ours \\d+, broker 0\\b.*");
+    }
+
+    /**
      * An open position the reconciler found the broker no longer holds ("KEY: ours N, broker 0" in an engaged account
      * kill switch): sold outside the app. The window to price the hand sale from: since its stop was cancelled (else a
      * minute before the kill) until the kill, with the captured bids in it (the trader enters the real fill price).
@@ -681,8 +691,7 @@ class LiveBookController {
         String key = (String) r.get("instrument_key");
         Timestamp kill = null;
         for (Map<String, Object> k : killRows) {
-            if ("ACCOUNT".equals(k.get("scope")) && key != null && String.valueOf(k.get("text")).matches(
-                    "(?s).*" + java.util.regex.Pattern.quote(key) + ": ours \\d+, broker 0\\b.*")) {
+            if ("ACCOUNT".equals(k.get("scope")) && soldOutsideApp(key, k.get("text"))) {
                 kill = (Timestamp) k.get("engaged_at");
             }
         }

@@ -25,9 +25,7 @@ import com.autotrade.account.AccountRole;
 import com.autotrade.account.AccountStore;
 import com.autotrade.account.BrokerAccount;
 import com.autotrade.account.BrokerType;
-import com.autotrade.account.CapitalPolicy;
 import com.autotrade.account.TradeMode;
-import com.autotrade.execution.FollowerRisk;
 
 /**
  * The trader's Overview (user 10 Dec 2026: "should we show the Overview page for trader with LIVE and PAPER trades, right
@@ -65,8 +63,8 @@ class TraderOverviewController {
     private final JdbcTemplate jdbc;
     private final LiveBookController books;
     private final com.autotrade.execution.TradingDay tradingDay;
+    private final AccountDayLimit dayLimit;
     private Clock clock = Clock.system(IST);
-    private static final java.util.Map<String, FollowerRisk> RISKS = new java.util.concurrent.ConcurrentHashMap<>();
     private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(TraderOverviewController.class);
 
     TraderOverviewController(Access access, DataSource dataSource, LiveBookController books) {
@@ -75,6 +73,7 @@ class TraderOverviewController {
         this.jdbc = new JdbcTemplate(dataSource);
         this.books = books;
         this.tradingDay = new com.autotrade.execution.TradingDay(dataSource);
+        this.dayLimit = new AccountDayLimit(dataSource);
     }
 
     /** Tests: a fixed day. */
@@ -132,6 +131,38 @@ class TraderOverviewController {
         body.put("workspaces", memberLimits(tenants, names, out, today));
         body.put("accounts", out);
         return body;
+    }
+
+    /**
+     * Each of the caller's trading accounts' daily loss limit, and nothing else (review 11 Dec 2026: the owner's Overview
+     * read the whole overview, signals and history of every account, once a minute for this one number): the limit
+     * ({@link AccountDayLimit}, the same as the overview's cards and the exit desk's). The page measures it against the day
+     * in the account's book, the same answer as its open positions. One account that cannot be read says so.
+     */
+    @GetMapping("/api/execution/overview/limits")
+    List<Map<String, Object>> limits(@RequestHeader(value = Access.HEADER, required = false) String subject) {
+        Access.User user = access.user(subject);
+        LocalDate today = LocalDate.now(clock);
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (long tenant : user.tenants()) {
+            for (BrokerAccount a : accounts.ofTenant(tenant)) {
+                if (a.role() != AccountRole.FOLLOWER_TRADE) {
+                    continue;
+                }
+                Map<String, Object> m = new LinkedHashMap<>();
+                m.put("id", a.id());
+                try {
+                    AccountDayLimit.Limit limit = dayLimit.limit(a, dayLimit.equity(a, today));
+                    m.put("lossLimit", limit.amount() == null ? null : round(limit.amount()));
+                    m.put("lossLimitFrom", limit.from());
+                } catch (RuntimeException e) {
+                    log.warn("overview limits: account {} could not be read", a.id(), e);
+                    m.put("error", "could not be read just now");
+                }
+                out.add(m);
+            }
+        }
+        return out;
     }
 
     /**
@@ -207,26 +238,14 @@ class TraderOverviewController {
         }
 
         // equity as the account's turn sizes from, and its daily loss limit
-        double equity = CapitalPolicy.equity(a, accounts.capitalMovements(a.id(), today),
-                realisedNetSince(a.id(), a.equityFrom(), today));
+        double equity = dayLimit.equity(a, today);
         out.put("capital", round(equity));
-        Double own = jdbc.queryForObject("select daily_loss_limit::float8 from acct.broker_account where id = ?",
-                Double.class, a.id());
-        FollowerRisk risk = risk(a.riskFile());
-        Double lossLimit = null;
-        String limitFrom = null;
-        if (own != null && own > 0) {
-            lossLimit = own;
-            limitFrom = "account";
-        } else if (risk != null) {
-            double pct = risk.limits().dailyLossPct();
-            lossLimit = equity * pct / 100;
-            limitFrom = String.format("%s %% of capital", trim(pct));
-        }
+        AccountDayLimit.Limit limit = dayLimit.limit(a, equity);
+        Double lossLimit = limit.amount();
         out.put("lossLimit", lossLimit == null ? null : round(lossLimit));
-        out.put("lossLimitFrom", limitFrom);
+        out.put("lossLimitFrom", limit.from());
         // from follower-risk v11 the limit counts open positions and, reached, sells them; before, new entries stop only
-        out.put("limitSellsOpen", risk != null && risk.dailyLossCountsOpen());
+        out.put("limitSellsOpen", limit.sellsOpen());
         if (a.brokerType() != BrokerType.PAPER) {
             out.put("funds", funds(a.id(), today));
         }
@@ -251,7 +270,7 @@ class TraderOverviewController {
         // the account's day as its turn counts it against the limit (FollowerSimulator.dailyLossStop): its trades closed
         // today, whatever their mode, plus each open position at the bid on what is still open (a partial sale of an
         // open position counts once the position closes)
-        double closed = engineClosedNet(a.id(), today), openPnl = 0, atStops = 0, booked = 0;
+        double closed = dayLimit.closedToday(a.id(), today), openPnl = 0, atStops = 0, booked = 0;
         int unprotected = 0, unpriced = 0;
         for (Map<String, Object> b : bookList) {
             booked += num(b.get("bookedOnOpen"));
@@ -459,32 +478,6 @@ class TraderOverviewController {
         return out;
     }
 
-    /** The account's trades closed today as its turn adds them up (FollowerSimulator.realisedNet: every mode). */
-    private double engineClosedNet(long accountId, LocalDate today) {
-        Double net = jdbc.queryForObject("select coalesce(sum(realised_gross - charges), 0) from exec.position "
-                + "where broker_account_id = ? and status = 'CLOSED' and closed_at >= ? and closed_at < ?", Double.class,
-                accountId, start(today), start(today.plusDays(1)));
-        return net == null ? 0 : net;
-    }
-
-    /** A risk file read once (they are versioned: a change is a new file); null when it cannot be read. */
-    private static FollowerRisk risk(String file) {
-        if (file == null) {
-            return null;
-        }
-        FollowerRisk cached = RISKS.get(file);
-        if (cached != null) {
-            return cached;
-        }
-        try {
-            FollowerRisk r = FollowerRisk.load(java.nio.file.Path.of(file));
-            RISKS.put(file, r);
-            return r;
-        } catch (RuntimeException e) {
-            return null;                    // a test account, a moved file: the limit is not known here; the turn reads it
-        }
-    }
-
     private static Double positive(Object v) {
         return v == null || !(((Number) v).doubleValue() > 0) ? null : ((Number) v).doubleValue();
     }
@@ -539,27 +532,12 @@ class TraderOverviewController {
         return f;
     }
 
-    /** The realised net from the equity date up to (not including) today, as the account's turn compounds it. */
-    private double realisedNetSince(long accountId, LocalDate from, LocalDate today) {
-        if (from == null) {
-            return 0;
-        }
-        Double net = jdbc.queryForObject("select coalesce(sum(realised_gross - charges), 0) from exec.position "
-                + "where broker_account_id = ? and status = 'CLOSED' and closed_at >= ? and closed_at < ?", Double.class,
-                accountId, start(from), start(today));
-        return net == null ? 0 : net;
-    }
-
     /**
      * The start of an IST day as an instant: a range on {@code closed_at} itself, so the V83 index (account, closed_at)
      * serves it (a filter on the IST date computed from it cannot); the same days (IST has no daylight saving).
      */
     private static Timestamp start(LocalDate day) {
         return Timestamp.from(day.atStartOfDay(IST).toInstant());
-    }
-
-    private static String trim(double v) {
-        return v == Math.rint(v) ? String.valueOf((long) v) : String.valueOf(v);
     }
 
     private static String ist(Timestamp t) {

@@ -87,9 +87,10 @@ test.describe("desktop", () => {
     await expect(kpis).toContainText("+299.8 % since 7 Oct");            // from 5 L on 7 Oct
     await expect(kpis).toContainText("from its high +0.0 %");           // today is the new high (19.99 L > 19.5 L)
     await expect(kpis).toContainText("NIFTY +1,09,110");
-    await expect(kpis).toContainText("Real money today · 1 LIVE");
-    await expect(kpis).toContainText("−₹3,149");                        // ZERODHA-1: realised −946 + open −2,203.50
-    await expect(kpis).toContainText("₹11,407");                        // its open risk to the stops
+    // real money is the strip under the key numbers, no longer two tiles in them (user 11 Dec 2026)
+    await expect(kpis).not.toContainText("Real money");
+    await expect(kpis).not.toContainText("Open risk");
+    await expect(page.getByTestId("strip-day")).toHaveText("−₹3,149");  // ZERODHA-1: realised −946 + open −2,203.50
     await expect(kpis).toContainText("2 won · 0 lost · 0 open");
 
     await expect(page.getByText(/drawdown · largest -3\.1 % \(2026-11-27\)/)).toBeVisible();    // 19.5 L → 18.9 L
