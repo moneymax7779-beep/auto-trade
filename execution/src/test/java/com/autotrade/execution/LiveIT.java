@@ -1164,6 +1164,75 @@ class LiveIT {
         assertThat(kite.netQuantities()).containsEntry(KITE_SYMBOLS[0], 0L);
     }
 
+    @Test
+    void aHandBuyIsAdoptedOnlyWithTheSwitchOnThenGetsTheBrokerStopAndIsSoldByAFlatten() throws Exception {
+        // fix 2 (V85, user 10 Dec 2026): a hand buy in Kite had no stop and no platform exit; with the account's switch on
+        // it is adopted as a 'hand' position (the kill switch still stops entries), stopped and flattened like ours
+        long group = group();
+        BrokerAccount a = account(group, true, "ma-cross");
+        com.autotrade.zerodha.KiteGateway raw = rawKite();
+        LiveGuard guard = new LiveGuard(raw, FollowerRisk.load(Path.of(V7)).live(), k -> LOT);
+        raw.place(new OrderRequest("HAND2", 3_000_000_000L + 47169, KEYS[1], SYMBOLS[1], "NFO", OrderSide.BUY,
+                OrderType.LIMIT, LOT, 100.5, 0, "HAND2"));                  // bought by hand in Kite (no tag of ours)
+        BrokerReconciler reconciler = new BrokerReconciler(dataSource, costs);
+        String hand = "select count(*) from exec.position where broker_account_id = ? and strategy_id = 'hand'";
+
+        // the switch off (the default): as before, a difference, the kill switch at the second check, nothing adopted
+        assertThat(reconciler.check(a, guard).matched()).isFalse();
+        assertThat(reconciler.check(a, guard).adopted()).isZero();
+        assertThat(new KillSwitches(dataSource).engaged(a, "ma-cross", KEYS[0])).contains("RECONCILIATION");
+        assertThat(jdbc.queryForObject(hand, Integer.class, a.id())).isZero();
+
+        // the switch on: the next check adopts it, and the books match from then on
+        jdbc.update("update acct.broker_account set manage_hand_positions = true where id = ?", a.id());
+        BrokerReconciler.Check adopted = reconciler.check(a, guard);
+        assertThat(adopted.adopted()).isEqualTo(1);
+        assertThat(adopted.matched()).isTrue();
+        Map<String, Object> pos = jdbc.queryForMap("select instrument_key, option_side, quantity_open, average_entry, "
+                + "stop_pct, status from exec.position where broker_account_id = ? and strategy_id = 'hand'", a.id());
+        assertThat(pos).containsEntry("instrument_key", KEYS[1]).containsEntry("option_side", "PE")
+                .containsEntry("quantity_open", (long) LOT).containsEntry("status", "OPEN");
+        assertThat(pos.get("stop_pct")).as("the account's default stop").isNull();
+        assertThat(((Number) pos.get("average_entry")).doubleValue()).isBetween(99.0, 101.0);
+        assertThat(jdbc.queryForObject("select count(*) from exec.audit_log where broker_account_id = ? and action = "
+                + "'HAND_POSITION_ADOPTED'", Integer.class, a.id())).isEqualTo(1);
+        assertThat(new FanOut(dataSource).fanOut(group, DAY)).as("an adopted hand trade is never copied").isZero();
+        assertThat(reconciler.check(a, guard).matched()).isTrue();
+
+        // the next turn places its broker stop; a flatten sells it at the broker
+        FollowerSimulator f = liveFollower(guard);
+        f.run(a, group, DAY);
+        assertThat(jdbc.queryForList("select e.role || ':' || e.order_side from exec.order_execution e join exec.position p "
+                + "on p.entry_trade_intent_id = e.trade_intent_id where p.broker_account_id = ? and p.strategy_id = 'hand'",
+                String.class, a.id())).containsExactly("STOP:SELL");
+        f.flatten(a, DAY, position -> 99.5, "FLATTEN");
+        assertThat(kite.netQuantities()).containsEntry(KITE_SYMBOLS[1], 0L);
+        assertThat(jdbc.queryForObject("select status from exec.position where broker_account_id = ? and strategy_id = "
+                + "'hand'", String.class, a.id())).isEqualTo("CLOSED");
+        assertThat(reconciler.check(a, guard).matched()).isTrue();
+    }
+
+    @Test
+    void aBuyWithOurTagIsNeverAdoptedAsAHandTrade() throws Exception {
+        // fix 2 (V85): the switch on, but the extra holding came from an order tagged ours (a fill of ours not booked yet):
+        // never taken for a hand trade; the difference stands and engages the kill switch as before
+        long group = group();
+        BrokerAccount a = account(group, true, "ma-cross");
+        jdbc.update("update acct.broker_account set manage_hand_positions = true where id = ?", a.id());
+        com.autotrade.zerodha.KiteGateway raw = rawKite();
+        LiveGuard guard = new LiveGuard(raw, FollowerRisk.load(Path.of(V7)).live(), k -> LOT);
+        raw.place(new OrderRequest("F99999E1", 3_000_000_000L + 47170, KEYS[2], SYMBOLS[2], "NFO", OrderSide.BUY,
+                OrderType.LIMIT, LOT, 100.5, 0, "F99999E1"));
+        BrokerReconciler reconciler = new BrokerReconciler(dataSource, costs);
+        reconciler.check(a, guard);
+        assertThat(reconciler.check(a, guard).adopted()).isZero();
+        assertThat(jdbc.queryForObject("select count(*) from exec.position where broker_account_id = ? and strategy_id = "
+                + "'hand'", Integer.class, a.id())).isZero();
+        assertThat(jdbc.queryForObject("select detail->>'why' from exec.audit_log where broker_account_id = ? and action = "
+                + "'HAND_POSITION_NOT_ADOPTED'", String.class, a.id())).startsWith("today's fills that are not ours net 0");
+        assertThat(new KillSwitches(dataSource).engaged(a, "ma-cross", KEYS[0])).contains("RECONCILIATION");
+    }
+
     /** A Kite gateway of its own to the simulator standing for Kite (below any guard). */
     private com.autotrade.zerodha.KiteGateway rawKite() throws java.io.IOException {
         com.autotrade.zerodha.KiteConfig config = new com.autotrade.zerodha.KiteConfig("real-key", kite.baseUri(),

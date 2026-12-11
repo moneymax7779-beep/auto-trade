@@ -598,6 +598,14 @@ public final class ExecutionLoop implements AutoCloseable {
                         } else {
                             check = c.matched() ? "" : ", RECONCILIATION " + c.differences();
                             reconcileSucceeded(account, Instant.now());     // read; a difference is the reconciler's kill
+                            if (c.adopted() > 0) {
+                                // fix 2 (V85): adopted hand positions get their broker stop on this turn
+                                FollowerSimulator existing = simulators.get(account.id());
+                                if (existing != null) {
+                                    existing.recheckProtection(account.id());
+                                }
+                                check += ", HAND POSITIONS ADOPTED " + c.adopted();
+                            }
                         }
                     } catch (BrokerException e) {
                         reconcileFailed(account, e);

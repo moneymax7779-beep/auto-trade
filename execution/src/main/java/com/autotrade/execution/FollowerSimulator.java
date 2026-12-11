@@ -1116,6 +1116,11 @@ public final class FollowerSimulator {
      * the position meanwhile, and it never undoes the entry.
      */
     private void lineStop(Day day, Pending p, long positionId, String positionSide) {
+        lineStop(day, p, positionId, positionSide, false);
+    }
+
+    /** {@code tightenOnly}: a RESTOP's index stop never moves farther from the index (fix 1, 10 Dec 2026). */
+    private void lineStop(Day day, Pending p, long positionId, String positionSide, boolean tightenOnly) {
         if (manual(p) && p.indexStop() > 0) {
             manualLines(day, p, positionId, positionSide);
             return;
@@ -1124,8 +1129,12 @@ public final class FollowerSimulator {
             return;
         }
         try {
-            spotStops.setStop(day.account.id(), positionId, p.underlying(), positionSide, p.indexStop(),
-                    Double.isNaN(p.chartLineId()) ? null : (long) p.chartLineId(), "chart-line");
+            boolean set = spotStops.setStop(day.account.id(), positionId, p.underlying(), positionSide, p.indexStop(),
+                    Double.isNaN(p.chartLineId()) ? null : (long) p.chartLineId(), "chart-line", tightenOnly);
+            if (!set && tightenOnly) {
+                log.info("account {} ({}): {} {} index stop {} not moved (never widened, or selling now)", day.account.id(),
+                        day.account.displayName(), p.strategyId(), p.symbol(), p.indexStop());
+            }
         } catch (RuntimeException e) {
             log.warn("account {} ({}): the chart line's index stop of position {} not written: {}", day.account.id(),
                     day.account.displayName(), positionId, e.toString());
@@ -1409,7 +1418,9 @@ public final class FollowerSimulator {
             return notFilled(day, p, fill);
         }
         long positionId = ((Number) position.get("id")).longValue();
-        addToPosition(day, p, positionId, held, ((Number) position.get("average_entry")).doubleValue(), fill);
+        double averageBefore = ((Number) position.get("average_entry")).doubleValue();
+        addToPosition(day, p, positionId, held, averageBefore, fill);
+        holdTriggerOnAdd(day, p, positionId, averageBefore, position.get("stop_pct"));
         protect(day, p, positionId);                                   // the stop re-sized to the new quantity
         reconcileIfUnknown(day, p, fill);
         return done(p, fill.quantity());
@@ -2123,6 +2134,55 @@ public final class FollowerSimulator {
                 Double.isNaN(stopPct) ? null : stopPct);
         lineStop(day, p, id, side);                // V60: every chart-line position gets its line's index stop (review)
         return id;
+    }
+
+    /**
+     * Fix 1 (10 Dec 2026, "a stop is never widened"): the broker stop is average x (1 - stop_pct), so an add filled below
+     * the average would pull the trigger down. The stop_pct is re-set so the trigger stays where it rested; an add above
+     * the average raises it (tighter), as before.
+     */
+    private void holdTriggerOnAdd(Day day, Pending p, long positionId, double averageBefore, Object stopPct) {
+        double pct = restingStopPct(stopPct);
+        double averageAfter = jdbc.queryForObject("select average_entry from exec.position where id = ?", Double.class,
+                positionId);
+        double kept = stopPctKeepingTrigger(averageBefore, pct, averageAfter);
+        if (kept != pct && !Double.isNaN(kept)) {
+            jdbc.update("update exec.position set stop_pct = ? where id = ?", kept, positionId);
+            log.info("account {} ({}): {} {} add below the average ({} -> {}): stop {} % -> {} % keeps its trigger {}",
+                    day.account.id(), day.account.displayName(), p.strategyId(), p.symbol(), averageBefore, averageAfter,
+                    pct, kept, averageBefore * (1 - pct / 100));
+        }
+    }
+
+    /**
+     * The stop % that keeps the trigger {@code averageBefore x (1 - pct)} once the average is {@code averageAfter}: the same
+     * pct when the average did not fall (or nothing is known), else the smaller pct with the same trigger. An average at or
+     * under the old trigger (the add filled through the stop) keeps the pct: the stop is then already due.
+     */
+    static double stopPctKeepingTrigger(double averageBefore, double pct, double averageAfter) {
+        if (!(pct > 0) || !(averageBefore > 0) || !(averageAfter > 0) || averageAfter >= averageBefore) {
+            return pct;
+        }
+        double trigger = averageBefore * (1 - pct / 100);
+        return averageAfter > trigger ? 100 * (1 - trigger / averageAfter) : pct;
+    }
+
+    /** True when stop % {@code asked} sits further below the entry than {@code resting} (NaN resting: nothing to compare). */
+    static boolean looser(double asked, double resting) {
+        return !Double.isNaN(resting) && asked > resting + 1e-9;
+    }
+
+    /** The stop % resting on a position: its own, else the risk file's default (NaN when neither is known). */
+    private double restingStopPct(Object stopPct) {
+        if (stopPct != null) {
+            return ((Number) stopPct).doubleValue();
+        }
+        return risk.orders() != null ? risk.orders().defaultStopPct() : Double.NaN;
+    }
+
+    /** A LIVE chart line: its owner can loosen its stop only by confirming LIVE again (ChartLineController, D2). */
+    private static boolean ownerConfirmedLine(Pending p) {
+        return ChartLineStore.STRATEGY.equals(p.strategyId()) && p.lineLive();
     }
 
     private void addToPosition(Day day, Pending p, long positionId, long held, double average, FollowerVenue.Fill fill) {
@@ -2991,6 +3051,12 @@ public final class FollowerSimulator {
      * stop_pct becomes the decision's (of this account's own entry price) and its resting broker stop follows it
      * ({@link FollowerVenue#protect}: the broker's modify where it can, else cancel and place again). Holding nothing:
      * skipped. A position the decision's stop would already have sold is left to its stop and the exits.
+     * <p>
+     * User 10 Dec 2026 (firefighting audit, fix 1: "a stop is never widened"): a RESTOP only tightens. A stop % above the
+     * one resting, or an index stop farther from the index, is refused and the old stop kept ({@code STOP_WIDER}). The one
+     * exception is a LIVE chart line, whose owner can move its stop away from the entry only by confirming LIVE again
+     * (ChartLineController, D2): that is the owner's explicit decision, and a looser stop it sets is written to the
+     * audit ({@code STOP_LOOSENED_BY_OWNER}).
      */
     private String restop(Day day, Pending p) {
         Map<String, Object> pos = openPosition(day.account.id(), p.strategyId(), p.underlying(), null);
@@ -3007,7 +3073,13 @@ public final class FollowerSimulator {
                     + ", the RESTOP is for " + p.symbol());
         }
         long positionId = ((Number) pos.get("id")).longValue();
-        lineStop(day, p, positionId, (String) pos.get("option_side"));                // V60: the index stop moves first
+        boolean ownerMayLoosen = ownerConfirmedLine(p);
+        double resting = restingStopPct(pos.get("stop_pct"));
+        if (!ownerMayLoosen && looser(p.stopPct(), resting)) {
+            return skip(p, "STOP_WIDER", String.format(java.util.Locale.ROOT, "a stop is never widened: %.2f %% asked, "
+                    + "%.2f %% rests; the old stop (and index stop) kept", p.stopPct(), resting));
+        }
+        lineStop(day, p, positionId, (String) pos.get("option_side"), !ownerMayLoosen);   // V60: the index stop moves first
         double average = ((Number) pos.get("average_entry")).doubleValue();
         double moved = p.stopPct();
         FollowerRisk.Pool pool = risk.pool();
@@ -3040,6 +3112,13 @@ public final class FollowerSimulator {
                     + "the bid %.2f: the old stop is kept", trigger, bid));
         }
         Object oldPct = pos.get("stop_pct");
+        if (looser(moved, resting)) {                                 // only a LIVE line's owner gets here (above)
+            log.warn("account {} ({}): {} {} stop LOOSENED {} % -> {} % by the LIVE line's owner (re-confirmed LIVE)",
+                    day.account.id(), day.account.displayName(), p.strategyId(), p.symbol(), resting, moved);
+            kills.audit(day.account, "execution", "STOP_LOOSENED_BY_OWNER", Map.of("position", positionId, "symbol",
+                    p.symbol(), "strategy", p.strategyId(), "from_pct", resting, "to_pct", moved, "chart_line_id",
+                    Double.isNaN(p.chartLineId()) ? "none" : (Object) (long) p.chartLineId()));
+        }
         jdbc.update("update exec.position set stop_pct = ? where id = ?", moved, positionId);
         String outcome = restopProtect(day, p, positionId, oldPct);
         log.info("account {} ({}): {} {} stop moved to {} % below entry (RESTOP): {}", day.account.id(),
