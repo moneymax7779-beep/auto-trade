@@ -259,6 +259,16 @@ class TraderOverviewIT {
         // the stranger sees only their own
         List<Map<String, Object>> theirs = (List<Map<String, Object>>) api.overview("ov-stranger", 30).get("accounts");
         assertThat(theirs).extracting(a -> a.get("name")).containsExactly("NOT-MINE");
+
+        // review 11 Dec 2026: the light read the owner's Overview polls for the loss limits: the same numbers, own accounts only
+        List<Map<String, Object>> limits = api.limits("ov-trader");
+        assertThat(limits).extracting(a -> a.get("id")).as("the trading accounts, not the signal source")
+                .containsExactlyInAnyOrder(zerodha, paper);
+        assertThat(limits).filteredOn(a -> a.get("id").equals(zerodha)).singleElement().satisfies(a -> assertThat(a)
+                .containsEntry("lossLimit", 10_000.0).containsEntry("lossLimitFrom", "account"));
+        assertThat(limits).filteredOn(a -> a.get("id").equals(paper)).singleElement().satisfies(a -> assertThat(a)
+                .containsEntry("lossLimit", Math.round(100_000 * pct) / 100.0));
+        assertThat(api.limits("ov-stranger")).extracting(a -> a.get("id")).doesNotContain(zerodha, paper);
     }
 
     /**

@@ -74,6 +74,15 @@ async function mock(page: Page, init: Partial<State> = {}): Promise<State> {
 
 const exits = (s: State) => s.posts.filter((x) => x.url.endsWith("/exit"));
 
+/**
+ * The Overview's open positions are one row per contract since 11 Dec 2026 (both accounts hold this one): ▸ shows each
+ * account's row with its own buttons; a row's answer is one word, the full text is in the page's exit log.
+ */
+async function accountRows(page: Page) {
+  await page.getByRole("button", { name: "Show the 2 accounts holding NIFTY 24650 CE" }).click();
+}
+const logLine = (page: Page, re: RegExp) => page.getByTestId("exit-log").getByRole("listitem").filter({ hasText: re });
+
 /** The browser's own time of the next click or tap (Playwright's actionability waits before it are not the app's). */
 async function clickClock(page: Page) {
   await page.evaluate(() => {
@@ -93,6 +102,7 @@ test.describe("desktop", () => {
   test("a position row's % buttons sell on the click, whole lots, no sheet and no preview", async ({ page }) => {
     const s = await mock(page);
     await page.goto("/live");
+    await accountRows(page);
     const row = page.getByTestId("quick-exit-87");
     // 6 lots: 25 % = 1, 50 % = 3, 75 % = 4, 100 % = all
     for (const [pct, lots] of [[25, "1 lot"], [50, "3 lots"], [75, "4 lots"]] as const) {
@@ -112,8 +122,9 @@ test.describe("desktop", () => {
       body: { confirm: "EXIT", quantity: 195, reason: null } });
     expect(String(exits(s)[0].body.key)).toMatch(/.{8,}/);
     expect(s.gets.filter((g) => g.endsWith("/exit-preview"))).toEqual([]);        // nothing asked before the sale
-    await expect(row.getByRole("status")).toContainText("sent to the broker ✓");  // from the server's ack
-    await expect(row.getByRole("status")).toContainText("195 sold at 140.40");    // then the fill
+    await expect(row.getByRole("status")).toHaveText(/sent ✓|done ✓/);           // from the server's ack
+    await expect(row.getByRole("status")).toHaveText("done ✓");                   // then the fill
+    await expect(logLine(page, /ZERODHA-1/)).toContainText("195 sold at 140.40");
     await page.screenshot({ path: "e2e-out/instant-exit-sent.png" });
 
     await row.getByRole("button", { name: /^Exit 25 %/ }).click();               // a second click: a new sale, a new key
@@ -127,68 +138,76 @@ test.describe("desktop", () => {
     await page.clock.install();
     const s = await mock(page, { queued: true });
     await page.goto("/live");
+    await accountRows(page);
     const row = page.getByTestId("quick-exit-87");
     await row.getByRole("button", { name: /^Exit 50 %/ }).click();
     await expect.poll(() => exits(s).length).toBe(1);
-    await expect(row.getByRole("status")).toContainText("queued: waiting for ZERODHA-1's lane");
+    await expect(row.getByRole("status")).toHaveText("queued…");
+    await expect(logLine(page, /ZERODHA-1/)).toContainText("queued: waiting for ZERODHA-1's lane");
     const follows = () => s.gets.filter((g) => g === "/api/execution/exits/q-87").length;
     // review 6 Dec 2026: a minute is not enough (the lane waits up to 120 s): still following, still "queued" at 2 min
     for (let t = 0; t < 120; t += 10) await page.clock.runFor(10_000);
     await expect.poll(follows).toBeGreaterThan(0);
-    await expect(row.getByRole("status")).toContainText("queued");
-    await expect(row.getByRole("status")).not.toContainText("check the position before doing anything else");
+    await expect(row.getByRole("status")).toHaveText("queued…");
+    await expect(logLine(page, /ZERODHA-1/)).not.toContainText("check the position before doing anything else");
     const at2min = follows();
     await page.clock.runFor(5_000);
     await expect.poll(follows).toBeGreaterThan(at2min);                          // still asking after 2 min
     for (let t = 0; t < 40; t += 10) await page.clock.runFor(10_000);
-    await expect(row.getByRole("status")).toContainText("no final answer yet: check the position before doing anything else");
+    await expect(row.getByRole("status")).toHaveText("CHECK");
+    await expect(logLine(page, /ZERODHA-1/)).toContainText("no final answer yet: check the position before doing anything else");
   });
 
   test("a double click on one share sends one sale; 100 % sends no quantity and a member gets the default reason", async ({ page }) => {
     const s = await mock(page, { ackMs: 300 });
     await page.goto("/live");
+    await accountRows(page);
     const row = page.getByTestId("quick-exit-210");
     await expect(row.getByRole("button", { name: /^Exit 50 %/ })).toBeVisible();   // 2 lots: 50 % = 1 lot (25 % is under 1)
     await expect(row.getByRole("button", { name: /^Exit 25 %/ })).toHaveCount(0);
     await row.getByRole("button", { name: /^Exit 100 %/ }).dblclick();
-    await expect(row.getByText("Sending…")).toBeVisible();
+    await expect(row.getByRole("button", { name: /^Exit 100 %/ })).toBeDisabled();   // sending: no second sale
     await expect.poll(() => exits(s).filter((x) => x.url.includes("/210/")).length).toBe(1);
     await page.waitForTimeout(500);
     expect(exits(s).filter((x) => x.url.includes("/210/"))).toHaveLength(1);
     expect(exits(s)[0].body).toMatchObject({ confirm: "EXIT", quantity: null, reason: "exited by the admin" });
   });
 
-  test("the all-accounts bar sells a share in every account on one click, each showing its own ack", async ({ page }) => {
+  test("the contract's row sells a share in every account on one click, each with its own ack in the log", async ({ page }) => {
     const s = await mock(page);
     await page.goto("/live");
-    const bar = page.getByRole("group", { name: "Exit NIFTY 24650 CE in all 2 accounts" });
+    const bar = page.getByRole("group", { name: "Exit NIFTY 24650 CE in every account now" });
     const clickedAt = await clickClock(page);
-    await bar.getByRole("button", { name: "Exit 50 % of NIFTY 24650 CE in all 2 accounts now" }).click();
+    await bar.getByRole("button", { name: /^Exit 50 % of NIFTY 24650 CE in every account now/ }).click();
     await expect.poll(() => exits(s).length).toBe(2);
     const clicked = await clickedAt();
     expect(Math.max(...exits(s).map((x) => x.at)) - clicked).toBeLessThan(250);     // both sent at once
     const q = Object.fromEntries(exits(s).map((x) => [x.url, x.body.quantity]));
     expect(q).toEqual({ "/api/execution/accounts/1/positions/87/exit": 195, "/api/execution/accounts/21/positions/210/exit": 65 });
     expect(exits(s)[0].body.key).not.toEqual(exits(s)[1].body.key);
-    await expect(page.getByText(/ZERODHA-1: .*195 sold at 140\.40/)).toBeVisible();
-    await expect(page.getByText(/KOTAK-21: .*65 sold at 140\.40/)).toBeVisible();
+    await expect(logLine(page, /ZERODHA-1/)).toContainText("195 sold at 140.40");
+    await expect(logLine(page, /KOTAK-21/)).toContainText("65 sold at 140.40");
     await page.screenshot({ path: "e2e-out/instant-exit-bar.png" });
   });
 
-  test("the bar's 25 % leaves a 2-lot account open; a refusal says NOT SOLD, an unknown outcome says check first", async ({ page }) => {
+  test("the contract's 25 % leaves a 2-lot account open; a refusal says NOT SOLD, an unknown outcome says check first", async ({ page }) => {
     let s = await mock(page);
     await page.goto("/live");
-    await page.getByRole("button", { name: "Exit 25 % of NIFTY 24650 CE in all 2 accounts now" }).click();
+    // 25 % of 6 lots is 1; of 2 lots it is under one lot: KOTAK-21 keeps its position (the button counts 1 lot in all)
+    await page.getByRole("button", { name: "Exit 25 % of NIFTY 24650 CE in every account now (1 lot)" }).click();
     await expect.poll(() => exits(s).length).toBe(1);
     expect(exits(s)[0]).toMatchObject({ url: "/api/execution/accounts/1/positions/87/exit", body: { quantity: 65 } });
-    await expect(page.getByText("KOTAK-21: stays (under 1 lot)")).toBeVisible();
-    for (const [status, text] of [[409, "KOTAK-21: NOT SOLD"], [502, "KOTAK-21: UNKNOWN, check the position before retrying"]] as const) {
+    await page.waitForTimeout(400);
+    expect(exits(s)).toHaveLength(1);
+    for (const [status, text, word] of [[409, "NOT SOLD", "NOT SOLD"], [502, "UNKNOWN, check the position before retrying", "CHECK"]] as const) {
       await page.unrouteAll({ behavior: "ignoreErrors" });
       s = await mock(page, { fail21: status });
       await page.goto("/live");
-      await page.getByRole("button", { name: "Exit 50 % of NIFTY 24650 CE in all 2 accounts now" }).click();
-      await expect(page.getByText(text, { exact: false })).toBeVisible();
-      await expect(page.getByText(/ZERODHA-1: .*sold at 140\.40/)).toBeVisible();
+      await page.getByRole("button", { name: /^Exit 50 % of NIFTY 24650 CE in every account now/ }).click();
+      await expect(logLine(page, /KOTAK-21/)).toContainText(text);
+      await expect(logLine(page, /ZERODHA-1/)).toContainText("sold at 140.40");
+      // the row's one word is the worst answer among the accounts
+      await expect(page.getByTestId("blotter-group-NIFTY 24650 CE 18 NOV 26").getByRole("status")).toHaveText(word);
     }
   });
 });

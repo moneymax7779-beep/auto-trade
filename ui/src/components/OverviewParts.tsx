@@ -1,7 +1,7 @@
 import { useQueries, useQuery } from "@tanstack/react-query";
 import { type ReactNode, useState } from "react";
 import { Link } from "react-router";
-import { get, parseSide, rupees, type Equity, type ExecutionAccount, type LiveBook, type PositionRow, type Status, type StrategyView } from "../api";
+import { get, parseSide, rupees, type Equity, type ExecutionAccount, type PositionRow, type Status, type StrategyView } from "../api";
 import { bookQuery } from "./LiveBookPanel";
 import { filled, resultPct, tradeGroups } from "./LivePositions";
 import { useDayContext } from "./DayContextPanels";
@@ -121,7 +121,6 @@ export function useLiveBooks() {
 }
 
 export function KpiRow({ s, equity }: { s: Status; equity?: Equity }) {
-  const { live, books } = useLiveBooks();
   const positions = [...(s.openPositions ?? []), ...(s.closedPositions ?? [])];
   const byIndex = ORDER.map((u) => ({ u, net: positions.filter((p) => p.underlying === u).reduce((a, p) => a + p.net, 0) }))
     .filter((x) => positions.some((p) => p.underlying === x.u));
@@ -137,28 +136,17 @@ export function KpiRow({ s, equity }: { s: Status; equity?: Equity }) {
   const high = equity ? Math.max(equity.startingCapital, ...(equity.days ?? []).map((d) => d.equityAfter), now ?? 0) : null;
   const fromStart = equity && now != null ? (now / equity.startingCapital - 1) * 100 : null;
   const fromHigh = high && now != null ? (now / high - 1) * 100 : null;
-  // real money only: a LIVE account's book; for one switched out of LIVE today, the part it entered with a LIVE intent
-  // (closed) and its book's open positions while it still holds LIVE ones
-  const realPart = (a: ExecutionAccount, b: LiveBook["summary"]) => a.mode === "LIVE" ? b.realisedToday + b.openPnl
-    : (a.today?.liveNet ?? 0) + ((a.today?.liveOpen ?? 0) > 0 ? b.openPnl : 0);
-  const holdsReal = (a: ExecutionAccount) => a.mode === "LIVE" || (a.today?.liveOpen ?? 0) > 0;
-  const realToday = books.reduce((a, b) => a + (b.book ? realPart(b.account, b.book.summary) : 0), 0);
-  const realKnown = books.length > 0 && books.every((b) => b.book);
-  const realRisk = books.reduce((a, b) => a + (b.book && holdsReal(b.account) ? b.book.summary.atRisk : 0), 0);
-  const realOpen = books.reduce((a, b) => a + (b.book && holdsReal(b.account) ? b.book.open.length : 0), 0);
   const limit = s.dailyLossLimit ?? equity?.dailyLossLimit;
   const used = limit ? (Math.max(0, -(s.dayPnl ?? 0)) / limit) * 100 : null;
   return (
-    <section aria-label="Key numbers" className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 xl:grid-cols-6">
+    // the live set's numbers only: real money is the strip under this row (user 11 Dec 2026: its two tiles here repeated
+    // it, "Real money today" with a different count and "Open risk" beside the strip's "If every stop fills")
+    <section aria-label="Key numbers" className="grid grid-cols-2 gap-2.5 xl:grid-cols-4">
       <Kpi label={`Equity · ${equity?.account ?? "live set"}`} value={now != null ? rupees(now) : "–"}
         sub={<><span className={fromStart == null ? "" : fromStart < 0 ? "text-down" : "text-up"}>{signedPct(fromStart)}</span>{equity?.equityFrom ? ` since ${shortDate(equity.equityFrom)}` : ""}
           {" · "}from its high <span className={fromHigh != null && fromHigh < -0.05 ? "text-down" : ""}>{signedPct(fromHigh)}</span></>} />
       <Kpi label={own ? "Day P&L · live set (net)" : `Day P&L · ${s.mode === "PAPER_REPLAY" ? "replay" : s.account ?? "session"} (net)`} value={<Pnl value={s.dayPnl ?? 0} />}
         sub={byIndex.length ? byIndex.map((x) => `${x.u} ${x.net >= 0 ? "+" : "−"}${rupees(Math.abs(x.net)).slice(1)}`).join(" · ") : "no trades yet"} />
-      <Kpi label={`Real money today · ${live.length} LIVE`} value={live.length === 0 ? "–" : realKnown ? <Pnl value={realToday} /> : "…"}
-        sub={live.length ? live.map((a) => a.name).join(" · ") : "no LIVE account"} />
-      <Kpi label="Open risk · real money (to the stops)" value={live.length === 0 ? "–" : rupees(realRisk)}
-        sub={`${realOpen} real position${realOpen === 1 ? "" : "s"} · ${openTrades.length} open in the ${replay ? "replay" : "session"}`} />
       {/* a replay's own figures say so (review 2 Dec 2026: they sat unlabelled beside the live set's equity) */}
       <Kpi label={`Daily loss limit used${replay ? " · replay" : ""}`} value={used != null ? `${used.toFixed(0)} %` : "–"} bar={used} barTone={used != null && used >= 75 ? "bg-down" : "bg-warn"}
         sub={limit ? `of ${rupees(limit)}${(s.dayPnl ?? 0) < 0 ? ` · lost ${rupees(-(s.dayPnl ?? 0))}` : ""}` : undefined} />
@@ -346,7 +334,7 @@ export function BooksTable() {
           </tbody>
         </table>
       </div>
-      <p className="mt-2 text-xs text-muted">Each real-money book, with its Exit, is right below.</p>
+      <p className="mt-2 text-xs text-muted">Each real-money book's open positions, with their exits, are in the table at the top.</p>
     </Panel>
   );
 }

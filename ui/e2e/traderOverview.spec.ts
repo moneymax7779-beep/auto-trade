@@ -145,6 +145,40 @@ test.describe("desktop", () => {
     expect(errors).toEqual([]);
   });
 
+  // 11 Dec 2026: a 100 % sale closes the row on the next refresh; its answer is kept at the foot of the page, reached from
+  // the "Today" title line, and nothing appears above the positions (a row never moves under the finger)
+  test("a one-click exit is logged to its fill after its row has gone, without moving the rows", async ({ page }) => {
+    await mock(page, [LIVE_ACCOUNT, PAPER_ACCOUNT]);
+    const posts: { url: string; body: Record<string, unknown> }[] = [];
+    const json = (body: unknown) => ({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
+    // routes added later answer first: the sale, its fill, and the Overview without the sold position
+    await page.route("**/api/execution/accounts/41/positions/901/exit", async (route) => {
+      posts.push({ url: new URL(route.request().url()).pathname, body: route.request().postDataJSON() });
+      return route.fulfill(json({ result: ["65 sold at 110.00"], state: "SENT", exitId: "e901" }));
+    });
+    await page.route("**/api/execution/exits/e901", (route) => route.fulfill(json({ result: ["filled at 110.00"], state: "DONE" })));
+    await page.route("**/api/execution/overview*", (route) => route.fulfill(json({ day: "2026-12-10", days: 30, workspaces: [],
+      accounts: [posts.length > 0 ? { ...LIVE_ACCOUNT, books: [{ ...LIVE_ACCOUNT.books[0], open: [] }] } : LIVE_ACCOUNT, PAPER_ACCOUNT] })));
+    await page.goto("/overview");
+    const card = page.getByRole("region", { name: "Account Ravi Zerodha" });
+    const before = await card.boundingBox();
+    await card.getByRole("button", { name: /^Exit 100 % of NIFTY 25600/ }).click();
+    await expect.poll(() => posts.length).toBe(1);
+    expect(posts[0].body).toMatchObject({ confirm: "EXIT", quantity: null });
+    // the row is gone (sold), its answer is not
+    await expect(card.getByRole("button", { name: /^Exit 100 % of NIFTY 25600/ })).toHaveCount(0);
+    const log = page.getByTestId("exit-log");
+    await expect(log).toContainText("Ravi Zerodha");
+    await expect(log).toContainText("NIFTY 25600 CE 16 DEC 26 · 100 % (1 lot)");
+    await expect(log).toContainText("filled at 110.00");
+    await expect(page.getByRole("link", { name: "1 one-click exit ↓" })).toBeVisible();
+    // the account card did not move down: nothing was put above it
+    expect((await card.boundingBox())!.y).toBe(before!.y);
+    await page.screenshot({ path: "e2e-out/trader_overview_exit_log.png", fullPage: true });
+    await page.getByRole("button", { name: "Clear finished" }).click();
+    await expect(log).toHaveCount(0);
+  });
+
   test("no account yet: says how to start", async ({ page }) => {
     await mock(page, []);
     await page.goto("/overview");

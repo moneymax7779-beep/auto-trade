@@ -4,7 +4,8 @@ import { get, postJson, type ExecutionAccount, type ExitPreview, type LiveBook, 
 import { PositionTarget, targetActive } from "./PositionTarget";
 import { SpotTarget } from "./SpotTarget";
 import { ErrorNote } from "./ui";
-import { followExit, lotShares, QuickExitButtons, sendExit, type ExitView } from "./QuickExit";
+import { ExitLog, ExitLogLink, lotShares, QuickExitButtons, useExitLog } from "./QuickExit";
+import { type BlotterRow, ContractBlotter, type DayAccount, RiskAlerts, RiskStrip, usePhone } from "./ContractBlotter";
 
 export { lotShares };
 
@@ -112,116 +113,101 @@ const lotsText = (qty: number, lot: number | null) =>
 
 // ------------------------------------------------------------------------------------------------- LIVE accounts
 
+/**
+ * Every LIVE account's open positions in one view (user 11 Dec 2026, option A: "I feel in over view page, showing the open
+ * positions that layout seems little big ... as a owner I can see and understand quickly"): the day in real money, the
+ * day if every stop fills, rupees per index point and the account nearest its daily loss limit; one row per contract
+ * across the accounts (ContractBlotter: its % buttons sell that share in every account at once, as the bar "Exit X in all
+ * accounts" did; ▸ the accounts, each with its own buttons; ⋯ the position's other controls); then one compact panel per
+ * account for its kill switches and its closed trades. Nothing renders while no account is LIVE.
+ */
 export function LiveBooks() {
   const accounts = useQuery({ queryKey: ["exec-accounts"], queryFn: () => get<ExecutionAccount[]>("/api/execution/accounts"),
     refetchInterval: 30_000 });
   const live = (accounts.data ?? []).filter((a) => a.mode === "LIVE");
   if (live.length === 0) return null;
-  return <>
-    <ExitEverywhere accounts={live} />
-    {live.map((a) => <LiveBookPanel key={a.id} accountId={a.id} />)}
-  </>;
+  return <LiveBlotter accounts={live} />;
+}
+
+/**
+ * Each account's daily loss limit (/api/execution/overview/limits: the Overview cards' and the exit desk's numbers), read
+ * every 15 s. The day it is measured against comes from the account's book, the same answer as its open positions, so a
+ * fill moves a position from open to booked in one step and the day never jumps in between.
+ */
+interface LimitAccount { id: number; lossLimit?: number | null; error?: string }
+
+function LiveBlotter({ accounts }: { accounts: ExecutionAccount[] }) {
+  const books = useQueries({ queries: accounts.map((a) => bookQuery(a.id)) });
+  const limits = useQuery({ queryKey: ["live-limits"], queryFn: () => get<LimitAccount[]>("/api/execution/overview/limits"),
+    refetchInterval: 15_000, retry: false });
+  const { log, onLog, clear } = useExitLog();
+  const phone = usePhone();
+  // the accounts whose open positions are in the table: their panels below are compact; any other (a mirror, a paper
+  // book) keeps its full panel, so no open position is hidden (review 11 Dec 2026)
+  const inTable = new Set<number>();
+  const rows: BlotterRow[] = [];
+  const days: DayAccount[] = [];
+  const byKey = new Map<string, { accountId: number; p: LiveOpenPosition; b: LiveBook }>();
+  books.forEach((q, i) => {
+    const b = q.data, a = accounts[i];
+    if (!b || b.mirrorOf || b.bookMode === "PAPER") return;
+    inTable.add(a.id);
+    // an answer without the list (an older worker, a refusal) only leaves the limit unknown: it never breaks the page
+    const day = (Array.isArray(limits.data) ? limits.data : []).find((x) => x.id === a.id && !x.error);
+    days.push({ accountId: a.id, account: b.account || a.name, closedToday: b.summary.realisedToday, lossLimit: day?.lossLimit ?? null });
+    const may = b.canAct || b.canStop;
+    for (const p of b.open) {
+      if (p.id <= 0 || p.quantity <= 0) continue;
+      const key = `${a.id}:${p.id}`;
+      byKey.set(key, { accountId: a.id, p, b });
+      rows.push({ key, accountId: a.id, positionId: p.id, account: b.account || a.name, mode: "LIVE", symbol: p.symbol,
+        underlying: p.underlying, strategy: p.strategy, quantity: p.quantity, lotSize: p.lotSize, entry: p.entry, bid: p.bid,
+        pnl: p.pnl ?? null, stop: p.stop, stopWorking: p.stopWorking,
+        atStop: p.stopWorking && p.stop != null ? (Math.min(p.stop, p.bid ?? p.stop) - p.entry) * p.quantity : -p.entry * p.quantity,
+        perPoint: p.perPoint ?? null, target: targetActive(p.manualTarget) ? p.manualTarget!.price : null, opened: p.opened,
+        loggedIn: null,
+        blocked: !may ? "view only" : p.notAtBroker ? "not at the broker: book it (⋯)" : null,
+        reason: b.reasonRequired ? ADMIN_DEFAULT_REASON : null,
+        // the old card's warnings, on the row (review 11 Dec 2026: the table had dropped them)
+        flag: p.strategyExitedAt ? `Not managed by its strategy: ${p.strategy} exited this contract at ${p.strategyExitedAt.slice(11, 19)}; `
+          + `nothing will close it except your exit${b.squareOff ? ` or the ${b.squareOff} square-off` : " or the square-off"}.`
+          : p.lateJoin ? `Late join: signal at ${p.lateJoin.signalAt.slice(11, 19)}, bought at ${p.lateJoin.joinedAt.slice(11, 19)} at the signal's price.`
+          : null });
+    }
+  });
+  const loading = books.some((q) => q.isPending);
+  const error = books.find((q) => q.error)?.error;
+  return (
+    <section className="space-y-2" aria-label="Real money: open positions">
+      {error && <ErrorNote error={error} />}
+      <RiskStrip rows={rows} accounts={days} label="Real money" />
+      <RiskAlerts rows={rows} accounts={days} />
+      <section className="min-w-0 rounded-lg border border-rose-200 bg-panel shadow-sm">
+        <header className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-4 py-2.5">
+          <h2 className="flex items-center gap-2 text-sm font-semibold">
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-rose-300 bg-rose-50 px-2 py-0.5 text-[11px] font-bold text-rose-700">
+              <span className="h-1.5 w-1.5 rounded-full bg-current" />LIVE</span>
+            Open positions · {rows.length} in {new Set(rows.map((r) => r.accountId)).size} account{new Set(rows.map((r) => r.accountId)).size === 1 ? "" : "s"}</h2>
+          <span className="flex items-center gap-3 text-xs text-muted"><ExitLogLink log={log} />
+            worst first · ▸ the accounts · ⋯ lots, target, spot exit, sold in the broker app</span>
+        </header>
+        {loading && rows.length === 0 ? <p className="px-4 py-3 text-sm text-muted">Loading…</p> : (
+          <ContractBlotter rows={rows} phone={phone}
+            onLog={(r, c) => onLog({ account: r.account, symbol: r.symbol, mode: "LIVE" }, c)}
+            detail={(r) => { const x = byKey.get(r.key);
+              if (!x) return null;
+              return <PositionActions accountId={x.accountId} p={x.p} paper={false} reasonRequired={x.b.reasonRequired} noQuick
+                canTarget={x.b.canAct && !x.b.mirrorOf && !x.b.reasonRequired} />; }} />
+        )}
+      </section>
+      <ExitLog log={log} onClear={clear} />
+      {accounts.map((a) => <LiveBookPanel key={a.id} accountId={a.id} compact={inTable.has(a.id)} />)}
+    </section>
+  );
 }
 
 /** What an admin exit of a member's position tells the member when the admin typed no reason (user 3 Dec 2026). */
 export const ADMIN_DEFAULT_REASON = "exited by the admin";
-
-
-interface EverywhereRow { accountId: number; account: string; positionId: number; quantity: number; lotSize: number | null;
-  bid: number | null; needsReason: boolean }
-
-/**
- * One contract out of every LIVE account at once (user 3 Dec 2026: "I want zero lag"; user 6 Dec 2026: "the exit button
- * should immediately trigger the broker exit", still slow on 4 Dec). One click on a share (25 / 50 / 75 / 100 % of each
- * account's lots, whole lots, an account under 1 lot keeps its position) sends every account's sale at the same moment,
- * each through the per-position Exit (its own key, the account's stop cancelled first, sold at the broker); each
- * account's line shows the broker's acceptance as soon as it comes, then the fill. No kill switch is engaged, the
- * accounts keep trading. Uses the books the panels below already poll (no extra requests until a sale).
- */
-function ExitEverywhere({ accounts }: { accounts: ExecutionAccount[] }) {
-  const client = useQueryClient();
-  const books = useQueries({ queries: accounts.map((a) => bookQuery(a.id)) });
-  const [sending, setSending] = useState<string | null>(null);
-  const [results, setResults] = useState<Record<string, Record<string, ExitView>>>({});
-  const bySymbol = new Map<string, EverywhereRow[]>();
-  books.forEach((q, i) => {
-    const b = q.data;
-    if (!b || b.mirrorOf || b.bookMode === "PAPER" || !(b.canAct || b.canStop)) return;
-    for (const p of b.open) {
-      if (p.id <= 0 || p.quantity <= 0 || p.notAtBroker) continue;
-      const rows = bySymbol.get(p.symbol) ?? [];
-      rows.push({ accountId: accounts[i].id, account: b.account || accounts[i].name, positionId: p.id, quantity: p.quantity,
-        lotSize: p.lotSize, bid: p.bid, needsReason: b.reasonRequired === true });
-      bySymbol.set(p.symbol, rows);
-    }
-  });
-  const symbols = [...bySymbol.entries()].filter(([, rows]) => rows.length >= 2);
-  if (symbols.length === 0 && Object.keys(results).length === 0) return null;
-  /** whole lots of a share of one account's position; null: all of it; 0: under 1 lot (stays open) */
-  const lotsFor = (r: EverywhereRow, pct: number): number | null => {
-    if (pct >= 100) return null;
-    if (!r.lotSize) return 0;                             // lot size unknown: only all of it
-    const held = Math.round(r.quantity / r.lotSize);
-    const n = Math.floor(held * pct / 100);
-    return n >= held ? null : n;
-  };
-  const show = (symbol: string, account: string, v: ExitView) =>
-    setResults((prev) => ({ ...prev, [symbol]: { ...(prev[symbol] ?? {}), [account]: v } }));
-  const sell = async (symbol: string, all: EverywhereRow[], pct: number) => {
-    setSending(symbol);
-    setResults((prev) => ({ ...prev, [symbol]: {} }));
-    const rows = all.filter((r) => lotsFor(r, pct) !== 0);   // a share under 1 lot leaves that account's position open
-    all.filter((r) => lotsFor(r, pct) === 0).forEach((r) => show(symbol, r.account, { phase: "done", text: "stays (under 1 lot)" }));
-    await Promise.all(rows.map(async (r) => {
-      const n = lotsFor(r, pct);
-      show(symbol, r.account, { phase: "sending", text: "sending…" });
-      const { answer, view } = await sendExit(r.accountId, r.positionId, n == null ? null : n * r.lotSize!,
-        r.needsReason ? ADMIN_DEFAULT_REASON : null);
-      show(symbol, r.account, view);
-      if (answer?.exitId && (answer.state === "SENT" || answer.state === "QUEUED")) {
-        void followExit(answer.exitId, (v) => show(symbol, r.account, v), () => false);
-      }
-    }));
-    setSending(null);
-    accounts.forEach((a) => client.invalidateQueries({ queryKey: ["live-book", a.id] }));
-  };
-  const tone = (p: ExitView["phase"]) => p === "refused" || p === "unknown" ? "font-semibold text-rose-800"
-    : p === "sent" || p === "done" ? "font-semibold text-emerald-800" : "text-rose-900";
-  return (
-    <div className="space-y-2 rounded-md border border-rose-300 bg-rose-50 px-3 py-2 text-sm">
-      {symbols.map(([symbol, rows]) => {
-        const name = contract(symbol).name;
-        return (
-          <div key={symbol} className="flex flex-wrap items-center gap-2">
-            <span className="font-semibold text-rose-900">Exit {name} in all {rows.length} accounts now:</span>
-            <span className="flex gap-1" role="group" aria-label={`Exit ${name} in all ${rows.length} accounts`}>
-              {[25, 50, 75, 100].map((v) => {
-                const total = rows.reduce((t, r) => { const n = lotsFor(r, v); return t + (n == null ? r.quantity : n * (r.lotSize ?? 0)); }, 0);
-                return (
-                  <button key={v} type="button" disabled={sending != null || total === 0}
-                    aria-label={`Exit ${v} % of ${name} in all ${rows.length} accounts now`}
-                    title={rows.map((r) => { const n = lotsFor(r, v); return n === 0 ? `${r.account} stays (under 1 lot)`
-                      : `${r.account} ${(n == null ? r.quantity : n * r.lotSize!).toLocaleString("en-IN")}`; }).join(" · ")}
-                    onClick={() => void sell(symbol, rows, v)}
-                    className={`rounded-md border px-3 py-1.5 text-sm font-semibold disabled:opacity-50 ${v === 100
-                      ? "border-rose-600 bg-rose-600 text-white hover:bg-rose-700" : "border-rose-500 bg-white text-rose-700 hover:bg-rose-100"}`}>
-                    {sending === symbol ? "…" : `${v} %`}</button>);
-              })}
-            </span>
-            {rows[0].bid != null && <span className="text-xs text-rose-900">bid {px(rows[0].bid)}</span>}
-          </div>
-        );
-      })}
-      {Object.entries(results).filter(([, byAccount]) => Object.keys(byAccount).length > 0).map(([symbol, byAccount]) => (
-        <div key={`r-${symbol}`} className="text-xs text-rose-900">
-          <b>{contract(symbol).name}:</b> {Object.entries(byAccount).map(([account, v], i) => (
-            <span key={account}>{i > 0 ? " | " : ""}<span className={tone(v.phase)}>{account}: {v.text}</span></span>))}
-          <button className="ml-2 underline" onClick={() => setResults((prev) => { const n = { ...prev }; delete n[symbol]; return n; })}>dismiss</button>
-        </div>
-      ))}
-    </div>
-  );
-}
 
 /** The query the book panels and the Today page's totals share (one request per account and poll). */
 export const bookQuery = (accountId: number) => ({ queryKey: ["live-book", accountId],
@@ -261,7 +247,9 @@ export async function withMirrorOpen(b: LiveBook): Promise<LiveBook> {
 export const bookHasToday = (b: LiveBook) => b.open.length > 0 || b.closed.some((c) => c.closed.startsWith(istToday()));
 
 /** One account's positions; {@code hideEmpty}: nothing when it has no open position and no trade today. */
-export function LiveBookPanel({ accountId, hideEmpty }: { accountId: number; hideEmpty?: boolean }) {
+export function LiveBookPanel({ accountId, hideEmpty, compact }: { accountId: number; hideEmpty?: boolean;
+  /** the Overview (11 Dec 2026): its open positions are in the table above; here its kill switches, totals and closed trades */
+  compact?: boolean }) {
   const book = useQuery(bookQuery(accountId));
   if (book.error) return <ErrorNote error={book.error} />;
   if (!book.data) return null;
@@ -308,7 +296,7 @@ export function LiveBookPanel({ accountId, hideEmpty }: { accountId: number; hid
     <PositionsPanel title={<>{paper ? "Paper positions" : "Auto-trade positions"} · {b.account}</>} badge={paper ? "PAPER" : "LIVE"}
       note={b.mirrorOf ? `paper money: shows ${b.mirrorOf}'s trades, the same as ${b.mirrorOf}` : paper ? "paper money: no broker order" : "only trades auto-trade placed"}
       banner={b.killSwitches.length > 0 ? <KillBanner accountId={accountId} kills={b.killSwitches} /> : null}
-      totals={totals} open={open} closed={closed} weekly
+      totals={totals} open={open} closed={closed} weekly compact={compact}
       footnote={`prices from the own capture · refreshed every 5 s · P&L at the bid${b.squareOff ? ` · square-off ${b.squareOff}` : ""}`} />
   );
 }
@@ -349,8 +337,10 @@ const istNow = () => new Date(Date.now() + 330 * 60_000).toISOString().slice(0, 
  * - Book hand exit: it was sold outside the app (in Kite): our record closes as MANUAL at the price and time the trader
  *   enters; nothing is sent to the broker. Opened by itself when the reconciler found the broker holds none of it.
  */
-function PositionActions({ accountId, p, paper, reasonRequired, canTarget }: { accountId: number; p: LiveOpenPosition;
+function PositionActions({ accountId, p, paper, reasonRequired, canTarget, noQuick }: { accountId: number; p: LiveOpenPosition;
   paper?: boolean;
+  /** the % buttons are elsewhere (the Overview's table, 11 Dec 2026): only the other controls */
+  noQuick?: boolean;
   /** admin exit desk (20 Nov 2026): SUPPORT exiting a member's position gives a reason (the member is told) */
   reasonRequired?: boolean;
   /** may set the manual first target (24 Nov 2026): a role that may act, never on a mirror */
@@ -418,7 +408,7 @@ function PositionActions({ accountId, p, paper, reasonRequired, canTarget }: { a
           {" "}Book the sale at your fill price from Kite → Orders → Trades; then release the kill switch above.
         </div>
       )}
-      {mode === "idle" && !hint && (
+      {mode === "idle" && !hint && !noQuick && (
         // user 6 Dec 2026: each share sells on the click (no sheet, no preview, no typed word; an optional reason)
         <QuickExitButtons accountId={accountId} positionId={p.id} symbol={p.symbol} quantity={p.quantity} lotSize={p.lotSize}
           reasonDefault={reasonRequired ? ADMIN_DEFAULT_REASON : null} askReason={reasonRequired === true} />
@@ -589,16 +579,21 @@ export function PaperPositions({ account, date, openRows, closedRows }: {
 
 // ------------------------------------------------------------------------------------------------- the panel
 
-function PositionsPanel({ title, badge, note, banner, totals, open, closed, weekly, footnote }: {
+function PositionsPanel({ title, badge, note, banner, totals, open, closed, weekly, footnote, compact }: {
   title: ReactNode; badge: "LIVE" | "PAPER"; note: string; banner?: ReactNode; totals: TotalView[]; open: OpenView[];
   closed: ClosedView[]; weekly?: boolean; footnote: string;
+  /** one line of totals, no open cards (they are in the table above), closed trades on a click */
+  compact?: boolean;
 }) {
-  const [tab, setTab] = useState<Tab>(weekly ? "open" : "today");
+  const [tab, setTab] = useState<Tab>(compact ? "open" : weekly ? "open" : "today");
   const today = istToday();
   const closedToday = weekly ? closed.filter((c) => c.closed.startsWith(today)) : closed;
   const shown = tab === "week" ? closed : tab === "today" ? closedToday : [];
   const tabs: [Tab, string][] = weekly
-    ? [["open", `Open ${open.length}`], ["today", `Today ${open.length + closedToday.length}`], ["week", `This week ${open.length + closed.length}`]]
+    ? compact
+      // compact: the open positions are in the table above; a click shows the closed trades, a second click hides them
+      ? [["today", `Closed today ${closedToday.length}`], ["week", `This week ${closed.length}`]]
+      : [["open", `Open ${open.length}`], ["today", `Today ${open.length + closedToday.length}`], ["week", `This week ${open.length + closed.length}`]]
     : [["open", `Open ${open.length}`], ["today", `Today ${open.length + closed.length}`]];
   const badgeCls = badge === "LIVE" ? "border-rose-300 bg-rose-50 text-rose-700" : "border-amber-300 bg-amber-50 text-amber-700";
   return (
@@ -612,15 +607,20 @@ function PositionsPanel({ title, badge, note, banner, totals, open, closed, week
         </h2>
         <div className="inline-flex overflow-hidden rounded-md border border-line text-sm">
           {tabs.map(([k, label]) => (
-            <button key={k} onClick={() => setTab(k)}
-              className={`px-3 py-1.5 ${tab === k ? "bg-panel-2 font-medium" : "text-muted hover:text-text"}`}>{label}</button>
+            <button key={k} type="button" onClick={() => setTab(compact && tab === k ? "open" : k)} aria-pressed={compact ? tab === k : undefined}
+              className={`whitespace-nowrap ${compact ? "px-2.5 py-1 text-xs" : "px-3 py-1.5"} ${tab === k ? "bg-panel-2 font-medium" : "text-muted hover:text-text"}`}>{label}</button>
           ))}
         </div>
       </header>
 
       {banner && <div className="border-b border-line bg-rose-50 px-4 py-2 text-sm text-rose-800">{banner}</div>}
 
-      <div className="flex flex-wrap items-end gap-x-10 gap-y-3 border-b border-line px-4 py-3">
+      {compact ? (
+        <div className="num flex flex-wrap gap-x-5 gap-y-1 px-4 py-2 text-sm">
+          {totals.map((t) => <span key={t.label}><span className="font-sans text-xs text-muted">{t.label}</span>{" "}
+            <b className={t.cls ?? ""}>{t.value}</b></span>)}
+        </div>
+      ) : <div className="flex flex-wrap items-end gap-x-10 gap-y-3 border-b border-line px-4 py-3">
         {totals.map((t) => (
           <div key={t.label}>
             <div className="text-xs text-muted">{t.label}</div>
@@ -629,13 +629,13 @@ function PositionsPanel({ title, badge, note, banner, totals, open, closed, week
           </div>
         ))}
         <div className="ml-auto max-w-56 text-right text-xs text-muted">{footnote}</div>
-      </div>
+      </div>}
 
-      <div className="px-4 pt-3">
+      {!compact && <div className="px-4 pt-3">
         <div className="mb-2 text-xs font-semibold uppercase tracking-wider text-muted">Open</div>
         {open.length === 0 ? <p className="pb-3 text-sm text-muted">Flat: no open position.</p>
           : open.map((p) => <OpenCard key={p.key} p={p} />)}
-      </div>
+      </div>}
 
       {tab !== "open" && (
         <div className="pt-2">

@@ -1,11 +1,13 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ADMIN_DEFAULT_REASON } from "../components/LiveBookPanel";
 import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
-import { get, postJson, type BatchResult, type DeskOpenPositions, type DeskPosition, type DeskScope,
+import { get, postJson, type BatchResult, type DeskDayAccount, type DeskOpenPositions, type DeskPosition, type DeskScope,
   type EngineSessionPositions, type ExecMe, type GlobalLiveTarget, type PositionRow, type TargetBatchResult } from "../api";
 import { PositionTarget, targetActive, targetPct, targetPrice } from "../components/PositionTarget";
+import { type ExitClick, ExitLog, ExitLogLink, QuickExitButtons, useExitLog } from "../components/QuickExit";
 import { Big, Card, ErrorLine, Freshness, istTime, ModeBadge, Sheet, signed, tone } from "../mobile/common";
 import { ExitSheet, shareChoices } from "../mobile/PositionsScreen";
+import { type BlotterRow, ContractBlotter, type DayAccount, RiskAlerts, RiskStrip, usePhone } from "../components/ContractBlotter";
 
 /**
  * The platform admin's exit desk (user 20 Nov 2026: "As a admin user, I should be able to manually exit open positions
@@ -21,13 +23,36 @@ import { ExitSheet, shareChoices } from "../mobile/PositionsScreen";
  * ½, ¼) or a number of lots, in whole lots, through the same exits. A LIVE exit is confirmed in words naming the account,
  * the quantity and LIVE.
  *
+ * One-click exits (11 Dec 2026, user: "eventually everything exit related has to be done from Open Positions page"): each
+ * position sells 25 / 50 / 75 / 100 % of its lots on one click, as the Overview's open positions do (QuickExitButtons: whole
+ * lots rounded down, its own key per click, no sheet, no preview, no typed word, an optional reason; the admin's default
+ * reason on a member's account), shown only where the server says the exit can sell (canExit, exitable: not a position
+ * the broker no longer holds, not an entry of the other book than the account's route, not one under reconciliation).
+ * "Lots…" beside them keeps the sheet for any number of lots. One reason, at the top, goes with every one-click exit on a
+ * member's account (empty: the admin's default); each click is logged at the top with its answer and its fill, also after
+ * its row has gone (a 100 % sale closes it). Phone widths get 44 px buttons.
+ *
  * The first target (25 Nov 2026, user: "first safe target like we have for Open positions in overview for LIVE ... Members
  * too with reason, also admin for global ... all LIVE all workspaces"): each position shows and sets its first target as
  * the Overview does (a reason on a member's account: the members are told, it is marked as the admin's); "First target"
  * sets one % on every position of the book shown (or the selected ones), or removes it, in one confirmation.
+ *
+ * By contract (11 Dec 2026, user: "By contract default ... go with A"): the owner's view, the default. Over the book, the
+ * day in money, the day if every stop fills, rupees per index point and the account nearest its daily loss limit (the
+ * Overview's numbers: closed today + open at the bid, the account's own limit or its risk file's %), and an alert only
+ * when an account needs the owner; under it one row per contract across every account (ContractBlotter): ▸ opens the
+ * accounts, the contract's % buttons sell that share in every reachable account at once, each account's row sells its own;
+ * ⋯ on an account's row opens Lots…, the first target, why an exit cannot send, and the account's Exit all / Flatten.
+ * "By account" keeps the page as it was (one card per account).
  */
 
 const SCOPE_KEY = "exit-desk-scope";
+const VIEW_KEY = "exit-desk-view";
+type DeskView = "CONTRACT" | "ACCOUNT";
+function readView(): DeskView {
+  try { if (window.localStorage.getItem(VIEW_KEY) === "ACCOUNT") return "ACCOUNT"; } catch { /* storage blocked */ }
+  return "CONTRACT";                               // the owner's view (11 Dec 2026)
+}
 const SCOPES: { value: DeskScope; label: string }[] = [{ value: "LIVE", label: "LIVE" }, { value: "PAPER", label: "PAPER" },
   { value: "BOTH", label: "Both" }];
 /** How a book reads on the buttons and in the confirm step. */
@@ -53,6 +78,10 @@ const newKey = () => (typeof crypto !== "undefined" && "randomUUID" in crypto ? 
 const rowKey = (p: { accountId: number; positionId: number }) => `${p.accountId}:${p.positionId}`;
 const isGone = (e: unknown) => e instanceof Error && /^404[ :]/.test(e.message);   // get: "404 why for path"
 
+
+/** What the one-click exits need from the page: their reason, the phone size, the log and the lots sheet. */
+interface ExitCtx { phone: boolean; reason: string; onLog: (r: DeskPosition, c: ExitClick) => void; onLots: (r: DeskPosition) => void }
+
 export function AdminPositionsPage() {
   const me = useQuery({ queryKey: ["exec-me"], queryFn: () => get<ExecMe>("/api/execution/me"), staleTime: 30_000,
     retry: false });
@@ -73,6 +102,20 @@ export function AdminPositionsPage() {
   const [exiting, setExiting] = useState<DeskPosition | null>(null);
   const [flatten, setFlatten] = useState<{ accountId: number; account: string; mode: string; open: number } | null>(null);
   const [targeting, setTargeting] = useState<{ rows: DeskPosition[]; title: string; scope: DeskScope } | null>(null);
+  const phone = usePhone();
+  const [exitReason, setExitReason] = useState("");
+  const { log, onLog, clear: clearLog } = useExitLog();
+  const exitCtx: ExitCtx = { phone, reason: exitReason, onLog, onLots: setExiting };
+  // the reason box, once a member's position shows it, stays for the visit: nothing above the rows appears or goes as
+  // positions sell, so a row never moves under the finger (a tap meant for one position's exit landing on another's)
+  const [askReason, setAskReason] = useState(false);
+  const [view, setViewState] = useState<DeskView>(readView);
+  const setView = (v: DeskView) => {
+    setViewState(v);
+    try { window.localStorage.setItem(VIEW_KEY, v); } catch { /* the choice lasts for this page only */ }
+  };
+  const wantsReason = (desk.data?.positions ?? []).some((r) => canSell(r) && needsReason(r));
+  useEffect(() => { if (wantsReason) setAskReason(true); }, [wantsReason]);
 
   if (me.data && !me.data.admin) {
     return <p className="text-sm text-muted">The exit desk is the platform admin's.</p>;
@@ -96,12 +139,19 @@ export function AdminPositionsPage() {
     return next;
   });
   return (
-    <div className="mx-auto flex max-w-6xl flex-col gap-3">
+    <div className={`mx-auto flex flex-col gap-3 ${view === "CONTRACT" ? "max-w-[1480px]" : "max-w-6xl"}`}>
       <div className="flex flex-wrap items-baseline justify-between gap-2">
         <h1 className="text-xl font-semibold">Open positions</h1>
-        <Freshness at={desk.dataUpdatedAt} />
+        <div className="flex items-baseline gap-3">
+          {/* the log is at the foot of the page: a card appearing above the rows would move them under the finger */}
+          <ExitLogLink log={log} />
+          <Freshness at={desk.dataUpdatedAt} />
+        </div>
       </div>
       <ErrorLine error={me.error ?? desk.error} />
+      {/* the owner's numbers first (11 Dec 2026): real money unless the paper book alone is chosen */}
+      {desk.data && <BookRisk book={scope === "PAPER" ? "PAPER" : "LIVE"} rows={scope === "PAPER" ? paper : live}
+        accounts={desk.data.accounts ?? []} reason={exitReason} />}
       {me.data?.admin === true && <GlobalTargetPanel onChanged={() => void desk.refetch()} />}
       <div className="flex flex-wrap items-center gap-2">
         <span className="text-sm font-semibold">Book</span>
@@ -116,6 +166,12 @@ export function AdminPositionsPage() {
                 {o.label}{desk.data ? ` (${n})` : ""}</button>
             );
           })}
+        </div>
+        <div role="radiogroup" aria-label="Show positions" className="flex overflow-hidden rounded-lg border border-line">
+          {(["CONTRACT", "ACCOUNT"] as DeskView[]).map((v) => (
+            <button key={v} type="button" role="radio" aria-checked={view === v} onClick={() => setView(v)}
+              className={`min-h-11 px-3 text-sm font-semibold ${view === v ? "bg-text text-white" : "bg-panel text-muted"} ${v === "ACCOUNT" ? "border-l border-line" : ""}`}>
+              By {v === "CONTRACT" ? "contract" : "account"}</button>))}
         </div>
         <span className="text-xs text-muted">{scope === "BOTH" ? "Exits act on real money and paper." : scope === "LIVE"
           ? "Exits act on real money only: the paper book and the engine are not touched."
@@ -136,20 +192,38 @@ export function AdminPositionsPage() {
           {chosen.length > 0 && <Big onClick={() => setSelected(new Set())}>Clear selection</Big>}
         </div>
       )}
+      {askReason && (
+        <label className="flex flex-col gap-1 text-xs text-muted sm:flex-row sm:items-center sm:gap-2">
+          <span className="font-semibold text-text">Reason for one-click exits on members&apos; accounts <span className="font-normal text-muted">(each member is told)</span></span>
+          <input value={exitReason} maxLength={300} onChange={(e) => setExitReason(e.target.value)}
+            aria-label="Reason for one-click exits on members' accounts (optional)"
+            placeholder={`optional (empty: "${ADMIN_DEFAULT_REASON}")`}
+            className="min-h-11 w-full rounded-lg border border-line bg-bg px-3 text-base text-text sm:min-h-9 sm:max-w-md sm:text-sm" />
+        </label>
+      )}
       {hidden > 0 && <p className="text-sm font-semibold text-warn">{scope === "PAPER" ? "LIVE" : "PAPER"} book: {hidden} open
         position{hidden === 1 ? "" : "s"} not shown (choose {scope === "PAPER" ? "LIVE" : "PAPER"} or Both to see and exit them).</p>}
-      {inBook(scope, "LIVE") && <Group title="LIVE" onTargetChanged={() => desk.refetch()} rows={live} selected={selected} toggle={toggle} onExit={setExiting}
+      {view === "CONTRACT" && (["LIVE", "PAPER"] as const).filter((b) => inBook(scope, b)).map((b) => (
+        <ContractBook key={b} book={b} rows={b === "LIVE" ? live : paper} ctx={exitCtx}
+          loading={desk.isPending} selected={selected} toggle={toggle} staleSec={desk.data?.staleQuoteSec ?? 10}
+          onTargetChanged={() => desk.refetch()} bothBooks={bothBooks}
+          onExitAccount={(accountRows) => setBatch({ rows: accountRows, title: `Exit all in ${accountRows[0].account} · ${b}`,
+            kill: false, scope: b })}
+          onFlatten={(r, n) => setFlatten({ accountId: r.accountId, account: r.account, mode: r.mode, open: n })} />
+      ))}
+      {view === "ACCOUNT" && inBook(scope, "LIVE") && <Group title="LIVE" onTargetChanged={() => desk.refetch()} rows={live} selected={selected} toggle={toggle}
         onExitAccount={(accountRows) => setBatch({ rows: accountRows, title: `Exit all in ${accountRows[0].account} · LIVE`,
           kill: false, scope: "LIVE" })}
         onFlatten={(r, n) => setFlatten({ accountId: r.accountId, account: r.account, mode: r.mode, open: n })}
-        bothBooks={bothBooks} staleSec={desk.data?.staleQuoteSec ?? 10} loading={desk.isPending} />}
-      {inBook(scope, "PAPER") && <Group title="PAPER" onTargetChanged={() => desk.refetch()} rows={paper} selected={selected} toggle={toggle} onExit={setExiting}
+        bothBooks={bothBooks} staleSec={desk.data?.staleQuoteSec ?? 10} loading={desk.isPending} exitCtx={exitCtx} />}
+      {view === "ACCOUNT" && inBook(scope, "PAPER") && <Group title="PAPER" onTargetChanged={() => desk.refetch()} rows={paper} selected={selected} toggle={toggle}
         onExitAccount={(accountRows) => setBatch({ rows: accountRows, title: `Exit all in ${accountRows[0].account} · PAPER`,
           kill: false, scope: "PAPER" })}
         onFlatten={(r, n) => setFlatten({ accountId: r.accountId, account: r.account, mode: r.mode, open: n })}
-        bothBooks={bothBooks} staleSec={desk.data?.staleQuoteSec ?? 10} loading={desk.isPending} />}
+        bothBooks={bothBooks} staleSec={desk.data?.staleQuoteSec ?? 10} loading={desk.isPending} exitCtx={exitCtx} />}
       <EngineGroup sessions={engineSessions} all={engine.data} scope={scope} error={engine.error} followers={allRows}
         onExit={(session, p) => setEngineExit({ session, p })} onResumed={() => engine.refetch()} />
+      <ExitLog log={log} onClear={clearLog} />
       {scope !== "LIVE" && desk.data && desk.data.mirrors.length > 0 && (
         <Card>
           <h2 className="mb-1 text-sm font-semibold">Mirror accounts</h2>
@@ -180,9 +254,125 @@ export function AdminPositionsPage() {
   );
 }
 
-function Group({ title, rows, selected, toggle, onExit, onExitAccount, onFlatten, bothBooks, staleSec, loading, onTargetChanged }: {
+/** A desk position as the blotter shows it. */
+function blotterRow(r: DeskPosition, reason: string): BlotterRow {
+  return {
+    key: rowKey(r), accountId: r.accountId, positionId: r.positionId, account: r.account, who: r.tenant, mode: r.mode,
+    symbol: r.symbol, underlying: r.underlying, strategy: r.strategy, quantity: r.quantity, lotSize: r.lotSize,
+    entry: r.entry, bid: r.bid, pnl: r.pnl, stop: r.stop, stopWorking: r.stopWorking ?? false,
+    atStop: r.atStop ?? -r.entry * r.quantity, perPoint: r.perPoint ?? null,
+    target: targetActive(r.manualTarget ?? undefined) ? r.manualTarget!.price : null,
+    opened: r.opened, loggedIn: r.loggedIn, blocked: blockedWord(r),
+    reason: needsReason(r) ? reason.trim() || ADMIN_DEFAULT_REASON : null,
+  };
+}
+
+/** Why a row's buttons cannot send, in a word (⋯ says it in full); null when they may. */
+function blockedWord(r: DeskPosition): string | null {
+  if (r.canExit === false) return "not yours to exit";
+  if (r.notAtBroker) return "not at the broker: book by hand";
+  if (r.exitable === false) return r.status && r.status !== "OPEN" ? "reconcile first" : "route changed: book by hand";
+  return null;
+}
+
+/**
+ * One book by contract (11 Dec 2026): its strip, its alerts, and its positions one row per contract. {@code accounts}: the
+ * desk's day of each account; the book adds up the accounts holding its positions and, for LIVE, every LIVE account (a
+ * flat one's booked day still counts).
+ */
+function ContractBook({ book, rows, ctx, loading, selected, toggle, staleSec, onTargetChanged, bothBooks,
+  onExitAccount, onFlatten }: { book: "LIVE" | "PAPER"; rows: DeskPosition[]; ctx: ExitCtx;
+  loading: boolean; selected: Set<string>; toggle: (r: DeskPosition) => void; staleSec: number; onTargetChanged: () => void;
+  bothBooks: Set<number>; onExitAccount: (rows: DeskPosition[]) => void; onFlatten: (r: DeskPosition, open: number) => void }) {
+  const byKey = new Map(rows.map((r) => [rowKey(r), r]));
+  const brows = rows.map((r) => blotterRow(r, ctx.reason));
+  const held = new Set(rows.map((r) => r.accountId));
+  return (
+    <section className="flex flex-col gap-2" aria-label={`${book} by contract`}>
+      <Card className={`p-0! ${book === "LIVE" ? "border-down/40" : ""}`}>
+        <div className="flex flex-wrap items-baseline justify-between gap-2 border-b border-line px-3 py-2">
+          <h2 className="flex items-center gap-2 text-base font-semibold"><ModeBadge mode={book} /> {book === "LIVE" ? "Real money"
+            : "Paper"} · {rows.length} open in {held.size} account{held.size === 1 ? "" : "s"}</h2>
+          <span className="text-xs text-muted">worst first · ▸ the accounts · ⋯ Lots…, first target, the account</span>
+        </div>
+        {loading ? <p className="px-3 py-2 text-sm text-muted">Loading…</p> : (
+          <ContractBlotter rows={brows} phone={ctx.phone} showWho
+            onLog={(b, c) => { const r = byKey.get(b.key); if (r) ctx.onLog(r, c); }}
+            selection={{ has: (b) => selected.has(b.key), toggle: (b) => { const r = byKey.get(b.key); if (r) toggle(r); } }}
+            detail={(b) => { const r = byKey.get(b.key);
+              if (!r) return null;
+              const acct = rows.filter((x) => x.accountId === r.accountId);
+              return <RowMore r={r} ctx={ctx} staleSec={staleSec} onTargetChanged={onTargetChanged} acctOpen={acct.length}
+                bothBooks={bothBooks.has(r.accountId)} onExitAccount={() => onExitAccount(acct)} onFlatten={() => onFlatten(r, acct.length)} />; }} />
+        )}
+      </Card>
+    </section>
+  );
+}
+
+/**
+ * A book's strip and alerts, at the top of the page (11 Dec 2026): the accounts holding its positions and, for LIVE,
+ * every LIVE account (a flat one's booked day still counts).
+ */
+function BookRisk({ book, rows, accounts, reason }: { book: "LIVE" | "PAPER"; rows: DeskPosition[]; accounts: DeskDayAccount[];
+  reason: string }) {
+  const brows = rows.map((r) => blotterRow(r, reason));
+  const held = new Set(rows.map((r) => r.accountId));
+  const days: DayAccount[] = accounts.filter((a) => held.has(a.accountId)
+    || (book === "LIVE" && a.mode === "LIVE" && a.broker !== "PAPER")).map((a) => ({ accountId: a.accountId,
+    account: a.account, who: a.tenant, closedToday: a.closedToday ?? null, lossLimit: a.lossLimit ?? null }));
+  const unread = accounts.filter((a) => a.error && held.has(a.accountId));
+  return (
+    <>
+      <RiskStrip rows={brows} accounts={days} label={book === "LIVE" ? "Real money" : "Paper"} />
+      {unread.length > 0 && <p className="text-xs text-warn">Day not readable now for {unread.map((a) => a.account).join(", ")}: the
+        strip leaves its booked trades out.</p>}
+      <RiskAlerts rows={brows} accounts={days} />
+    </>
+  );
+}
+
+/** What ⋯ opens under a position: why it cannot send, Lots…, its first target, its quote and stop, and its account. */
+function RowMore({ r, ctx, staleSec, onTargetChanged, acctOpen, bothBooks, onExitAccount, onFlatten }: { r: DeskPosition;
+  ctx: ExitCtx; staleSec: number; onTargetChanged: () => void; acctOpen: number; bothBooks: boolean; onExitAccount: () => void;
+  onFlatten: () => void }) {
+  const down = r.loggedIn === false;
+  const btn = `${ctx.phone ? "min-h-11" : "min-h-9"} rounded-lg border px-3 text-xs font-semibold`;
+  return (
+    <div className="flex flex-col gap-2 text-sm" data-testid={`row-more-${r.positionId}`}>
+      {canSell(r) ? <div className="flex flex-wrap items-center gap-2">
+        <button type="button" onClick={() => ctx.onLots(r)} aria-label={`Exit a number of lots of ${r.symbol}`}
+          className={`${btn} border-line text-muted`}>Lots…</button>
+        <span className="text-xs text-muted">sell a number of lots of your choosing</span></div>
+        : <ExitActions r={r} ctx={ctx} />}
+      <PositionTarget accountId={r.accountId} live={r.mode === "LIVE"} reasonRequired={r.targetNeedsReason}
+        account={`${r.account} (${r.tenant})`} onChanged={onTargetChanged} phone={ctx.phone}
+        p={{ id: r.positionId, entry: r.entry, bid: r.bid, quantity: r.quantity, lotSize: r.lotSize,
+          manualTarget: r.manualTarget ?? undefined }} />
+      <div className="num text-xs text-muted">{r.strategy}{r.source ? ` · from ${r.source}` : ""} · {r.quantity} qty · since {istTime(r.opened)}
+        {" · "}bid {r.bid != null ? r.bid.toFixed(2) : "–"}{r.ask != null ? ` / ask ${r.ask.toFixed(2)}` : ""} ·{" "}
+        <span className={r.quoteStale ? "font-semibold text-down" : ""}>{r.quoteAgeSec == null ? "no quote in 10 min"
+          : `quote ${r.quoteAgeSec} s old${r.quoteStale ? ` (> ${staleSec} s)` : ""}`}</span>
+        {r.stop != null && <> · stop {r.stop.toFixed(2)}{r.stopStatus ? ` (${r.stopStatus.toLowerCase()})` : ""}</>}</div>
+      <div className="flex flex-wrap items-center gap-2 border-t border-line pt-2 text-xs">
+        <span><b>{r.account}</b> <span className="text-muted">· {r.tenant} · {r.broker}{r.brokerApp ? ` (${r.brokerApp})` : ""}</span>
+          {r.loggedIn != null && <span className={`ml-2 font-semibold ${down ? "text-down" : "text-up"}`}>
+            {down ? `not logged in${r.connection ? ` (${r.connection})` : ""}` : "logged in"}</span>}
+          <span className={`ml-2 ${r.consent.given ? "text-up" : "text-muted"}`}>{r.consent.given
+            ? `consent given ${istTime(r.consent.at)} by ${r.consent.by}` : "no standing consent"}</span></span>
+        <button type="button" className={`${btn} border-down text-down`} onClick={onExitAccount}>
+          Exit all in this account ({acctOpen})</button>
+        <button type="button" className={`${btn} border-down bg-down/10 text-down disabled:opacity-40`} disabled={bothBooks}
+          title={bothBooks ? "This account also holds positions of the other book: Flatten would sell those too" : undefined}
+          onClick={onFlatten}>Flatten…</button>
+      </div>
+    </div>
+  );
+}
+
+function Group({ title, rows, selected, toggle, onExitAccount, onFlatten, bothBooks, staleSec, loading, onTargetChanged, exitCtx }: {
   title: "LIVE" | "PAPER"; rows: DeskPosition[]; selected: Set<string>; toggle: (r: DeskPosition) => void;
-  onExit: (r: DeskPosition) => void; onExitAccount: (rows: DeskPosition[]) => void;
+  onExitAccount: (rows: DeskPosition[]) => void; exitCtx: ExitCtx;
   onFlatten: (r: DeskPosition, open: number) => void;
   /** accounts holding positions of both books: Flatten sells every one of them, so it is not offered from one book */
   bothBooks: Set<number>; staleSec: number; loading: boolean; onTargetChanged: () => void;
@@ -228,7 +418,7 @@ function Group({ title, rows, selected, toggle, onExit, onExitAccount, onFlatten
                 </div>
                 <ul className="divide-y divide-line">
                   {acct.map((r) => <Row key={rowKey(r)} r={r} checked={selected.has(rowKey(r))} toggle={() => toggle(r)}
-                    onExit={() => onExit(r)} staleSec={staleSec} onTargetChanged={onTargetChanged} />)}
+                    exitCtx={exitCtx} staleSec={staleSec} onTargetChanged={onTargetChanged} />)}
                 </ul>
               </div>
             );
@@ -239,11 +429,11 @@ function Group({ title, rows, selected, toggle, onExit, onExitAccount, onFlatten
   );
 }
 
-function Row({ r, checked, toggle, onExit, staleSec, onTargetChanged }: { r: DeskPosition; checked: boolean;
-  toggle: () => void; onExit: () => void; staleSec: number; onTargetChanged: () => void }) {
+function Row({ r, checked, toggle, exitCtx, staleSec, onTargetChanged }: { r: DeskPosition; checked: boolean;
+  toggle: () => void; exitCtx: ExitCtx; staleSec: number; onTargetChanged: () => void }) {
   const stale = r.quoteStale;
   return (
-    <li className="grid grid-cols-[auto_1fr_auto] items-center gap-x-3 gap-y-1 px-3 py-2 text-sm md:grid-cols-[auto_2fr_1.2fr_1fr_1fr_auto]">
+    <li className="grid grid-cols-[auto_1fr] items-center gap-x-3 gap-y-1 px-3 py-2 text-sm md:grid-cols-[auto_2fr_1.2fr_1fr_1fr]">
       <input type="checkbox" checked={checked} onChange={toggle} aria-label={`select ${r.symbol}`} className="h-5 w-5" />
       <div className="min-w-0">
         <div className="truncate font-semibold">{r.symbol}{r.status && r.status !== "OPEN"
@@ -261,8 +451,8 @@ function Row({ r, checked, toggle, onExit, staleSec, onTargetChanged }: { r: Des
         {r.stopStatus ? <span className="text-muted"> ({r.stopStatus.toLowerCase()})</span> : null}
       </div>
       <div className={`num col-start-2 font-semibold md:col-start-auto ${tone(r.pnl)}`}>{signed(r.pnl)}</div>
-      <button type="button" className="row-span-2 min-h-9 rounded-lg border border-down px-3 text-xs font-semibold text-down md:row-span-1"
-        onClick={onExit}>Exit…</button>
+      {/* the one-click exits (11 Dec 2026), as the Overview's ExitCell, and Lots… for any number of lots */}
+      <div className="col-span-full"><ExitActions r={r} ctx={exitCtx} /></div>
       {/* the first target (25 Nov 2026), as on the Overview; a member's account takes a reason */}
       <div className="col-span-full">
         <PositionTarget accountId={r.accountId} live={r.mode === "LIVE"} reasonRequired={r.targetNeedsReason}
@@ -271,6 +461,51 @@ function Row({ r, checked, toggle, onExit, staleSec, onTargetChanged }: { r: Des
             manualTarget: r.manualTarget ?? undefined }} />
       </div>
     </li>
+  );
+}
+
+/**
+ * The exit buttons may sell it: the caller may exit, the broker holds it, the account's route reaches its book and it is
+ * not under reconciliation (the server's {@code exitable}).
+ */
+const canSell = (r: DeskPosition) => r.canExit !== false && r.notAtBroker !== true && r.exitable !== false;
+/** An exit of it needs a reason (a member's account: the members are told, the audit says by_admin). */
+const needsReason = (r: DeskPosition) => r.reasonRequired ?? r.targetNeedsReason ?? false;
+
+/**
+ * A position's one-click exits (11 Dec 2026), on the rules of the Overview's ExitCell: only where the caller may exit, not
+ * on a position the broker no longer holds, not on an entry of the other book than the account trades now; the admin's
+ * default reason where an exit needs one (a member's account: the members are told, the audit says by_admin).
+ */
+function ExitActions({ r, ctx }: { r: DeskPosition; ctx: ExitCtx }) {
+  if (r.canExit === false) return null;
+  const live = r.mode === "LIVE";
+  if (r.notAtBroker) {
+    return <p className="text-xs font-semibold text-warn">Not at the broker: sold outside the app, so nothing is sold here. Its
+      exit is booked by hand (no order) on the account&apos;s Today page.</p>;
+  }
+  if (r.exitable === false) {
+    if (r.status && r.status !== "OPEN") {
+      return <p className="text-xs font-semibold text-down">Our record and the broker&apos;s disagree: an exit sells nothing
+        until it is reconciled{live ? "; check the position in the broker app" : ""}.</p>;
+    }
+    const route = (r.routeLive ?? (r.broker !== "PAPER" && r.accountMode === "LIVE")) ? "LIVE" : r.accountMode;
+    return <p className="text-xs font-semibold text-warn">{live
+      ? `Entered LIVE, but ${r.account} trades ${route} now: the real position is at the broker and is not sold from here. `
+        + "Sell it in the broker app, then book that exit by hand."
+      : `A ${r.mode} entry while ${r.account} trades LIVE now: its exit would be a real order, so nothing is sent from here. `
+        + "Book its exit by hand (no order)."}</p>;
+  }
+  const why = needsReason(r);
+  // Lots… right after the % buttons, inside their line, so the answer appearing after them never moves it
+  return (
+    <QuickExitButtons accountId={r.accountId} positionId={r.positionId} symbol={r.symbol} quantity={r.quantity}
+      lotSize={r.lotSize} phone={ctx.phone} reasonDefault={why ? ctx.reason.trim() || ADMIN_DEFAULT_REASON : null}
+      onView={(c) => ctx.onLog(r, c)}
+      after={<button type="button" onClick={() => ctx.onLots(r)} aria-label={`Exit a number of lots of ${r.symbol}`}
+        title="sell a number of lots of your choosing"
+        className={ctx.phone ? "min-h-11 rounded-lg border border-line px-3 text-sm font-semibold text-muted"
+          : "rounded-md border border-line px-3 py-1.5 text-sm font-semibold text-muted hover:bg-panel-2"}>Lots…</button>} />
   );
 }
 

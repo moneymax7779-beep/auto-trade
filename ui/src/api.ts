@@ -894,6 +894,27 @@ export interface DeskPosition {
   manualTarget?: ManualTarget | null;
   /** the admin is not of this workspace: setting or removing its target takes a reason (the members are told) */
   targetNeedsReason?: boolean;
+  /** the one-click exits (11 Dec 2026), as on the Overview: the caller may exit this account's positions */
+  canExit?: boolean;
+  /** an exit of it needs a reason (the caller is not of the workspace: the members are told, the audit says by_admin) */
+  reasonRequired?: boolean;
+  /** the reconciliation found the broker no longer holds it (sold outside the app): booked, never sold again */
+  notAtBroker?: boolean;
+  /** the account's orders go to its LIVE broker now (a broker account trading LIVE) */
+  routeLive?: boolean;
+  /** the account's route reaches the entry's book, the broker still holds it and it is OPEN: the exit buttons may send */
+  exitable?: boolean;
+  /** the owner's view (11 Dec 2026): a stop resting at the broker; the P&L if it fills (whole premium without one) */
+  stopWorking?: boolean;
+  atStop?: number;
+  /** rupees per index point (delta x quantity), signed; null without a quote's delta */
+  perPoint?: number | null;
+}
+
+/** An account the owner's view adds up (11 Dec 2026): its trades closed today and its daily loss limit, as the Overview's. */
+export interface DeskDayAccount {
+  accountId: number; account: string; tenantId: number; tenant: string; broker: string; mode: string;
+  closedToday?: number; lossLimit?: number | null; lossLimitFrom?: string | null; limitSellsOpen?: boolean; error?: string;
 }
 
 /** The admin target on many positions (POST /api/execution/admin/targets, .../targets/clear). */
@@ -907,6 +928,8 @@ export interface DeskOpenPositions {
   at: string;
   staleQuoteSec: number;
   positions: DeskPosition[];
+  /** every account holding a position and every LIVE broker account, with its day (11 Dec 2026) */
+  accounts?: DeskDayAccount[];
   mirrors: { account_id: number; account: string; tenant_id: number; tenant: string; mirror_of: string }[];
 }
 

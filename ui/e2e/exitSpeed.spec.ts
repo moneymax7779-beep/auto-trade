@@ -78,8 +78,10 @@ test.beforeEach(({}, info) => { test.skip(info.project.name !== "small-375", "de
 test("Live: the account sheet sells before its preview answers, and a member's exit needs no typed reason", async ({ page }) => {
   const s = await mock(page, { previewDelayMs: 4_000 });
   await page.goto("/live");
-  const panel = page.locator("section, div").filter({ hasText: "KOTAK-21" }).filter({ has: page.getByRole("button", { name: "Choose lots…" }) }).last();
-  await panel.getByRole("button", { name: "Choose lots…" }).click();
+  // the Overview's table (11 Dec 2026): ▸ the accounts holding the contract, ⋯ on KOTAK-21's row holds Choose lots…
+  await page.getByRole("button", { name: "Show the 2 accounts holding NIFTY 24650 CE" }).click();
+  await page.getByRole("button", { name: /^More for .* in KOTAK-21$/ }).click();
+  await page.getByRole("button", { name: "Choose lots…" }).click();
   await expect(page.getByText("Pricing…")).toBeVisible();
   const sell = page.getByRole("button", { name: "Exit 2 lots now" });
   await expect(sell).toBeEnabled();                                          // no wait for the price, no typed reason

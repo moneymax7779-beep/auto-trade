@@ -1,9 +1,9 @@
-import { useEffect, useState } from "react";
+import { type ReactNode, useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "react-router";
 import {
   get, parseSide, post, rupees, type Equity, type LastDecisionRow, type MarketState, type RejectionRow,
-  type SessionRow, type Status, type StrategyView, type TradePositionRow, isPrimaryLive } from "../api";
+  type PositionRow, type SessionRow, type Status, type StrategyView, type TradePositionRow, isPrimaryLive } from "../api";
 import { ErrorNote, Loading, Panel, Pnl, Stat } from "../components/ui";
 import { groupTrades, TradesTable } from "../components/TradesTable";
 import { MarketCard } from "../components/MarketCard";
@@ -96,15 +96,18 @@ export function LivePage({ canAct = true }: { canAct?: boolean }) {
       {beforeOpen && <CuesPanel />}
 
       <KpiRow s={s} equity={equity.data} />
+      {/* real money first, right under the key numbers (user 11 Dec 2026, option A) */}
+      <LiveBooks />
+      <FoldedPaper account={s.account ?? "PAPER-1"} open={s.openPositions ?? []}>
+        <PaperPositions account={s.account ?? "PAPER-1"} date={s.date ?? ""} openRows={s.openPositions ?? []}
+          closedRows={s.closedPositions ?? []} />
+      </FoldedPaper>
       <div className="flex flex-wrap items-start gap-4">
         <div className="min-w-0 flex-[999_1_40rem]"><EquityCurvePanel today={s} /></div>
         <div className="min-w-0 flex-[1_1_22rem] lg:max-w-[28rem]"><IndexCards s={s} /></div>
       </div>
 
       <BooksTable />
-      <LiveBooks />
-      <PaperPositions account={s.account ?? "PAPER-1"} date={s.date ?? ""} openRows={s.openPositions ?? []}
-        closedRows={s.closedPositions ?? []} />
 
       <div className="flex flex-wrap items-start gap-4">
         <div className="min-w-0 flex-[999_1_40rem]"><StrategyTable s={s} /></div>
@@ -292,5 +295,30 @@ function formatStart(value: string): string {
   const date = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
   const day = date.toLocaleDateString("en-IN", { weekday: "short", day: "numeric", month: "short", timeZone: "UTC" });
   return `${day} ${m[4]}`;
+}
+
+/**
+ * The engine's paper session (PAPER-1), folded for the owner (user 11 Dec 2026, option A: real money first): one line with
+ * what is open and its P&amp;L; a click opens the same panel as before. The choice lasts for this browser.
+ */
+function FoldedPaper({ account, open, children }: { account: string; open: PositionRow[]; children: ReactNode }) {
+  const [shown, setShown] = useState(() => { try { return window.localStorage.getItem("overview-paper-open") === "1"; } catch { return false; } });
+  const flip = () => setShown((v) => { try { window.localStorage.setItem("overview-paper-open", v ? "0" : "1"); } catch { /* none */ } return !v; });
+  const live = open.filter((p) => p.quantity > 0);
+  const pnl = live.reduce((t, p) => t + (p.unrealised ?? (p.bid != null ? (p.bid - p.averageCost) * p.quantity : 0)), 0);
+  return (
+    <div className="space-y-2">
+      <button type="button" onClick={flip} aria-expanded={shown}
+        className="flex w-full flex-wrap items-center justify-between gap-2 rounded-lg border border-line bg-panel px-4 py-2.5 text-left text-sm shadow-sm">
+        <span className="flex items-center gap-2"><span className="w-3 text-muted">{shown ? "▾" : "▸"}</span>
+          <span className="rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-[11px] font-bold text-amber-700">PAPER</span>
+          <b className="whitespace-nowrap">{account}</b> <span className="text-muted">· the live set&apos;s own paper · {live.length} open</span>
+          {live.length > 0 && <span className={`num font-semibold ${pnl > 0 ? "text-up" : pnl < 0 ? "text-down" : ""}`}>
+            {pnl > 0 ? "+" : pnl < 0 ? "−" : ""}₹{Math.abs(Math.round(pnl)).toLocaleString("en-IN")}</span>}</span>
+        <span className="text-xs text-muted">{shown ? "hide" : "show its positions and trades"}</span>
+      </button>
+      {shown && children}
+    </div>
+  );
 }
 

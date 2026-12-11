@@ -72,6 +72,9 @@ test("Exit desk: the global LIVE first target is set with a % and a reason, chan
   await expect(page.getByTestId("global-target-state")).toContainText("On: +20 %");
   await expect(page.getByTestId("global-target-state")).toContainText("1 open position on it");
   await expect(panel.getByRole("status")).toContainText("1 position changed now");
+  // By contract (the default since 11 Dec 2026): the row carries the target's price; ⋯ opens its full line
+  await expect(page.getByTestId("blotter").getByText("target 120.00")).toBeVisible();
+  await page.getByRole("button", { name: /^More for / }).click();
   await expect(page.getByText(/Global admin target \+20 % = 120\.00/).first()).toBeVisible();
 
   await panel.getByLabel("Global LIVE target %").fill("30");
