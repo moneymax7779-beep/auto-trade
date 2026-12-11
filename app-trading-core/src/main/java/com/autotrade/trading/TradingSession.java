@@ -377,7 +377,7 @@ public final class TradingSession {
      * when that is a capital refusal they can cover; true when it closed something (the entry is then retried).
      */
     private boolean preemptFor(Slot slot, String underlying, Decision decision, OrderIntent intent, String reason,
-                               LocalTime time) {
+                               Instant snapshotAt, LocalTime time) {
         String strategyId = slot.factory().id();
         if (!lowPriorityPreempt || reason == null || isLowPriority(strategyId)) {
             return false;
@@ -415,8 +415,23 @@ public final class TradingSession {
                     p.underlying(), p.strategy(), strategyId, underlying, intent.side(), Math.round(shortfall));
         }
         preempted.put(strategyId + "|" + underlying, new Preempted(slot, decision, intent, cleared,
-                clock.get().plus(PREEMPT_WAIT)));
+                preemptDeadline(snapshotAt)));
         return true;
+    }
+
+    /**
+     * A-476: until when an entry refused on the snapshot at {@code snapshotAt} is retried. Counted
+     * in snapshot (grid) time, not the wall clock: snapshots come once a minute and are handled some ms after their grid
+     * time, so a wall-clock deadline of refusal + 60 s ran out just before the next minute's snapshot was handled and the
+     * entry was dropped unretried (PAPER-1, 11 Dec 2026 10:33 ma-cross SENSEX after both obc positions were pre-empted).
+     */
+    static Instant preemptDeadline(Instant snapshotAt) {
+        return snapshotAt.plus(PREEMPT_WAIT);
+    }
+
+    /** A-476: true when the retry window ending {@code until} is over for the snapshot at {@code snapshotAt}. */
+    static boolean preemptExpired(Instant until, Instant snapshotAt) {
+        return snapshotAt.isAfter(until);
     }
 
     /** A-476: retries, on {@code underlying}'s snapshot, the entries whose low-priority positions are now closed. */
@@ -432,7 +447,7 @@ public final class TradingSession {
             if (!e.getKey().endsWith("|" + underlying)) {
                 continue;
             }
-            if (clock.get().isAfter(p.until()) || oms.view(strategyId, underlying).open()) {
+            if (preemptExpired(p.until(), snapshot.time()) || oms.view(strategyId, underlying).open()) {
                 it.remove();
                 continue;
             }
@@ -737,7 +752,7 @@ public final class TradingSession {
                 }
                 logDecision(strategyId, underlying, intent, lots, result, contract.get());
                 if (!result.approved()) {
-                    preemptFor(slot, underlying, decision, intent, result.reason(), time);     // A-476
+                    preemptFor(slot, underlying, decision, intent, result.reason(), snapshot.time(), time);     // A-476
                 }
                 candidate(strategyId, underlying, snapshot, decision, intent, result.approved(), result.reason());
                 if (signals != null && result.approved()) {
